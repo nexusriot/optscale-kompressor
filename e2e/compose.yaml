@@ -51,8 +51,8 @@ services:
       timeout: 5s
       retries: 30
 
-  # The Headroom-port checks (docs/design/HEADROOM-PORT.md) run against a
-  # second configuration, kompressor-next.toml, so features that change what
+  # The Headroom-port checks run against a second configuration,
+  # kompressor-next.toml, so features that change what
   # goes upstream are on there and the main suite's assertions are untouched.
   # Two instances share one Redis fragment store.
   redis:

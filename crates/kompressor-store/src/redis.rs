@@ -3,8 +3,7 @@
 //!
 //! A handle minted by one instance has to resolve on whichever instance the
 //! model's retrieval lands on, and SQLite is one file on one host. Headroom
-//! keeps its CCR entries in Redis for the same reason. See
-//! docs/design/HEADROOM-PORT.md, Tier 4.
+//! keeps its CCR entries in Redis for the same reason.
 //!
 //! # No client crate
 //!

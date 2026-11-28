@@ -1292,7 +1292,7 @@ def efficiency(floors: dict) -> None:
 
 
 # --------------------------------------------------------------------------
-# The Headroom port (docs/design/HEADROOM-PORT.md), against kompressor-next
+# The Headroom port, against kompressor-next
 # and kompressor-peer, which run `kompressor-next.toml` over a shared Redis.
 
 NEXT = os.environ.get("KOMPRESSOR_NEXT", "")

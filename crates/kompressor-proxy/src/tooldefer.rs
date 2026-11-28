@@ -7,8 +7,7 @@
 //! finds it through a search tool when it needs it, after which it is callable
 //! as usual. `proxy.tools_defer` turns that on for clients that do not do it
 //! themselves. Headroom does the same (`inject_tool_search_deferral`); the
-//! shape and the resident set below follow it. See
-//! docs/design/HEADROOM-PORT.md, Tier 1.
+//! shape and the resident set below follow it.
 //!
 //! # What is deferred
 //!

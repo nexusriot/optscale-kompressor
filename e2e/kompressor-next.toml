@@ -1,5 +1,4 @@
-# The configuration the Headroom-port checks run under
-# (docs/design/HEADROOM-PORT.md): a second kompressor, so the features that
+# The configuration the Headroom-port checks run under: a second kompressor, so the features that
 # change what goes upstream can be on here without moving a byte of what the
 # main suite asserts against `kompressor.toml`.
 #

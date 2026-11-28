@@ -9,8 +9,6 @@
  *     import { Kompressor } from "@optscale/kompressor-client";
  *     const k = new Kompressor({ baseUrl: "http://127.0.0.1:8817" });
  *     const { messages, stats } = await k.compress(messages, { model: "claude-opus-5-5" });
- *
- * See docs/design/HEADROOM-PORT.md, Tier 6.
  */
 
 export type Json = Record<string, unknown>;

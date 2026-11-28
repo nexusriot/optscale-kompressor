@@ -2,8 +2,7 @@
 
 The proxy compresses five request shapes beyond the three direct APIs. Each is
 recognised from the path the upstream will see, under any mount prefix, like
-the direct ones. Design and acceptance criteria:
-[design/HEADROOM-PORT.md](design/HEADROOM-PORT.md), Tier 5.
+the direct ones.
 
 | Platform | Path | Body walked as | Model from |
 |---|---|---|---|

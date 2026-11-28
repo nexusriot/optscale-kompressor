@@ -1,6 +1,5 @@
 //! The cloud transports end to end: Gemini `generateContent`, Claude on
-//! Vertex AI, and Claude on Bedrock (signed and streamed). See
-//! docs/design/HEADROOM-PORT.md, Tier 5.
+//! Vertex AI, and Claude on Bedrock (signed and streamed).
 
 mod support;
 

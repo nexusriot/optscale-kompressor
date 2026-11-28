@@ -10,8 +10,6 @@ server sent; the request field names are the server's own
     k = Kompressor("http://127.0.0.1:8817", api_key=None)
     out = k.compress(messages, model="claude-opus-5-5")
     messages, stats = out["messages"], out["stats"]
-
-See docs/design/HEADROOM-PORT.md, Tier 6.
 """
 
 from __future__ import annotations
