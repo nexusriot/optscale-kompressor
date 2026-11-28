@@ -50,8 +50,10 @@ back to the state before setup ever ran.
 Any configuration file `NAME.toml` is read together with every `*.toml` in
 `NAME.d/` beside it, in file-name order, later files winning. Tables merge key
 by key; `[[proxy.upstreams]]` and `[[mcp.servers]]` entries merge by `name`, so
-an overlay can add a mount without repeating the others. `kompressor
-check-config` lists the overlays it read. Setup owns only `50-setup.toml`; put
+an overlay can add a mount without repeating the others. An overlay cannot
+remove an entry: an empty `proxy.upstreams = []` merges into the list and
+leaves every inherited mount in place, so a mount is taken out by editing the
+file that defines it. `kompressor check-config` lists the overlays it read. Setup owns only `50-setup.toml`; put
 your own overrides in a file that sorts after it, such as `90-local.toml`.
 
 ## The profile
@@ -232,6 +234,17 @@ the setup's afterwards.
   service's own binary (the one its unit runs) whether it applies an overlay,
   and refuses to write the profile until it does: upgrade the installed
   package first.
+
+- **Agents are pointed at `127.0.0.1`.** `server.listen` and the intercept
+  listener have to answer there: `127.0.0.1`, `localhost`, `0.0.0.0` or `[::]`.
+  A listener bound to another address (`127.0.0.2`, `[::1]`, a LAN address) is
+  refused rather than wired to a port the agents cannot reach.
+
+- **One configuration at a time.** Setup refuses to set up a second
+  configuration while the profile of the first is still in place, and skips an
+  agent whose configuration directory moved since it was wired
+  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`). Run `setup remove`
+  in the old environment first.
 
 - **Installing a service** is automated only for systemd. On macOS and Windows,
   install the package ([MACOS.md](MACOS.md), [WINDOWS.md](WINDOWS.md)) and run

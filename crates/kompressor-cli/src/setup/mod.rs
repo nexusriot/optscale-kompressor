@@ -161,7 +161,8 @@ fn resolve_base(config: Option<&Path>, manifest: &Manifest) -> Result<Base, CliE
     if let Some(path) = path {
         return Ok(Base {
             service,
-            path,
+            path: std::path::absolute(&path)
+                .map_err(|e| CliError::runtime("could not resolve the configuration path", e))?,
             install: None,
         });
     }
@@ -181,7 +182,8 @@ fn resolve_base(config: Option<&Path>, manifest: &Manifest) -> Result<Base, CliE
     match Config::discover() {
         Some(path) => Ok(Base {
             service,
-            path,
+            path: std::path::absolute(&path)
+                .map_err(|e| CliError::runtime("could not resolve the configuration path", e))?,
             install: None,
         }),
         None => Err(CliError::Usage(
@@ -199,7 +201,11 @@ fn resolve_base(config: Option<&Path>, manifest: &Manifest) -> Result<Base, CliE
 /// service would neither load it nor be asked for.
 fn runs(service: Service, config: Option<&Path>) -> Service {
     let same = |a: &Path, b: &Path| {
-        a == b || std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+        a == b
+            || matches!(
+                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                (Ok(a), Ok(b)) if a == b
+            )
     };
     let named = |path: &Path| match (&service.config, service.kind) {
         (Some(runs), _) => same(path, runs),
@@ -220,6 +226,15 @@ fn runs(service: Service, config: Option<&Path>) -> Service {
 /// The base configuration as merged so far: the file (or the template a user
 /// install will write) and every overlay but ours.
 fn base_table(base: &Base, ours: &Path) -> Result<toml::Table, CliError> {
+    layered_table(base, ours, None)
+}
+
+/// Read the proposed profile in exactly the position the service will read it.
+fn layered_table(
+    base: &Base,
+    ours: &Path,
+    proposed: Option<&str>,
+) -> Result<toml::Table, CliError> {
     let text = match (&base.install, std::fs::read_to_string(&base.path)) {
         (_, Ok(text)) => text,
         (Some(install), Err(_)) => service::template_config(&install.state),
@@ -233,12 +248,22 @@ fn base_table(base: &Base, ours: &Path) -> Result<toml::Table, CliError> {
     let mut table: toml::Table = text
         .parse()
         .map_err(|e| CliError::Usage(format!("{} does not parse: {e}", base.path.display())))?;
-    for overlay in overlay_files(&base.path) {
-        if overlay == ours {
-            continue;
-        }
-        let text = std::fs::read_to_string(&overlay)
-            .map_err(|e| CliError::runtime(&format!("could not read {}", overlay.display()), e))?;
+    let mut overlays = overlay_files(&base.path);
+    overlays.retain(|path| path != ours);
+    if proposed.is_some() {
+        overlays.push(ours.to_path_buf());
+        overlays.sort();
+    }
+    for overlay in overlays {
+        let text = if overlay == ours {
+            proposed
+                .expect("proposed overlay was inserted above")
+                .to_string()
+        } else {
+            std::fs::read_to_string(&overlay).map_err(|e| {
+                CliError::runtime(&format!("could not read {}", overlay.display()), e)
+            })?
+        };
         let parsed: toml::Table = text
             .parse()
             .map_err(|e| CliError::Usage(format!("{} does not parse: {e}", overlay.display())))?;
@@ -262,6 +287,32 @@ fn state_dir(base: &Base, table: &toml::Table) -> PathBuf {
 
 /// The proxy port and intercept endpoint of an effective configuration.
 fn endpoints(config: &Config) -> Result<Endpoints, CliError> {
+    // Every agent URL is built as `127.0.0.1:<port>`. A listener bound to any
+    // other address would pass the health check (which asks that address)
+    // while every agent was pointed at a port nothing listens on, so refuse it
+    // here instead.
+    for (key, listen) in [
+        ("server.listen", Some(config.server.listen.as_str())),
+        (
+            "proxy.intercept.listen",
+            config
+                .proxy
+                .intercept
+                .listen
+                .as_deref()
+                .filter(|listen| !listen.is_empty()),
+        ),
+    ] {
+        if let Some(listen) = listen
+            && !reachable_on_ipv4_loopback(listen)
+        {
+            return Err(CliError::Usage(format!(
+                "{key} = {listen:?}: setup points agents at 127.0.0.1, which a listener on that \
+                 address does not answer. Bind it to 127.0.0.1 (or 0.0.0.0) in your \
+                 configuration, or wire the agents by hand."
+            )));
+        }
+    }
     let port = config
         .server
         .listen
@@ -287,6 +338,14 @@ fn endpoints(config: &Config) -> Result<Endpoints, CliError> {
             )
         });
     Ok(Endpoints { port, intercept })
+}
+
+/// Whether a listener bound to `listen` answers on `127.0.0.1`: an IPv4
+/// loopback address of `127.0.0.1` itself, `localhost`, or a wildcard. `[::]`
+/// counts because Linux binds it dual-stack by default; `[::1]` does not.
+fn reachable_on_ipv4_loopback(listen: &str) -> bool {
+    let host = listen.rsplit_once(':').map_or("", |(host, _)| host);
+    matches!(host, "" | "127.0.0.1" | "localhost" | "0.0.0.0" | "[::]")
 }
 
 /// The address `/healthz` is asked on: the listener, with a wildcard host
@@ -501,16 +560,31 @@ pub fn run(args: SetupArgs) -> CliResult {
     let mut manifest = Manifest::load()?;
     let base = resolve_base(args.config.as_deref(), &manifest)?;
     let overlay_path = overlay_dir(&base.path).join(profile::OVERLAY_NAME);
+    // The manifest records one overlay. Setting up a different configuration
+    // on top of it would overwrite that record and strand the old overlay
+    // where no `remove` would ever find it again.
+    if let Some(previous) = &manifest.kompressor
+        && previous.overlay != overlay_path
+        && previous.overlay.exists()
+        // A manifest from before paths were made absolute may name the same
+        // file relatively.
+        && !matches!(
+            (std::fs::canonicalize(&previous.overlay), std::fs::canonicalize(&overlay_path)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    {
+        return Err(CliError::Usage(format!(
+            "setup is already applied to {} (profile {}). Run `kompressor setup remove` first, \
+             then set up {}.",
+            previous.config.display(),
+            previous.overlay.display(),
+            base.path.display()
+        )));
+    }
     let table = base_table(&base, &overlay_path)?;
     let (overlay_text, decisions) = profile::render(&table, &state_dir(&base, &table));
 
-    let mut merged = table.clone();
-    merge_toml(
-        &mut merged,
-        overlay_text
-            .parse()
-            .map_err(|e| CliError::Runtime(format!("the rendered profile does not parse: {e}")))?,
-    );
+    let merged = layered_table(&base, &overlay_path, Some(&overlay_text))?;
     let effective = Config::from_table(merged).map_err(|e| {
         CliError::Usage(format!(
             "the configuration with the profile does not load: {e}"
@@ -543,6 +617,23 @@ pub fn run(args: SetupArgs) -> CliResult {
             _ => continue,
         };
         match planned {
+            // The record holds the originals of one file. An agent whose
+            // config moved since (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+            // `XDG_CONFIG_HOME` changed) would get the old file's originals
+            // attached to the new one, and the old file's wiring forgotten.
+            Ok(plan) if previous.is_some_and(|record| record.file != plan.file) => {
+                let old = previous.map(|record| record.file.display().to_string());
+                skipped.push((
+                    agent,
+                    format!(
+                        "it was set up in {} and its configuration is now {}; run \
+                         `kompressor setup remove --agents {agent}` with the old environment \
+                         first",
+                        old.unwrap_or_default(),
+                        plan.file.display()
+                    ),
+                ));
+            }
             Ok(plan) => plans.push(plan),
             Err(CliError::Usage(why) | CliError::Runtime(why)) => skipped.push((agent, why)),
             Err(other) => return Err(other),
@@ -634,10 +725,19 @@ pub fn run(args: SetupArgs) -> CliResult {
 
     let nothing_to_do = !overlay_changes
         && base.install.is_none()
+        && (base.service.kind == Kind::None || base.service.active)
         && plans
             .iter()
             .all(|plan| !plan.changes() && plan.post == Post::None);
     if nothing_to_do {
+        if !skipped.is_empty() {
+            // Nothing else changes, but an agent that was asked for and could
+            // not be wired is still a failure a script has to see.
+            return Err(CliError::Runtime(format!(
+                "{} agent(s) were skipped; see above",
+                skipped.len()
+            )));
+        }
         say!("everything is already set up; `kompressor setup status` checks it end to end");
         return Ok(());
     }
@@ -673,7 +773,11 @@ pub fn run(args: SetupArgs) -> CliResult {
     manifest.save()?;
 
     let listen = effective.server.listen.clone();
-    if (overlay_changes || base.install.is_some()) && !args.no_restart {
+    // A unit that is down is started even when no file changed: a retry after
+    // a failed start has to recover it. Without a unit there is nothing to
+    // start, and saying "restart it yourself" on every run would be noise.
+    let unit_down = base.service.kind != Kind::None && !base.service.active;
+    if (overlay_changes || base.install.is_some() || unit_down) && !args.no_restart {
         say!("restarting the service");
         restart(&base.service, &overlay_dir(&base.path), &listen)?;
     }
@@ -725,6 +829,20 @@ pub fn run(args: SetupArgs) -> CliResult {
 
     // 2. The agents.
     for plan in &plans {
+        let had_mcp = manifest
+            .agents
+            .get(plan.agent)
+            .is_some_and(|record| record.mcp);
+        // The undo record goes to disk before the file it describes: a crash
+        // between the two then leaves a record of an edit that did not
+        // happen, which `remove` treats as already undone, rather than an
+        // edit with no record, which nothing could undo.
+        let mut record = plan.record.clone();
+        record.mcp = had_mcp;
+        manifest
+            .agents
+            .insert(plan.agent.to_string(), record.clone());
+        manifest.save()?;
         if plan.changes() {
             agents::write(plan)?;
         }
@@ -734,23 +852,25 @@ pub fn run(args: SetupArgs) -> CliResult {
                 Ok(_) => {}
                 Err(why) => say!("  opencode: {why}; the next opencode to start reads the file"),
             },
-            Post::ClaudeMcp => {
-                if let Err(why) = agents::register_claude_mcp(&base.path) {
+            Post::ClaudeMcp => match agents::register_claude_mcp(&base.path) {
+                Ok(()) => record.mcp = true,
+                // Registration removes any earlier one first, so after a
+                // failure there is none: recording `mcp` would make `remove`
+                // report an unregistration of something that is not there.
+                Err(why) => {
+                    record.mcp = false;
                     say!("  claude: MCP registration failed: {why}");
                 }
-            }
+            },
         }
         // A run without --with-mcp after one with it takes the server back out.
-        let had_mcp = manifest
-            .agents
-            .get(plan.agent)
-            .is_some_and(|record| record.mcp);
         if had_mcp && !plan.record.mcp {
-            let _ = agents::unregister_claude_mcp();
+            match agents::unregister_claude_mcp() {
+                Ok(()) => record.mcp = false,
+                Err(why) => say!("  claude: could not unregister the MCP server: {why}"),
+            }
         }
-        manifest
-            .agents
-            .insert(plan.agent.to_string(), plan.record.clone());
+        manifest.agents.insert(plan.agent.to_string(), record);
         manifest.save()?;
         say!("  {:<9} done", plan.agent);
     }
@@ -949,6 +1069,18 @@ fn recent_traffic(
         .map_err(|e| e.to_string())
 }
 
+/// Do not discard the undo record or stop its proxy if a file could not be removed.
+fn remove_agent_file(path: &Path) -> Result<(), CliError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CliError::runtime(
+            &format!("could not remove {}", path.display()),
+            e,
+        )),
+    }
+}
+
 /// `kompressor setup remove`.
 pub fn remove(args: RemoveArgs) -> CliResult {
     let mut manifest = Manifest::load()?;
@@ -1031,7 +1163,7 @@ pub fn remove(args: RemoveArgs) -> CliResult {
                 CliError::runtime(&format!("could not write {}", record.file.display()), e)
             })?,
             Undo::Delete => {
-                let _ = std::fs::remove_file(&record.file);
+                remove_agent_file(&record.file)?;
             }
             Undo::Nothing => {}
         }
@@ -1082,6 +1214,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proposed_profile_obeys_the_services_overlay_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let overlays = overlay_dir(&path);
+        std::fs::create_dir(&overlays).unwrap();
+        let ours = overlays.join(profile::OVERLAY_NAME);
+        std::fs::write(
+            overlays.join("10-early.toml"),
+            "[engine]\nmode = \"aggressive\"\n",
+        )
+        .unwrap();
+        std::fs::write(&ours, "invalid stale profile [").unwrap();
+        std::fs::write(
+            overlays.join("90-local.toml"),
+            "[engine]\nmode = \"lossless\"\n[proxy.intercept]\nca_path = \"/local/ca\"\n",
+        )
+        .unwrap();
+        let base = Base {
+            path: path.clone(),
+            service: Service {
+                kind: Kind::None,
+                active: false,
+                config: None,
+                binary: None,
+            },
+            install: None,
+        };
+        let table = base_table(&base, &ours).unwrap();
+        let (profile, _) = profile::render(&table, Path::new("/state"));
+        let planned = layered_table(&base, &ours, Some(&profile)).unwrap();
+        assert_eq!(planned["engine"]["mode"].as_str(), Some("lossless"));
+        assert_eq!(
+            planned["proxy"]["intercept"]["ca_path"].as_str(),
+            Some("/local/ca")
+        );
+        std::fs::write(&ours, profile).unwrap();
+        let actual = Config::read_layered(&path).unwrap().0;
+        assert_eq!(
+            Config::from_table(planned).unwrap().redacted_toml(),
+            actual.redacted_toml()
+        );
+    }
+
+    #[test]
+    fn unrelated_missing_configs_do_not_select_a_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service {
+            kind: Kind::System,
+            active: true,
+            config: Some(dir.path().join("one.toml")),
+            binary: None,
+        };
+        assert_eq!(
+            runs(service, Some(&dir.path().join("two.toml"))).kind,
+            Kind::None
+        );
+    }
+
+    #[test]
+    fn explicit_config_is_recorded_as_an_absolute_path() {
+        let base = resolve_base(
+            Some(Path::new("review-relative.toml")),
+            &Manifest::default(),
+        )
+        .unwrap();
+        assert!(base.path.is_absolute());
+        assert_eq!(
+            base.path,
+            std::env::current_dir()
+                .unwrap()
+                .join("review-relative.toml")
+        );
+    }
+
+    #[test]
+    fn failed_agent_deletion_is_not_reported_as_success() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(remove_agent_file(dir.path()).is_err());
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, "{}").unwrap();
+        remove_agent_file(&file).unwrap();
+        assert!(!file.exists());
+        remove_agent_file(&file).unwrap();
+    }
+
+    #[test]
     fn the_diff_shows_changed_lines_with_context() {
         let before = "a\nb\nc\nd\ne\nf\n";
         let after = "a\nb\nc\nX\ne\nf\n";
@@ -1090,6 +1309,22 @@ mod tests {
         assert!(shown.contains("+ X"), "{shown}");
         assert!(shown.contains("  c") && shown.contains("  e"), "{shown}");
         assert!(!shown.contains("  a"), "{shown}");
+    }
+
+    #[test]
+    fn only_listeners_that_answer_on_127_0_0_1_are_accepted() {
+        for ok in [
+            "127.0.0.1:8817",
+            "localhost:8817",
+            "0.0.0.0:8817",
+            "[::]:8817",
+            ":8817",
+        ] {
+            assert!(reachable_on_ipv4_loopback(ok), "{ok}");
+        }
+        for refused in ["127.0.0.2:8817", "[::1]:8817", "192.168.1.5:8817"] {
+            assert!(!reachable_on_ipv4_loopback(refused), "{refused}");
+        }
     }
 
     #[test]
