@@ -424,9 +424,19 @@ fn write_overlay(path: &Path, text: &str) -> Result<(), CliError> {
         return std::fs::write(path, text)
             .map_err(|e| CliError::runtime(&format!("could not write {}", path.display()), e));
     }
-    let staged = std::env::temp_dir().join(format!("kompressor-setup-{}.toml", std::process::id()));
-    std::fs::write(&staged, text)
-        .map_err(|e| CliError::runtime(&format!("could not write {}", staged.display()), e))?;
+    // Staged in a private directory: `sudo install` copies whatever is at this
+    // path into the service's configuration as root, so another local user
+    // must not be able to pre-create, swap or rewrite it.
+    let staging = service::private_temp_dir("kompressor-setup")
+        .map_err(|e| CliError::runtime("could not create a staging directory", e))?;
+    let staged = staging.join(profile::OVERLAY_NAME);
+    if let Err(e) = crate::wrap::paths::write_private(&staged, text) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(CliError::runtime(
+            &format!("could not write {}", staged.display()),
+            e,
+        ));
+    }
     let result = service::run_visible(&service::elevated(
         true,
         &[
@@ -438,7 +448,7 @@ fn write_overlay(path: &Path, text: &str) -> Result<(), CliError> {
             &path.display().to_string(),
         ],
     ));
-    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir_all(&staging);
     result
 }
 
@@ -677,17 +687,38 @@ pub fn run(args: SetupArgs) -> CliResult {
         }
         say!("warning: nothing answers on {listen}; wiring the agents anyway (--force)");
     }
-    if let Some((_, ca)) = &endpoints.intercept
+    // `/healthz` answering says nothing about the intercept: with
+    // `--no-restart`, or a service setup cannot restart, the running process is
+    // still on its old settings and the listener the profile just added does
+    // not exist. `HTTPS_PROXY` at a closed port, or a CA Node cannot read,
+    // breaks every request Claude Code makes, so that wiring waits.
+    if let Some((listen, ca)) = &endpoints.intercept
         && plans
             .iter()
             .any(|plan| plan.record.mode == Some(ClaudeMode::Intercept))
-        && std::fs::File::open(ca).is_err()
     {
-        say!(
-            "warning: {} is not readable yet; Claude Code needs it for the intercept. It is \
-             written when the service first starts.",
-            ca.display()
-        );
+        let problem = if !service::listening(&health_address(listen)) {
+            Some(format!(
+                "nothing listens on the intercept address {listen} yet (restart the service so \
+                 it reads the profile)"
+            ))
+        } else if std::fs::File::open(ca).is_err() {
+            Some(format!(
+                "{} is not readable by this user, and Claude Code needs it for the intercept",
+                ca.display()
+            ))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            if args.force {
+                say!("warning: {problem}; wiring Claude Code anyway (--force)");
+            } else {
+                say!("  claude    SKIPPED: {problem}; run setup again once it is, or use --claude-mode base-url");
+                plans.retain(|plan| plan.agent != "claude");
+                skipped.push(("claude", problem));
+            }
+        }
     }
 
     // 2. The agents.

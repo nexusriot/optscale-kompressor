@@ -142,10 +142,11 @@ pub fn binary_from_exec_start(exec_start: &str) -> Option<PathBuf> {
 /// The probe is a scratch configuration whose overlay changes one value;
 /// `check-config` either shows the change or it does not.
 pub fn reads_overlays(binary: &Path) -> bool {
-    let dir = std::env::temp_dir().join(format!("kompressor-setup-probe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let Ok(dir) = private_temp_dir("kompressor-setup-probe") else {
+        return false;
+    };
     let probe = dir.join("probe.toml");
-    let ok = std::fs::create_dir_all(dir.join("probe.d")).is_ok()
+    let ok = std::fs::create_dir(dir.join("probe.d")).is_ok()
         && std::fs::write(&probe, "[engine]\nmode = \"aggressive\"\n").is_ok()
         && std::fs::write(
             dir.join("probe.d/50.toml"),
@@ -169,6 +170,48 @@ pub fn reads_overlays(binary: &Path) -> bool {
             });
     let _ = std::fs::remove_dir_all(&dir);
     answer
+}
+
+/// A fresh, owner-only directory under the system temp directory.
+///
+/// Created with `create_dir`, which fails on anything already at the path —
+/// a file, a directory or a symlink another user planted — rather than at a
+/// predictable name that is removed and recreated. What goes in it is fed to
+/// `sudo install` and to the service's binary, so nobody else may write there.
+pub fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let mut last = None;
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "{prefix}-{}-{nanos:08x}-{attempt}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free temporary directory name")))
+}
+
+/// Whether something accepts TCP connections at `listen` (`host:port`).
+pub fn listening(listen: &str) -> bool {
+    std::net::ToSocketAddrs::to_socket_addrs(listen).is_ok_and(|mut addrs| {
+        addrs.any(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
+        })
+    })
 }
 
 /// The `--config` path out of systemd's rendering of `ExecStart`:

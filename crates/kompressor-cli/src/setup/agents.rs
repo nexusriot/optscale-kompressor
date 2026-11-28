@@ -683,6 +683,12 @@ pub enum Undo {
 /// Compute the undo for `record`, and the keys left alone because the user
 /// changed them since.
 pub fn undo(record: &Record) -> Result<(Undo, Vec<String>), CliError> {
+    // A file setup adopted rather than edited (Codex already pointing at the
+    // proxy in the user's own words) holds nothing of ours. Without this, a
+    // TOML file fell through to the JSON branch and failed the whole remove.
+    if !record.block && record.keys.is_empty() {
+        return Ok((Undo::Nothing, Vec::new()));
+    }
     let Some(current) = read_text(&record.file)? else {
         return Ok((Undo::Nothing, Vec::new()));
     };
@@ -978,6 +984,22 @@ mod tests {
             ..record
         };
         assert_eq!(undo(&record).unwrap().0, Undo::Write("{}\n".into()));
+    }
+
+    #[test]
+    fn undo_leaves_an_adopted_codex_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let text = "openai_base_url = \"http://127.0.0.1:8817/backend-api/codex\"\n";
+        std::fs::write(&file, text).unwrap();
+        // What plan_codex records when it adopts the user's own settings.
+        let record = Record {
+            file,
+            existed: true,
+            block: false,
+            ..Record::default()
+        };
+        assert_eq!(undo(&record).unwrap(), (Undo::Nothing, Vec::new()));
     }
 
     #[test]
