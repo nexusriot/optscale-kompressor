@@ -18,6 +18,7 @@ kompressor setup remove           # put every file back as it was
 - [What it does](#what-it-does)
 - [The profile](#the-profile)
 - [The agents](#the-agents)
+- [A system service, as a non-root user](#a-system-service-as-a-non-root-user)
 - [Status](#status)
 - [Removing it](#removing-it)
 - [Flags](#flags)
@@ -122,6 +123,46 @@ needs 2.2.4 or newer ([OPENCODE.md](OPENCODE.md#opencode-desktop-needs-224-or-ne
 setup warns about an older one.
 
 Restart open agent sessions afterwards; Claude Desktop needs a full quit.
+
+## A system service, as a non-root user
+
+With the packaged system unit, `kompressor setup` is run as the user whose
+agents it wires — not as root, and not under `sudo`: the agent files and the
+manifest are in that user's home. Two steps need root, and setup runs only
+those through `sudo`:
+
+| Step | Runs as | Needs |
+| --- | --- | --- |
+| Find `kompressor.service` (`systemctl show`) | you | nothing |
+| Read `/etc/kompressor/config.toml` | you | read access; the package installs it `0644 root:root` |
+| Ask the service's binary whether it reads overlays | you | nothing |
+| Write `/etc/kompressor/config.d/50-setup.toml` | `sudo install` | sudo |
+| `systemctl restart kompressor.service` | `sudo` | sudo |
+| Wait for `/healthz`, check the intercept port | you | nothing |
+| Read `/var/lib/kompressor/ca/ca.pem` | you | read access; the package makes it `0644` |
+| Edit `~/.claude`, `~/.codex`, `~/.config/opencode`; write `~/.config/kompressor/setup.json` | you | nothing |
+
+The plan marks the overlay `(via sudo)` when it will be written that way.
+
+- **With sudo.** Run `kompressor setup`; `sudo` asks for the password on the
+  terminal. With `-y` and no terminal (a script, CI), `sudo` cannot ask, so it
+  has to be passwordless or already authenticated.
+- **Without sudo.** An administrator makes `/etc/kompressor/config.d/`
+  writable for you (setup then writes the overlay without `sudo`), you run
+  `kompressor setup --no-restart`, and the administrator restarts the service.
+  Claude Code is wired in intercept mode only if the intercept listener already
+  answers; otherwise it is skipped with the reason, and a run after the restart
+  wires it.
+- **Tightened permissions.** A configuration made `0640 root:kompressor`
+  stops setup at the read: add the user to the group that can read it. A CA
+  the user cannot read skips Claude Code in intercept mode (Node would ignore
+  the certificate and every request would fail); fix its permissions, or use
+  `--claude-mode base-url`, which needs no CA.
+
+The overlay is machine-wide; the agent wiring is per user. Each user runs setup
+for their own agents and the overlay comes out the same. `setup remove` deletes
+the overlay for everyone and restarts the service, so on a shared machine use
+`--keep-profile` or `--agents …` unless the profile should go.
 
 ## Status
 
