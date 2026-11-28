@@ -208,9 +208,8 @@ pub fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
 /// Whether something accepts TCP connections at `listen` (`host:port`).
 pub fn listening(listen: &str) -> bool {
     std::net::ToSocketAddrs::to_socket_addrs(listen).is_ok_and(|mut addrs| {
-        addrs.any(|addr| {
-            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
-        })
+        addrs
+            .any(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok())
     })
 }
 

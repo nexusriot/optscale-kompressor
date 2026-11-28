@@ -714,7 +714,9 @@ pub fn run(args: SetupArgs) -> CliResult {
             if args.force {
                 say!("warning: {problem}; wiring Claude Code anyway (--force)");
             } else {
-                say!("  claude    SKIPPED: {problem}; run setup again once it is, or use --claude-mode base-url");
+                say!(
+                    "  claude    SKIPPED: {problem}; run setup again once it is, or use --claude-mode base-url"
+                );
                 plans.retain(|plan| plan.agent != "claude");
                 skipped.push(("claude", problem));
             }
