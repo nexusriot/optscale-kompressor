@@ -758,6 +758,10 @@ def per_request_rows(stats_db, start_ms, end_ms):
     columns = {row[1] for row in con.execute("PRAGMA table_info(proxy_requests)")}
     write_1h = ("pr.cache_write_1h_tokens" if "cache_write_1h_tokens" in columns
                 else "NULL AS cache_write_1h_tokens")
+    # The proxy flags its own keep-warm pings (schema v12). Older databases
+    # have no such column; `is_keepwarm_ping` falls back to the request id.
+    keep_warm = ("pr.keep_warm" if "keep_warm" in columns
+                 else "NULL AS keep_warm")
     try:
         rows = con.execute(
             f"""
@@ -765,7 +769,7 @@ def per_request_rows(stats_db, start_ms, end_ms):
                    pr.prompt_tokens, pr.completion_tokens, pr.cache_read_tokens,
                    pr.cache_write_tokens, {write_1h},
                    pr.retrieve_rounds, pr.retrieve_tokens_injected,
-                   pr.upstream_ms, pr.total_ms, pr.error,
+                   pr.upstream_ms, pr.total_ms, pr.error, {keep_warm},
                    oe.mode, oe.tokens_in, oe.tokens_out, oe.chars_in, oe.chars_out,
                    oe.messages_total, oe.messages_compressed, oe.messages_skipped,
                    oe.frozen_messages, oe.skipped_by_reason, oe.outcome,
@@ -1068,6 +1072,29 @@ def billed_tokens(rows, field, provider="openai"):
     return weighted, flat, unique
 
 
+def is_keepwarm_ping(row):
+    """A request the proxy's keep-warm sent, not one the agent made.
+
+    The stats database flags these in `proxy_requests.keep_warm`. A row read
+    from a database or dump older than that column falls back to the id the
+    proxy gives every ping: `<request_id>.keepwarm<n>`
+    (kompressor-proxy/src/keepwarm.rs).
+    """
+    flag = row.get("keep_warm")
+    if flag is not None:
+        return bool(flag)
+    return ".keepwarm" in str(row.get("request_id") or "")
+
+
+def billed_prompt_of(rows, provider):
+    """The billed prompt over `rows`, assembled as `efficiency` explains."""
+    prompt = sum(r.get("prompt_tokens") or 0 for r in rows)
+    if provider != "anthropic":
+        return prompt
+    return (prompt + sum(r.get("cache_read_tokens") or 0 for r in rows)
+            + sum(r.get("cache_write_tokens") or 0 for r in rows))
+
+
 def efficiency(rows, retrievals, abandoned=(), provider="openai"):
     """What compression did over the window, from the per-request rows."""
     compressed = [r for r in rows if r.get("tokens_in") is not None]
@@ -1137,7 +1164,17 @@ def efficiency(rows, retrievals, abandoned=(), provider="openai"):
     # Anthropic, and summing unconditionally halved a known-good OpenAI run
     # from 95.1% to 48.8% by counting its cached tokens twice.
     billed_prompt = prompt + cache_read + cache_write if provider == "anthropic" else prompt
-    injected = sum(r["retrieve_tokens_injected"] or 0 for r in rows)
+    # Keep-warm pings are requests the proxy sends on its own while the agent
+    # is idle; the agent never asked for them. They stay in every total above,
+    # because the provider bills them, but they are taken out of the
+    # per-request figure: a ping is a 2-token prompt over a whole cached
+    # prefix, so counting it as a turn moves billed-prompt-per-request with how
+    # long agents sat idle rather than with what compression did. Measured on
+    # 2026-11-28 `21-22-24`: 343 requests, of which 24 were pings.
+    pings = [r for r in rows if is_keepwarm_ping(r)]
+    turns = [r for r in rows if not is_keepwarm_ping(r)]
+    ping_billed = billed_prompt_of(pings, provider)
+    injected =sum(r["retrieve_tokens_injected"] or 0 for r in rows)
     rounds = sum(r["retrieve_rounds"] or 0 for r in rows)
     refs = sum(
         0 if (r.get("outcome") or "") == "discarded" else (r["refs_emitted"] or 0)
@@ -1269,6 +1306,13 @@ def efficiency(rows, retrievals, abandoned=(), provider="openai"):
         "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write,
         "billed_prompt": billed_prompt,
+        # The agent's own requests, keep-warm pings excluded. Divide these two
+        # for billed prompt per request; `requests` and `billed_prompt` include
+        # the pings.
+        "agent_requests": len(turns),
+        "agent_billed_prompt": billed_prompt - ping_billed,
+        "keepwarm_pings": len(pings),
+        "keepwarm_billed_prompt": ping_billed,
         "cache_read_share": (cache_read / billed_prompt) if billed_prompt else None,
         "cache_losses": losses,
         "cache_lost_tokens": sum(loss["lost"] for loss in losses),
@@ -1556,10 +1600,19 @@ def report(cfg, krs, acc, eff, selftest, effective, window):
     # It is half the comparison, not the whole one. The turn count is the other
     # half and belongs to compression too -- a run that needs more turns pays
     # for them -- so it is printed right here rather than left to be looked up.
-    if eff["requests"]:
-        add(f"  per request      {eff['billed_prompt'] // eff['requests']:,} billed "
-            f"prompt tokens over {eff['requests']:,} request(s)"
+    #
+    # Over the agent's own requests only: keep-warm pings are the proxy's, and
+    # are reported on their own line below.
+    turns = eff.get("agent_requests", eff["requests"])
+    if turns:
+        billed = eff.get("agent_billed_prompt", eff["billed_prompt"])
+        add(f"  per request      {billed // turns:,} billed "
+            f"prompt tokens over {turns:,} agent request(s)"
             "  <- compare runs on this, and on the request count beside it")
+    if eff.get("keepwarm_pings"):
+        add(f"  keep-warm        {eff['keepwarm_pings']:,} ping(s), "
+            f"{eff['keepwarm_billed_prompt']:,} billed prompt tokens"
+            "  (in the totals above, not in the per-request line)")
     # Printed on every run, zero included. A reader comparing two runs has to
     # be able to see that one had no cache loss, and a line that only appears
     # when something is wrong cannot say that -- its absence reads the same as
@@ -2133,6 +2186,29 @@ def self_test():
     eff = efficiency(broad, [])
     flagged = [f for f in validity_flags(eff, {"counts": (1, 1)}, {}) if "zero" in f]
     check("but 40% of a run is", len(flagged), 1)
+
+    # Keep-warm pings are billed but are not agent turns: they stay in the
+    # totals and leave the per-request figure. Shaped like the 2026-11-28 run's.
+    turn = dict(row(prompt=10, completion=50, model="claude-opus-5-5"),
+                request_id="kp-1-00000015", cache_read_tokens=1000,
+                cache_write_tokens=200)
+    ping = dict(row(prompt=2, completion=1, stream=0, model="claude-opus-5-5"),
+                request_id="kp-1-00000015.keepwarm1", cache_read_tokens=1000,
+                cache_write_tokens=0)
+    eff = efficiency([turn, turn, ping], [], provider="anthropic")
+    check("pings stay in the request total", eff["requests"], 3)
+    check("and in the billed total", eff["billed_prompt"], 2 * 1210 + 1002)
+    check("but not in the agent's requests", eff["agent_requests"], 2)
+    check("nor in the agent's billed prompt", eff["agent_billed_prompt"], 2 * 1210)
+    check("they are counted on their own", (eff["keepwarm_pings"],
+          eff["keepwarm_billed_prompt"]), (1, 1002))
+    # The database's flag is what decides; the id is only the fallback for
+    # rows from before the column existed.
+    flagged_ping = dict(turn, request_id="kp-1-00000016", keep_warm=1)
+    unflagged = dict(ping, keep_warm=0)
+    check("the keep_warm column decides when present",
+          (is_keepwarm_ping(flagged_ping), is_keepwarm_ping(unflagged)),
+          (True, False))
 
     # The control arm's config. `off` is a --mode choice argparse accepts and
     # the engine has no variant for, so for as long as it was written into

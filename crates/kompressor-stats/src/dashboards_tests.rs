@@ -26,12 +26,24 @@ fn proxy(
     usage: (i64, i64, i64),
     keep_warm: bool,
 ) {
+    proxy_with_output(conn, time, conversation, usage, keep_warm, 1);
+}
+
+/// [`proxy`] with the response's output tokens named.
+fn proxy_with_output(
+    conn: &Connection,
+    time: i64,
+    conversation: &str,
+    usage: (i64, i64, i64),
+    keep_warm: bool,
+    output: i64,
+) {
     let (fresh, read, write) = usage;
     conn.execute(
         "INSERT INTO proxy_requests (time_ms, tenant, request_id, api_family, model, upstream,
            status, stream, prompt_tokens, completion_tokens, cache_read_tokens,
            cache_write_tokens, conversation, keep_warm)
-         VALUES (?1, '', ?2, ?3, ?4, 'anthropic', 200, 1, ?5, 1, ?6, ?7, ?8, ?9)",
+         VALUES (?1, '', ?2, ?3, ?4, 'anthropic', 200, 1, ?5, ?10, ?6, ?7, ?8, ?9)",
         params![
             time,
             format!("{conversation}-{time}"),
@@ -41,7 +53,8 @@ fn proxy(
             read,
             write,
             conversation,
-            keep_warm as i64
+            keep_warm as i64,
+            output
         ],
     )
     .unwrap();
@@ -168,6 +181,33 @@ fn keep_warm_prices_bridged_pauses_against_their_pings() {
     assert_eq!(report.conversations_total, 3);
     let c3 = &report.conversations[1];
     assert_eq!((c3.pings, c3.trailing_pings), (1, 1));
+}
+
+#[test]
+fn keep_warm_does_not_count_a_pause_it_could_never_arm_for_as_missed() {
+    let (_dir, conn, path) = db();
+    // Claude Code's session opener, shaped as on the 2026-11-28 Harbor run:
+    // the same head every trial, so one conversation id, no output, and the
+    // next trial's opener 27 minutes later finds the tail it wrote expired.
+    proxy_with_output(&conn, 0, "opener", (2, 14_477, 3_751), false, 0);
+    proxy_with_output(&conn, 27 * MIN, "opener", (2, 14_477, 3_751), false, 0);
+    // A real turn that stopped with output, then the same pause: missed.
+    proxy(&conn, 0, "agent", (100, 0, 10_000), false);
+    proxy(&conn, 20 * MIN, "agent", (100, 0, 10_000), false);
+    drop(conn);
+
+    let report = StatsReader::open(&path)
+        .unwrap()
+        .keep_warm("", 0, 60 * MIN, 10)
+        .unwrap();
+    assert_eq!((report.unpinged_expired, report.unarmable_expired), (1, 1));
+    assert!((report.missed_cost - 12_000.0).abs() < 1e-6);
+    let names: Vec<&str> = report
+        .conversations
+        .iter()
+        .map(|c| c.conversation.as_str())
+        .collect();
+    assert_eq!(names, vec!["agent"], "the opener has nothing to list");
 }
 
 #[test]
