@@ -211,6 +211,49 @@ fn keep_warm_does_not_count_a_pause_it_could_never_arm_for_as_missed() {
 }
 
 #[test]
+fn keep_warm_judges_a_pinged_pause_by_the_five_minute_lifetime_it_kept() {
+    let (_dir, conn, path) = db();
+    let one_hour = |conversation: &str, time: i64, tokens: i64| {
+        conn.execute(
+            "UPDATE proxy_requests SET cache_write_1h_tokens = ?1 WHERE request_id = ?2",
+            params![tokens, format!("{conversation}-{time}")],
+        )
+        .unwrap();
+    };
+    // Shaped as on the 2026-11-30 16-39 Harbor run: an end_turn with a
+    // background task, four pings, and the client back 31 minutes later to
+    // a lapsed cache, which `cache_ttl = "adaptive"` rewrites as an
+    // one-hour entry. That turn's one-hour write did not cover the pause.
+    proxy(&conn, 0, "lapsed", (100, 0, 10_000), false);
+    for n in 1..=4 {
+        proxy(&conn, n * 270_000, "lapsed", (2, 10_000, 0), true);
+    }
+    proxy(&conn, 31 * MIN, "lapsed", (100, 0, 10_100), false);
+    one_hour("lapsed", 31 * MIN, 10_100);
+    // A conversation that wrote a one-hour entry once, went back to
+    // five-minute requests, and had an eight-minute pause bridged.
+    proxy(&conn, 0, "mixed", (100, 0, 10_000), false);
+    one_hour("mixed", 0, 10_000);
+    proxy(&conn, MIN, "mixed", (100, 10_000, 500), false);
+    proxy(&conn, MIN + 270_000, "mixed", (2, 10_500, 0), true);
+    proxy(&conn, 9 * MIN, "mixed", (100, 10_500, 300), false);
+    drop(conn);
+
+    let report = StatsReader::open(&path)
+        .unwrap()
+        .keep_warm("", 0, 60 * MIN, 10)
+        .unwrap();
+    assert_eq!(
+        (report.bridged, report.not_bridged, report.unneeded),
+        (1, 1, 0)
+    );
+    let bucket = |label: &str| report.gaps.iter().find(|g| g.label == label).unwrap();
+    assert_eq!(bucket("30-60m").not_bridged, 1);
+    assert_eq!(bucket("5-10m").bridged, 1);
+    assert!(bucket("5-10m").avoided_cost > 0.0);
+}
+
+#[test]
 fn trends_fold_raw_rows_into_whole_periods_and_mark_new_builds() {
     let (_dir, conn, path) = db();
     // Monday 2026-11-02 and Monday 2026-11-09, UTC.

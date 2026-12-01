@@ -207,6 +207,10 @@ impl StatsReader {
                     },
                     ..Default::default()
                 });
+            // Read before `step`: the turn that ends a pause can itself write
+            // one-hour entries (`cache_ttl = "adaptive"` switches on the lapse
+            // it finds), and the pause it ends was not covered by those.
+            let long_ttl_before = track.walk.summary.long_ttl;
             let turn = step(&mut track.walk, row, usage);
             if track.summary.model.is_none() {
                 track.summary.model = row.model.clone();
@@ -227,7 +231,11 @@ impl StatsReader {
                 && let Some(end) = walk.last_client_end
             {
                 let gap = (turn.time_ms - end).max(0);
-                let ttl = if walk.summary.long_ttl {
+                // The proxy pings only conversations whose last request asked
+                // for the five-minute lifetime, so a pinged pause is judged
+                // against that whatever the conversation wrote before. An
+                // unpinged one takes the lifetime in force before this turn.
+                let ttl = if walk.pings_since_client == 0 && long_ttl_before {
                     LONG_TTL_MS
                 } else {
                     SHORT_TTL_MS
