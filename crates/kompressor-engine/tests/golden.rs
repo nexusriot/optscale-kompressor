@@ -473,6 +473,17 @@ fn recorded_options(mode: Mode) -> EngineOptions {
         enable_line_gutter: false,
         // there was no last-resort clip for over-long lines
         max_line_chars: 0,
+        // a clipped line kept its head only (moot while the clip is off above,
+        // and stated so the vectors do not depend on that)
+        long_line_tail_chars: 0,
+        // grep output was never regrouped under one heading per file: the
+        // handle-free fold of `crate::reversible`. The vectors record the
+        // old reading, and the corpus bench measures the new one.
+        enable_reversible_folds: false,
+        // a re-read matched an earlier read only line for line, numbers and all
+        crossturn_renumbered: false,
+        // an elided Python body took its docstring with it
+        code_keep_docstring_line: false,
         // a line-numbered payload was classified by its numbers, so `grep -n`
         // over source read as YAML config. Ten of these vectors reclassify with
         // it on and not one of them compresses differently — the corpus figure

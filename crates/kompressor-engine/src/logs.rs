@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -722,7 +722,18 @@ fn crush_scored(lines: &[&str], opts: &EngineOptions, refs: &mut RefCollector) -
     let mut scores: Vec<f32> = Vec::with_capacity(lines.len());
     let mut warning_seen: HashSet<String> = HashSet::new();
     for &line in lines {
-        let mut score = 0.1f32;
+        // A line with no signal of its own is ranked by its level: debug and
+        // trace chatter fills a budget ahead of INFO lines when all three score
+        // alike, and ties go to the earliest line. Headroom's
+        // `score_log_line` weighs them the same way (INFO 0.1, DEBUG 0.05,
+        // TRACE 0.02).
+        let mut score = if LEVEL_TRACE.is_match(line) {
+            0.02
+        } else if LEVEL_DEBUG.is_match(line) {
+            0.05
+        } else {
+            0.1f32
+        };
         if ERROR.is_match(line) {
             score = 1.0;
         } else if WARN.is_match(line) {
@@ -766,8 +777,18 @@ fn crush_scored(lines: &[&str], opts: &EngineOptions, refs: &mut RefCollector) -
         .map(|(index, _)| index)
         .collect();
     // bounded at ten so a payload that is nothing but errors does not keep
-    // itself whole through the context rule alone
-    for &index in error_indices.iter().take(10) {
+    // itself whole through the context rule alone — plus the final error. In a
+    // cascade the first error is the cause and the last is where the run gave
+    // up, and a window on the first ten alone left the final failure with no
+    // surroundings unless it happened to fall in the tail. Headroom keeps both
+    // ends (`select_with_first_last`). Measured on the committed corpus, a
+    // window on the last *ten* cost the log bucket 0.23 points; on the last
+    // one it costs nothing.
+    let first = error_indices.iter().take(10);
+    let last = error_indices
+        .iter()
+        .skip(10.max(error_indices.len().saturating_sub(1)));
+    for &index in first.chain(last) {
         for around in index.saturating_sub(3)..(index + 4).min(lines.len()) {
             keep.insert(around);
         }
@@ -819,6 +840,11 @@ fn crush_scored(lines: &[&str], opts: &EngineOptions, refs: &mut RefCollector) -
     let vocabulary_exercised = lines
         .iter()
         .any(|line| ERROR.is_match(line) || WARN.is_match(line));
+    // Exception names the reader can already see need no mention in a marker.
+    let visible_names: BTreeSet<&str> = (0..lines.len())
+        .filter(|index| keep.contains(index))
+        .flat_map(|index| exception_names(lines[index]))
+        .collect();
     if !opts.log_markers_in_place {
         let omitted: Vec<&str> = (0..lines.len())
             .filter(|index| !keep.contains(index))
@@ -828,13 +854,14 @@ fn crush_scored(lines: &[&str], opts: &EngineOptions, refs: &mut RefCollector) -
             .filter(|index| keep.contains(index))
             .map(|index| lines[index])
             .collect();
-        let note = if vocabulary_exercised {
+        let mut note = if vocabulary_exercised {
             let errors = omitted.iter().filter(|line| ERROR.is_match(line)).count();
             let warnings = omitted.iter().filter(|line| WARN.is_match(line)).count();
             format!("; {errors} ERROR, {warnings} WARN")
         } else {
             String::new()
         };
+        note.push_str(&hidden_names_note(&omitted, &visible_names));
         let marker = omission_marker("log", omitted.len(), &join_lines(&omitted), refs, &note);
         let mut out = join_lines(&kept);
         if !kept.is_empty() {
@@ -861,13 +888,14 @@ fn crush_scored(lines: &[&str], opts: &EngineOptions, refs: &mut RefCollector) -
             index += 1;
         }
         let run = &lines[start..index];
-        let note = if vocabulary_exercised {
+        let mut note = if vocabulary_exercised {
             let errors = run.iter().filter(|line| ERROR.is_match(line)).count();
             let warnings = run.iter().filter(|line| WARN.is_match(line)).count();
             format!("; {errors} ERROR, {warnings} WARN")
         } else {
             String::new()
         };
+        note.push_str(&hidden_names_note(run, &visible_names));
         out.push(omission_marker(
             "log",
             run.len(),
@@ -882,6 +910,55 @@ fn crush_scored(lines: &[&str], opts: &EngineOptions, refs: &mut RefCollector) -
 /// Dropped runs shorter than this stay in place: two lines are cheaper than the
 /// marker that would announce them.
 const MIN_SCORED_GAP: usize = 3;
+
+/// A log line's level, when it states one, in the spellings loggers print.
+static LEVEL_DEBUG: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\bDEBUG\b|\[debug\]|\blevel=debug\b|\bDBG\b").unwrap());
+static LEVEL_TRACE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\bTRACE\b|\[trace\]|\blevel=trace\b|\bTRC\b").unwrap());
+
+/// The name of an exception class or a compiler error code: `KeyError`,
+/// `java.lang.IllegalStateException` (as `IllegalStateException`), `E0425`.
+static EXCEPTION_NAME: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Panic|Fault))\b|\berror\[(E\d{4})\]")
+        .unwrap()
+});
+
+/// Most names a marker spells out; past this it says how many more.
+const MAX_HIDDEN_NAMES: usize = 5;
+
+fn exception_names(line: &str) -> impl Iterator<Item = &str> {
+    EXCEPTION_NAME
+        .captures_iter(line)
+        .filter_map(|caps| caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()))
+}
+
+/// `; hides KeyError, TypeError` — the exception names an omitted run holds
+/// that nothing left visible mentions.
+///
+/// A count of `ERROR` lines tells the reader something failed behind the
+/// handle; the names tell it *what*, which is what decides whether fetching is
+/// worth a round trip. The idea is Headroom's (`summarize_omitted` in its log
+/// compressor). Names are listed in sorted order, so the marker is the same on
+/// every turn, and only names that appear nowhere in the kept lines, so the
+/// note never repeats what is on screen.
+fn hidden_names_note(run: &[&str], visible: &BTreeSet<&str>) -> String {
+    let hidden: BTreeSet<&str> = run
+        .iter()
+        .flat_map(|line| exception_names(line))
+        .filter(|name| !visible.contains(name))
+        .collect();
+    if hidden.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = hidden.iter().take(MAX_HIDDEN_NAMES).copied().collect();
+    let more = hidden.len() - shown.len();
+    if more > 0 {
+        format!("; hides {} and {more} more", shown.join(", "))
+    } else {
+        format!("; hides {}", shown.join(", "))
+    }
+}
 
 /// The identity of a warning, for deciding whether it is the same one again.
 ///
@@ -1985,5 +2062,129 @@ mod tests {
         )
         .expect("a run of identical lines still folds");
         assert_eq!(out, "build ok\nretry [×3]\nbuild ok");
+    }
+
+    // -- Headroom borrows: level weights, both ends of an error cascade, and
+    //    markers that name what they hide.
+
+    fn scored(content: &str) -> String {
+        let lines = split_lines(content);
+        let mut refs = recoverable();
+        let out = crush_scored(&lines, &options(Mode::Recoverable, 5), &mut refs)
+            .expect("there is signal to score by");
+        assert_no_orphan_refs(&out, &refs);
+        out
+    }
+
+    /// A distinct word per index, so lines do not collapse into one template
+    /// and the adaptive budget has room to choose.
+    fn word(i: usize) -> String {
+        let letters = b"bcdfghjklmnpqrstvwxz";
+        let mut n = i + 7;
+        let mut out = String::new();
+        for _ in 0..4 {
+            out.push(letters[n % letters.len()] as char);
+            n = n / letters.len() + 3 * i + 1;
+        }
+        out
+    }
+
+    #[test]
+    fn debug_chatter_does_not_displace_info_lines() {
+        // DEBUG lines come first, so while every line without signal scored
+        // alike, the earliest-line tie break handed the spare budget to them.
+        let mut content = String::new();
+        for i in 0..150 {
+            content.push_str(&format!("DEBUG probe {} {} hit\n", word(i), word(i + 500)));
+        }
+        for i in 0..20 {
+            content.push_str(&format!(
+                "INFO stage {} finished {}\n",
+                word(i + 1000),
+                word(i + 2000)
+            ));
+        }
+        for i in 0..10 {
+            content.push_str(&format!("TRACE poll {}\n", word(i + 3000)));
+        }
+        content.push_str("ERROR stage checksum mismatch");
+        let lines = split_lines(&content);
+        let mut refs = recoverable();
+        let out = crush_scored(&lines, &options(Mode::Recoverable, 0), &mut refs).expect("scored");
+        assert_no_orphan_refs(&out, &refs);
+        let debug = out.lines().filter(|l| l.starts_with("DEBUG")).count();
+        let info = out.lines().filter(|l| l.starts_with("INFO")).count();
+        assert_eq!(
+            debug, 0,
+            "no DEBUG line takes a slot an INFO line wanted:\n{out}"
+        );
+        assert!(info > 0, "the spare budget goes to INFO lines:\n{out}");
+    }
+
+    #[test]
+    fn the_last_error_of_a_long_cascade_keeps_its_context() {
+        let mut content = String::new();
+        for i in 0..30 {
+            content.push_str(&format!("worker {i}: ERROR retry budget exhausted\n"));
+            for j in 0..12 {
+                content.push_str(&format!("worker {i}: progress tick {j}\n"));
+            }
+        }
+        content.push_str("context line before the end\n");
+        content.push_str("FATAL: giving up after 30 workers failed\n");
+        for j in 0..40 {
+            content.push_str(&format!("cleanup {j}\n"));
+        }
+        let out = scored(&content);
+        assert!(
+            out.contains("context line before the end\nFATAL: giving up"),
+            "the final failure keeps the lines before it:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_marker_names_the_exceptions_it_hides_and_only_those() {
+        let mut content = String::from("ERROR start: KeyError: 'id'\n");
+        for i in 0..60 {
+            content.push_str(&format!("step {i} ok\n"));
+            if i == 30 {
+                content.push_str("  raised ZeroDivisionError in helper\n");
+                content.push_str("  then TimeoutError while retrying\n");
+                content.push_str("  and KeyError: 'id' again\n");
+            }
+        }
+        content.push_str("SUMMARY: 1 failed\n");
+        let out = scored(&content);
+        let marker = out
+            .lines()
+            .find(|line| line.contains("hides "))
+            .unwrap_or_else(|| panic!("a marker names what it hides:\n{out}"));
+        assert!(
+            marker.contains("; hides TimeoutError, ZeroDivisionError]"),
+            "sorted, and KeyError is already on screen: {marker}"
+        );
+    }
+
+    #[test]
+    fn a_marker_lists_at_most_five_names() {
+        let names = [
+            "AError", "BError", "CError", "DError", "EError", "FError", "GError",
+        ];
+        let mut lines: Vec<String> = vec!["ERROR boot failed".into()];
+        for i in 0..80 {
+            lines.push(format!("tick {i}"));
+        }
+        for name in names {
+            lines.push(format!("  noted {name} in a dependency"));
+        }
+        for i in 0..80 {
+            lines.push(format!("tock {i}"));
+        }
+        lines.push("SUMMARY done".into());
+        let out = scored(&lines.join("\n"));
+        assert!(
+            out.contains("; hides AError, BError, CError, DError, EError and 2 more]"),
+            "got:\n{out}"
+        );
     }
 }

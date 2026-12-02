@@ -28,7 +28,10 @@ are the marker shapes it appears in:
       Omitted items of an array. The handle holds the omitted items.
 
   \u{2026}[+1840 chars ref:k_DeF456]
-      A clipped string. The handle holds the characters after the ellipsis.
+      A clipped string. The handle holds the characters after the ellipsis. \
+On a clipped line the text may resume after the bracket \u{2014} \
+`head\u{2026}[+1840 chars ref:k_DeF456]\u{2026}tail` \u{2014} and then the handle \
+holds exactly the characters between head and tail.
 
   <line> [\u{d7}37 ref:k_GhI789]
       A line that repeated exactly. The handle holds the folded occurrences, \
@@ -50,6 +53,10 @@ kinds; only the noun and the trailing summary change.
   # [... 31 body lines omitted from parse_row; retrieve: ref:k_\u{2026}]
       An elided function body. The handle holds the body. The comment character \
 follows the language, so it may be `//` or `/* ... */` instead of `#`.
+
+  [... 20 lines omitted; shown earlier in this conversation, numbered +2 here]
+      A re-read of text already above you, whose line numbers moved: each line \
+here is the earlier line numbered two higher. No handle; scroll up.
 
 A marker with no `ref:` handle has nothing behind it: it was produced in \
 aggressive mode, or the fragment was too large to retain. Do not call \

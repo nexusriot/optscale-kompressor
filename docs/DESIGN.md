@@ -305,6 +305,10 @@ pub struct EngineOptions {
     pub enable_lossy_key_factoring: bool,           // true  (reversible, so safe in any mode)
     pub enable_stale_read: bool,                    // true
     pub enable_cross_turn_dedup: bool,              // true  (fold what an earlier message showed, §5.12a)
+    pub crossturn_renumbered: bool,                 // true  (…and a re-read whose line numbers moved, §5.12a)
+    pub long_line_tail_chars: usize,                // 0     (80 keeps a clipped line's end too, §7.13)
+    pub enable_reversible_folds: bool,              // true  (handle-free folds: grep hits under one heading per file)
+    pub code_keep_docstring_line: bool,             // false (an elided Python body keeps its docstring's first line, §7.9)
     pub search_max_files: usize,                    // 8
     pub diff_max_files: usize,                      // 8
     pub code_max_body_lines: usize,                 // 24
@@ -2267,9 +2271,13 @@ enable_line_gutter = true
 enable_fold_fallback = true
 log_markers_in_place = true         # mark each dropped log run where it was
 max_line_chars = 512                # last-resort clip, §7.13; 0 disables it
+long_line_tail_chars = 0            # a clipped line keeps this many of its last characters; 0 = head only
+enable_reversible_folds = true      # handle-free reversible folds (grep hits grouped by file)
+code_keep_docstring_line = false    # an elided Python body keeps its docstring's first line (-0.56pp on source_code)
 enable_lossy_key_factoring = true
 enable_stale_read = true
 enable_cross_turn_dedup = true
+crossturn_renumbered = true         # a re-read whose line numbers moved by a constant folds too
 enable_preamble_aware_detection = false   # measured worse; see the field's doc comment
 strict_lossless = true              # every compressor honours lossless
 search_max_files = 8

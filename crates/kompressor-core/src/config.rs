@@ -2159,6 +2159,10 @@ impl Config {
             "enable_tabular_ratio" => flag!(e.enable_tabular_ratio),
             "enable_code_budget" => flag!(e.enable_code_budget),
             "max_line_chars" => num!(e.max_line_chars),
+            "long_line_tail_chars" => num!(e.long_line_tail_chars),
+            "enable_reversible_folds" => flag!(e.enable_reversible_folds),
+            "crossturn_renumbered" => flag!(e.crossturn_renumbered),
+            "code_keep_docstring_line" => flag!(e.code_keep_docstring_line),
             "enable_preamble_aware_detection" => flag!(e.enable_preamble_aware_detection),
             "strict_lossless" => flag!(e.strict_lossless),
             "protected_roles" => {
