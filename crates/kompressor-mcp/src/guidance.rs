@@ -28,10 +28,7 @@ are the marker shapes it appears in:
       Omitted items of an array. The handle holds the omitted items.
 
   \u{2026}[+1840 chars ref:k_DeF456]
-      A clipped string. The handle holds the characters after the ellipsis. \
-On a clipped line the text may resume after the bracket \u{2014} \
-`head\u{2026}[+1840 chars ref:k_DeF456]\u{2026}tail` \u{2014} and then the handle \
-holds exactly the characters between head and tail.
+      A clipped string. The handle holds the characters after the ellipsis.
 
   <line> [\u{d7}37 ref:k_GhI789]
       A line that repeated exactly. The handle holds the folded occurrences, \
