@@ -199,3 +199,25 @@ fn input_that_quotes_a_marker_is_not_shrunk_without_one() {
         }
     }
 }
+
+#[test]
+fn a_mixed_code_result_keeps_its_long_string_literal() {
+    let literal = format!("payload = \"{}\"", "x".repeat(15000));
+    let rows: Vec<_> = (0..40).map(|i| serde_json::json!({"id": i, "description": format!("unique item number {i}"), "active": true})).collect();
+    let content = format!(
+        "Response:\n```json\n{}\n```\nSource:\n```python\n{literal}\n```\nInspect before editing.\n",
+        serde_json::to_string_pretty(&rows).unwrap()
+    );
+    let o = EngineOptions {
+        enable_code_aware: false,
+        enable_fold_fallback: false,
+        ..opts(Mode::Recoverable)
+    };
+    let (out, kind, _, stashed) = compress(&content, &o);
+    assert_eq!(kind, Some(Kind::Mixed));
+    assert!(
+        out.contains(&literal),
+        "the retained string must remain valid Python"
+    );
+    check_invariants(&content, &out, &stashed);
+}

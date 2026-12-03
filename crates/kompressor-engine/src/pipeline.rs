@@ -535,25 +535,27 @@ pub(crate) fn fold_reversibly<'a>(
 ///
 /// Only for the line-selecting routes, whose kept lines are verbatim input:
 /// source code must still parse, a diff must still read as a patch, a table's
-/// rows are its cells, and JSON clips its own string fields. Anything the clip
-/// could not retain in `recoverable` mode is rolled back, so it never leaves a
-/// marker with nothing behind it.
-fn clip_after_win(
+/// rows are its cells, and JSON clips its own string fields. Mixed output can
+/// contain all of these, so it must keep clipping scoped to typed spans.
+/// Anything the clip could not retain in `recoverable` mode is rolled back,
+/// so it never leaves a marker with nothing behind it.
+pub(crate) fn clip_after_win(
     out: String,
     kind: Kind,
     opts: &EngineOptions,
     refs: &mut RefCollector,
 ) -> String {
-    if !matches!(
-        kind,
-        Kind::Log | Kind::Search | Kind::Text | Kind::Listing | Kind::Mixed
-    ) {
+    if !matches!(kind, Kind::Log | Kind::Search | Kind::Text | Kind::Listing) {
         return out;
     }
     let mark = refs.mark();
     let refused_before = refs.oversized_attempts();
     match guarded(|| crate::longline::clip_kept_lines(&out, opts, refs)) {
-        Some(clipped) if refs.oversized_attempts() == refused_before => clipped,
+        Some(clipped)
+            if refs.oversized_attempts() == refused_before && shrank(&out, &clipped, opts) =>
+        {
+            clipped
+        }
         _ => {
             refs.rollback(mark);
             out
@@ -1284,6 +1286,25 @@ mod tests {
         let content = r#"{"__cols__":["a"],"__rows__":[[1],[2],[3],[4]]}"#;
         let out = r#"{"__cols__":["a"],"__rows__":[[1]]}"#.to_string();
         assert!(accounted(content, out, Kind::Json, &opts, &mut applied).is_none());
+    }
+
+    #[test]
+    fn post_clipping_respects_the_token_guard_and_rolls_back_refs() {
+        let out = format!("{}{}", "x".repeat(120), " ".repeat(500));
+        let opts = EngineOptions {
+            token_guard: TokenGuard::Tokens,
+            ..Default::default()
+        };
+        let mut refs = opts.collector();
+        let clipped = clip_after_win(out.clone(), Kind::Log, &opts, &mut refs);
+        assert_eq!(
+            clipped, out,
+            "a marker costs more tokens than the spaces it removes"
+        );
+        assert!(
+            refs.pairs().is_empty(),
+            "the rejected clip must not leave a fragment"
+        );
     }
 
     #[test]

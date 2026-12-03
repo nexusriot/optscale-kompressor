@@ -172,7 +172,7 @@ pub fn clip_long_lines(
 /// marker, and the plain head-only clip is used instead.
 fn clip_line(line: &str, limit: usize, tail: usize, refs: &mut RefCollector) -> String {
     let total = chars_len(line);
-    if tail == 0 || tail * 2 > limit || total <= limit + tail {
+    if tail == 0 || tail > limit / 2 || total.saturating_sub(limit) <= tail {
         return clip_to(line, limit, refs);
     }
     let head_limit = limit - tail;
@@ -522,5 +522,14 @@ mod tests {
         let o = opts(Mode::Lossless);
         let mut refs = o.collector();
         assert!(clip_kept_lines(&format!("{}\n", "y".repeat(3000)), &o, &mut refs).is_none());
+    }
+
+    #[test]
+    fn an_extreme_tail_budget_falls_back_to_head_only() {
+        let line = "x".repeat(3000);
+        let mut refs = opts(Mode::Recoverable).collector();
+        let actual = clip_line(&line, 512, usize::MAX, &mut refs);
+        let mut expected_refs = opts(Mode::Recoverable).collector();
+        assert_eq!(actual, clip_to(&line, 512, &mut expected_refs));
     }
 }

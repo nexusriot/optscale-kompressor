@@ -89,14 +89,20 @@ pub struct SeenText {
 }
 
 /// A line-number column as file readers print one: `    12\t`, `12→`,
-/// `12:`, `12: `, `12 | `. The number has to be followed by one of these, so a
-/// timestamp's `12:34:56` reads as the number 12 only when the run around it
-/// also counts up by one — which a column of timestamps does not.
+/// `12:`, `12: `, `12 | `. Clock-shaped prefixes are excluded separately:
+/// hourly events can count up by one just like a file's line numbers.
 static NUMBERED: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\s*(\d{1,9})(?:\t|\u{2192}|: ?| \| ?)").unwrap());
 
+static CLOCK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^[ \t]*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:[ \t]|$|Z|[+-]\d{2})").unwrap()
+});
+
 /// A line's number and the text after its number column.
 fn numbered(line: &str) -> Option<(u64, &str)> {
+    if CLOCK.is_match(line) {
+        return None;
+    }
     let caps = NUMBERED.captures(line)?;
     let n = caps.get(1)?.as_str().parse().ok()?;
     Some((n, &line[caps.get(0)?.end()..]))
@@ -785,5 +791,28 @@ mod tests {
         b.push("an unrelated later message");
         let text = numbered_read(4, 15);
         assert_eq!(a.fold(&text, &opts()), b.fold(&text, &opts()));
+    }
+
+    #[test]
+    fn hourly_timestamps_are_not_renumbered_file_reads() {
+        for suffix in [":00:00", ":00"] {
+            let log = |start: usize| {
+                (0..5)
+                    .map(|i| {
+                        format!(
+                            "{:02}{suffix} worker-{i} completed its scheduled maintenance",
+                            start + i
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut seen = SeenText::default();
+            seen.push(&log(10));
+            assert!(
+                seen.fold(&log(15), &opts()).is_none(),
+                "new event times must survive"
+            );
+        }
     }
 }

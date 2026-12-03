@@ -297,10 +297,8 @@ pub struct EngineOptions {
     pub long_line_tail_chars: usize,
 
     /// Handle-free reversible folds (`crate::reversible`): `grep -n` output
-    /// grouped under one heading per file, colour escape codes taken out of
-    /// terminal output, and padding taken out of markdown tables. Each is an
-    /// exact rewrite the reader can undo, so it mints no fragment and invites
-    /// no retrieval.
+    /// grouped under one heading per file. The fold round-trips byte for byte,
+    /// so it mints no fragment and invites no retrieval.
     pub enable_reversible_folds: bool,
 
     /// Let cross-message de-duplication match a re-read whose line numbers
