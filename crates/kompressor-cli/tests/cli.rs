@@ -2276,3 +2276,101 @@ fn restore_refuses_while_the_service_is_running() {
         .success()
         .stdout(predicate::str::contains("Restored. Start the service."));
 }
+
+/// `kompressor setup` asks the service's binary whether it reads overlays by
+/// exactly this probe (`setup::service::reads_overlays`): a base and one
+/// overlay that changes a value, through `check-config`. This build must pass
+/// it, or setup would refuse to configure a service running this very binary.
+#[test]
+fn check_config_applies_and_names_an_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("probe.toml");
+    std::fs::write(&base, "[engine]\nmode = \"aggressive\"\n").unwrap();
+    std::fs::create_dir(dir.path().join("probe.d")).unwrap();
+    std::fs::write(
+        dir.path().join("probe.d/50.toml"),
+        "[engine]\nmode = \"lossless\"\n",
+    )
+    .unwrap();
+    kompressor()
+        .args(["check-config", "--config"])
+        .arg(&base)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("mode = \"lossless\""))
+        .stderr(predicate::str::contains("# overlay"));
+}
+
+// Linux only: service detection (`systemctl show`) is compiled out elsewhere,
+// so on macOS the simulated unit would never be found.
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_restarts_an_inactive_service_even_when_its_files_are_unchanged() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(&config, format!("[server]\nlisten = \"{address}\"\n")).unwrap();
+    let systemctl = dir.path().join("systemctl");
+    let restarted = dir.path().join("restarted");
+    // Only the user manager has a unit. No real service manager is invoked.
+    std::fs::write(&systemctl, format!(
+        "#!/bin/sh\n[ \"$1\" = --user ] || exit 1\ncase \"$2\" in\nshow) printf '%s\\n' 'LoadState=loaded' 'ActiveState=inactive' 'ExecStart={{ path={} ; argv[]=kompressor serve --config {} ; }}';;\nrestart) printf restarted > '{}';;\nesac\n",
+        env!("CARGO_BIN_EXE_kompressor"), config.display(), restarted.display()
+    )).unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut requests = 0;
+        while requests < 3 && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let _ = socket.read(&mut [0; 1024]);
+                    socket
+                        .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .unwrap();
+                    requests += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        requests
+    });
+    let run = |no_restart: bool| {
+        let mut command = kompressor();
+        command
+            .env("PATH", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("CODEX_HOME", dir.path().join("codex"))
+            .env_remove("OPENAI_API_KEY")
+            .args(["setup", "--agents", "codex", "--yes", "--config"])
+            .arg(&config);
+        if no_restart {
+            command.arg("--no-restart");
+        }
+        command.assert().success();
+    };
+    run(true);
+    assert!(!restarted.exists());
+    let agent_config = dir.path().join("codex/config.toml");
+    let before = std::fs::read_to_string(&agent_config).unwrap();
+    run(false);
+    assert!(
+        restarted.exists(),
+        "an unchanged overlay must not suppress recovery"
+    );
+    assert_eq!(std::fs::read_to_string(agent_config).unwrap(), before);
+    assert_eq!(server.join().unwrap(), 3);
+}

@@ -21,8 +21,8 @@ use crate::detect::{code_starts_at, detect_result, file_joins, strategy_for};
 use crate::diff::crush_diff;
 use crate::gutter::split_line_gutter;
 use crate::listing::crush_listing;
-use crate::logs::{Identity, build_identity, crush_log};
-use crate::markers::{has_envelope, has_marker, redraw_marker, whitespace_only};
+use crate::logs::{Identity, build_identity, crush_log, fold_log};
+use crate::markers::{announces_new_marker, declares_new_envelope, redraw_marker, whitespace_only};
 use crate::mixed::{crush_mixed, has_mixed_content};
 use crate::options::{EngineOptions, TokenGuard};
 use crate::preamble::split_harness_preamble;
@@ -113,7 +113,9 @@ pub fn compress_content<'a>(
         refs.rollback(mark);
         refs.note_gated();
         applied.truncate(applied_before);
-        return (Cow::Borrowed(content), None);
+        // A handle-free fold invites no fetch, so the gate has nothing against
+        // it: it is what this payload can still have.
+        return fold_reversibly(content, (Cow::Borrowed(content), None), opts, applied);
     }
     result
 }
@@ -227,6 +229,9 @@ fn lift_gutter(
 
     let mut inner_opts = opts.clone();
     inner_opts.enable_line_gutter = false;
+    // The numbers are put back on the lines that survive, which a regrouped
+    // layout no longer lines up with.
+    inner_opts.enable_reversible_folds = false;
     // The body is a file the agent read by line number, and the segmenter is
     // not for those (`mixed::has_mixed_content` refuses the numbered form for
     // the same reason). With the column off it no longer looks numbered, so
@@ -439,7 +444,7 @@ fn route<'a>(
     // that is *adopted* brings its own count, so absorbing it up front as well
     // reported every refusal twice.
 
-    match (mixed_candidate, whole) {
+    let routed = match (mixed_candidate, whole) {
         (Some((mixed_out, mixed_kind, mixed_types, mixed_refs)), whole) => {
             let whole_is_better = whole
                 .as_ref()
@@ -448,17 +453,20 @@ fn route<'a>(
                 let (out, kind) = whole.expect("checked above");
                 refs.adopt(whole_scratch);
                 applied.extend(whole_types);
+                let out = clip_after_win(out, kind, opts, refs);
                 (Cow::Owned(out), Some(kind))
             } else {
                 refs.absorb_oversized_refusals(&whole_scratch);
                 refs.adopt(mixed_refs);
                 applied.extend(mixed_types);
-                (Cow::Owned(mixed_out), Some(mixed_kind))
+                let out = clip_after_win(mixed_out, mixed_kind, opts, refs);
+                (Cow::Owned(out), Some(mixed_kind))
             }
         }
         (None, Some((out, kind))) => {
             refs.adopt(whole_scratch);
             applied.extend(whole_types);
+            let out = clip_after_win(out, kind, opts, refs);
             (Cow::Owned(out), Some(kind))
         }
         // Nothing understood this payload. Before giving up, check whether it is
@@ -472,6 +480,85 @@ fn route<'a>(
                 Some((out, kind)) => (Cow::Owned(out), Some(kind)),
                 None => (Cow::Borrowed(content), None),
             }
+        }
+    };
+    fold_reversibly(content, routed, opts, applied)
+}
+
+/// Apply a handle-free reversible fold (`crate::reversible`) to whatever the
+/// route produced, when it makes the result shorter.
+///
+/// On a compressed result it folds the lines the compressor kept; on an
+/// untouched payload it is the whole compression, and it has to pass the same
+/// accounting guard as any other candidate — which it does by round-tripping.
+pub(crate) fn fold_reversibly<'a>(
+    content: &'a str,
+    routed: (Cow<'a, str>, Option<Kind>),
+    opts: &EngineOptions,
+    applied: &mut Vec<Kind>,
+) -> (Cow<'a, str>, Option<Kind>) {
+    if !opts.enable_reversible_folds {
+        return routed;
+    }
+    let (out, kind) = routed;
+    // Only what was read as search output, or what nothing claimed: a log, a
+    // diff or a listing that happens to carry `path:line:` prefixes was read as
+    // that, and regrouping it would change what it looks like to the reader.
+    if !matches!(kind, None | Some(Kind::Search)) {
+        return (out, kind);
+    }
+    let Some(folded) = guarded(|| crate::reversible::heading_search(&out)) else {
+        return (out, kind);
+    };
+    if !shrank(&out, &folded, opts) {
+        return (out, kind);
+    }
+    match kind {
+        Some(kind) => {
+            applied.push(Kind::Reformat);
+            (Cow::Owned(folded), Some(kind))
+        }
+        None => {
+            let mut types = Vec::new();
+            match accounted(content, folded, Kind::Search, opts, &mut types) {
+                Some((checked, kind)) => {
+                    applied.extend(types);
+                    (Cow::Owned(checked), Some(kind))
+                }
+                None => (out, None),
+            }
+        }
+    }
+}
+
+/// Clip the opaque over-long lines a winning compressor kept.
+///
+/// Only for the line-selecting routes, whose kept lines are verbatim input:
+/// source code must still parse, a diff must still read as a patch, a table's
+/// rows are its cells, and JSON clips its own string fields. Mixed output can
+/// contain all of these, so it must keep clipping scoped to typed spans.
+/// Anything the clip could not retain in `recoverable` mode is rolled back,
+/// so it never leaves a marker with nothing behind it.
+pub(crate) fn clip_after_win(
+    out: String,
+    kind: Kind,
+    opts: &EngineOptions,
+    refs: &mut RefCollector,
+) -> String {
+    if !matches!(kind, Kind::Log | Kind::Search | Kind::Text | Kind::Listing) {
+        return out;
+    }
+    let mark = refs.mark();
+    let refused_before = refs.oversized_attempts();
+    match guarded(|| crate::longline::clip_kept_lines(&out, opts, refs)) {
+        Some(clipped)
+            if refs.oversized_attempts() == refused_before && shrank(&out, &clipped, opts) =>
+        {
+            clipped
+        }
+        _ => {
+            refs.rollback(mark);
+            out
         }
     }
 }
@@ -787,7 +874,7 @@ pub(crate) fn arbitrate_config(
         return Some(claimed);
     }
     let claimed_shelved = refs.shelve(mark);
-    let folded = guarded(|| crush_log(content, opts, ctx, refs, Identity::Values));
+    let folded = guarded(|| fold_log(content, opts, ctx, refs, Identity::Values));
     match folded {
         Some(folded) if chars_len(&folded) < chars_len(&claimed) => Some(folded),
         _ => {
@@ -849,10 +936,18 @@ fn accounted(
     opts: &EngineOptions,
     applied: &mut Vec<Kind>,
 ) -> Option<(String, Kind)> {
-    if opts.mode == Mode::Lossless || has_marker(&out) {
+    if opts.enable_reversible_folds && crate::reversible::unfolds_to(content, &out) {
+        // Declared, and undone and compared: nothing was lost. Checked
+        // first so that lossless, which needs no account, still reports it.
+        applied.push(Kind::Reformat);
         return Some((out, kind));
     }
-    if has_envelope(&out) {
+    // A marker or envelope the input already carried accounts for nothing: see
+    // `announces_new_marker`.
+    if opts.mode == Mode::Lossless || announces_new_marker(content, &out) {
+        return Some((out, kind));
+    }
+    if declares_new_envelope(content, &out) {
         // A columnar envelope removes repeated key names and is reversible from
         // its own contents, so it needs no omission marker — but it is not
         // "layout only" either, and without this it would be refused.
@@ -1146,6 +1241,70 @@ mod tests {
         let out = r#"{"__cols__":["a","b"],"__rows__":[[1,2],[3,4],[5,6]]}"#.to_string();
         assert!(accounted(content, out, Kind::Json, &opts, &mut applied).is_some());
         assert_eq!(applied, vec![Kind::Factored]);
+    }
+
+    /// A marker the input already carried does not account for a shrink. Before
+    /// the guard asked whether the marker was *new*, a payload quoting
+    /// `[... 3 lines omitted]` let a compressor drop lines without a word.
+    #[test]
+    fn a_marker_already_in_the_input_accounts_for_nothing() {
+        let mut applied = Vec::new();
+        let opts = EngineOptions {
+            mode: Mode::Aggressive,
+            ..Default::default()
+        };
+        let content = "header\n[... 3 lines omitted]\nalpha\nbeta\ngamma\ndelta\n";
+        // lines dropped, no marker of its own: only the quoted one survives
+        let out = "header\n[... 3 lines omitted]\nalpha\n".to_string();
+        assert!(accounted(content, out, Kind::Text, &opts, &mut applied).is_none());
+        let spoofed_handle = "x ref:k_AAAAAAAAAAAA\none\ntwo\nthree\nfour\n";
+        let out = "x ref:k_AAAAAAAAAAAA\none\n".to_string();
+        assert!(accounted(spoofed_handle, out, Kind::Text, &opts, &mut applied).is_none());
+    }
+
+    /// The same input compressed honestly is still accepted, even when the
+    /// compressor folded the quoted markers away and the literal count fell.
+    #[test]
+    fn a_new_marker_on_marker_bearing_input_is_accepted() {
+        let mut applied = Vec::new();
+        let opts = EngineOptions {
+            mode: Mode::Aggressive,
+            ..Default::default()
+        };
+        let content = "a [×2]\nb [×2]\nc [×2]\nd\ne\n";
+        let out = "a [×2]\n[... 4 log lines omitted]".to_string();
+        assert!(accounted(content, out, Kind::Log, &opts, &mut applied).is_some());
+    }
+
+    #[test]
+    fn an_envelope_already_in_the_input_accounts_for_nothing() {
+        let mut applied = Vec::new();
+        let opts = EngineOptions {
+            mode: Mode::Aggressive,
+            ..Default::default()
+        };
+        let content = r#"{"__cols__":["a"],"__rows__":[[1],[2],[3],[4]]}"#;
+        let out = r#"{"__cols__":["a"],"__rows__":[[1]]}"#.to_string();
+        assert!(accounted(content, out, Kind::Json, &opts, &mut applied).is_none());
+    }
+
+    #[test]
+    fn post_clipping_respects_the_token_guard_and_rolls_back_refs() {
+        let out = format!("{}{}", "x".repeat(120), " ".repeat(500));
+        let opts = EngineOptions {
+            token_guard: TokenGuard::Tokens,
+            ..Default::default()
+        };
+        let mut refs = opts.collector();
+        let clipped = clip_after_win(out.clone(), Kind::Log, &opts, &mut refs);
+        assert_eq!(
+            clipped, out,
+            "a marker costs more tokens than the spaces it removes"
+        );
+        assert!(
+            refs.pairs().is_empty(),
+            "the rejected clip must not leave a fragment"
+        );
     }
 
     #[test]
