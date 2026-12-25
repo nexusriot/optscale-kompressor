@@ -889,7 +889,8 @@ impl RefStore for RedisRefStore {
         let mut last_accessed = timing.last_accessed;
         if touch {
             self.checked(&self.touch_commands(&key, timing, now))?;
-            last_accessed = now;
+            // What the touch wrote: a clock behind the last touch moves nothing.
+            last_accessed = now.max(timing.last_accessed);
         }
         Ok(Lookup::Hit(RefRecord {
             id: *id,

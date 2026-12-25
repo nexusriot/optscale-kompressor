@@ -59,6 +59,7 @@ pub mod preamble;
 pub mod read_lifecycle;
 pub mod redraw;
 pub mod refs;
+pub mod reversible;
 pub mod search;
 pub mod tabular;
 pub mod text;

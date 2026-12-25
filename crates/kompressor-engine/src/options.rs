@@ -347,6 +347,31 @@ pub struct EngineOptions {
     /// [`crate::longline`]. `0` disables it.
     pub max_line_chars: usize,
 
+    /// Characters of a clipped line's end kept after the elision, so the
+    /// reader sees how an opaque blob closes (a checksum, a closing bracket,
+    /// a `sourceMappingURL`) as well as how it opens. The idea is Headroom's
+    /// dense-line elider, which keeps a head and an 80-character tail. `0`, the
+    /// default, keeps the head only: see `longline::DEFAULT_TAIL_CHARS` for the
+    /// replay that decided it.
+    pub long_line_tail_chars: usize,
+
+    /// Handle-free reversible folds (`crate::reversible`): `grep -n` output
+    /// grouped under one heading per file. The fold round-trips byte for byte,
+    /// so it mints no fragment and invites no retrieval.
+    pub enable_reversible_folds: bool,
+
+    /// Let cross-message de-duplication match a re-read whose line numbers
+    /// moved by a constant, as they do after an edit above the region read
+    /// twice. See `crate::crossturn`.
+    pub crossturn_renumbered: bool,
+
+    /// Keep the first line of a Python docstring visible above an elided
+    /// body's marker. See `crate::code`. Off by default: it costs the
+    /// `source_code` bucket 0.56 points of coverage on the committed corpus,
+    /// and what it buys — fewer agents acting on a body they never fetched —
+    /// is a retention gain the corpus bench cannot see.
+    pub code_keep_docstring_line: bool,
+
     /// Fall back to duplicate folding when the chosen compressor declines a
     /// payload that is mostly repeated lines.
     ///
@@ -356,6 +381,14 @@ pub struct EngineOptions {
     /// payloads — warning spew shaped like YAML, repeated compiler invocations
     /// shaped like source.
     pub enable_fold_fallback: bool,
+
+    /// Announce each run of log lines the scorer dropped where it was, rather
+    /// than with one marker after everything kept.
+    ///
+    /// A single trailing marker reads as "what follows came after": on an MCP
+    /// git server's commit history the newest commits went behind it and a
+    /// week-old one passed for the latest. Off reproduces the recorded vectors.
+    pub log_markers_in_place: bool,
 
     /// Hold lossless mode to its promise.
     ///
@@ -485,7 +518,12 @@ impl Default for EngineOptions {
             enable_line_gutter: true,
             enable_cross_turn_dedup: true,
             max_line_chars: crate::longline::DEFAULT_MAX_LINE_CHARS,
+            long_line_tail_chars: crate::longline::DEFAULT_TAIL_CHARS,
+            enable_reversible_folds: true,
+            crossturn_renumbered: true,
+            code_keep_docstring_line: false,
             enable_fold_fallback: true,
+            log_markers_in_place: true,
             strict_lossless: true,
             search_max_files: 8,
             diff_max_files: 8,
@@ -615,7 +653,12 @@ pub struct EngineOptionsPatch {
     pub enable_line_gutter: Option<bool>,
     pub max_line_chars: Option<usize>,
     pub max_compress_bytes: Option<usize>,
+    pub long_line_tail_chars: Option<usize>,
+    pub enable_reversible_folds: Option<bool>,
+    pub crossturn_renumbered: Option<bool>,
+    pub code_keep_docstring_line: Option<bool>,
     pub enable_fold_fallback: Option<bool>,
+    pub log_markers_in_place: Option<bool>,
     pub strict_lossless: Option<bool>,
     pub search_max_files: Option<usize>,
     pub diff_max_files: Option<usize>,
@@ -672,7 +715,12 @@ impl EngineOptionsPatch {
             enable_line_gutter,
             max_line_chars,
             max_compress_bytes,
+            long_line_tail_chars,
+            enable_reversible_folds,
+            crossturn_renumbered,
+            code_keep_docstring_line,
             enable_fold_fallback,
+            log_markers_in_place,
             strict_lossless,
             search_max_files,
             diff_max_files,
@@ -694,168 +742,9 @@ impl EngineOptionsPatch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_default_mode_is_recoverable() {
-        assert_eq!(EngineOptions::default().mode, Mode::Recoverable);
-    }
-
-    /// Every field a request may override has to land. The patch accepts
-    /// unknown keys nowhere, so a field that is declared but not applied is
-    /// the one way an override can be silently dropped — which is what
-    /// happened to `enable_line_gutter` and `max_line_chars`.
-    ///
-    /// Driven from the serialised shapes so a field added to the patch later
-    /// is covered without anyone remembering to extend this test.
-    #[test]
-    fn every_field_of_a_patch_lands_in_the_merged_options() {
-        use serde_json::{Value, json};
-        let defaults = serde_json::to_value(EngineOptions::default()).unwrap();
-        let fields = serde_json::to_value(EngineOptionsPatch::default()).unwrap();
-        let fields = fields.as_object().unwrap();
-        assert!(
-            fields.len() > 30,
-            "the patch lost its fields: {}",
-            fields.len()
-        );
-        for name in fields.keys() {
-            let default = defaults
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} is in the patch but not in the options"));
-            let (sent, expected): (Value, Value) = match (name.as_str(), default) {
-                ("mode", _) => (json!("aggressive"), json!("aggressive")),
-                ("token_guard", _) => (json!("tokens"), json!("tokens")),
-                ("protected_roles", _) => (json!("critic"), json!(["critic"])),
-                (_, Value::Bool(b)) => (json!(!b), json!(!b)),
-                (_, Value::Number(n)) => {
-                    let v = n.as_u64().expect("an unsigned knob") + 7;
-                    (json!(v), json!(v))
-                }
-                (_, other) => panic!("{name}: no way to vary a {other:?}"),
-            };
-            assert_ne!(
-                &expected, default,
-                "{name}: the probe must differ from the default"
-            );
-            let patch: EngineOptionsPatch =
-                serde_json::from_value(json!({ name.as_str(): sent })).unwrap();
-            let merged = serde_json::to_value(EngineOptions::default().merged(&patch)).unwrap();
-            assert_eq!(
-                merged[name.as_str()],
-                expected,
-                "{name} was sent and ignored"
-            );
-            // And nothing else moved.
-            for (other, value) in defaults.as_object().unwrap() {
-                if other != name {
-                    assert_eq!(&merged[other.as_str()], value, "{name} changed {other}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_model_and_the_instructions_are_protected_by_default() {
-        let opts = EngineOptions::default();
-        assert!(opts.is_protected_role("assistant"));
-        assert!(opts.is_protected_role("System"));
-        assert!(opts.is_protected_role("developer"));
-        assert!(
-            !opts.is_protected_role("user"),
-            "harnesses deliver tool output as user"
-        );
-        assert!(!opts.is_protected_role("tool"));
-    }
-
-    #[test]
-    fn an_empty_role_override_disables_the_gate() {
-        let patch = EngineOptionsPatch {
-            protected_roles: Some(String::new()),
-            ..Default::default()
-        };
-        let opts = EngineOptions::default().merged(&patch);
-        assert!(opts.protected_roles.is_empty());
-        assert!(!opts.is_protected_role("assistant"));
-    }
-
-    #[test]
-    fn an_override_can_extend_protection() {
-        let patch = EngineOptionsPatch {
-            protected_roles: Some("assistant, tool".into()),
-            ..Default::default()
-        };
-        let opts = EngineOptions::default().merged(&patch);
-        assert!(opts.is_protected_role("tool"));
-        assert!(!opts.is_protected_role("system"));
-    }
-
-    #[test]
-    fn merging_leaves_unset_fields_alone() {
-        let base = EngineOptions::default();
-        let patch = EngineOptionsPatch {
-            max_array_items: Some(40),
-            ..Default::default()
-        };
-        let merged = base.merged(&patch);
-        assert_eq!(merged.max_array_items, 40);
-        assert_eq!(merged.max_field_chars, base.max_field_chars);
-        assert_eq!(merged.mode, base.mode);
-    }
-
-    #[test]
-    fn a_recoverable_collector_retains_and_the_others_do_not() {
-        let mut opts = EngineOptions::default();
-        assert!(opts.collector().is_enabled());
-        opts.mode = Mode::Aggressive;
-        assert!(!opts.collector().is_enabled());
-        opts.mode = Mode::Lossless;
-        assert!(!opts.collector().is_enabled());
-    }
-
-    #[test]
-    fn validation_rejects_nonsense() {
-        let mut opts = EngineOptions::default();
-        assert!(opts.validate().is_ok());
-        opts.max_field_chars = 4;
-        assert!(opts.validate().is_err());
-    }
-}
+#[path = "options_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod measured_defaults {
-    use super::*;
-
-    /// Two knobs ship off because measurement said so, not because they are
-    /// unfinished. Pinning the defaults keeps a later reader from "fixing" them
-    /// on the reasoning alone, which is what makes them tempting.
-    #[test]
-    fn the_knobs_that_measured_worse_are_off() {
-        let opts = EngineOptions::default();
-        assert!(
-            !opts.enable_preamble_aware_detection,
-            "classifying without the harness frame is more accurate and compressed \
-             0.30pp worse on a real corpus"
-        );
-        assert_eq!(
-            opts.token_guard,
-            TokenGuard::Chars,
-            "the A/B is in (2 of 894 corpus payloads, 0 of 161 captured); turning it \
-             on is a baseline re-record, see `TokenGuard::Tokens`"
-        );
-    }
-
-    /// And the ones that measured better are on.
-    #[test]
-    fn the_knobs_that_measured_better_are_on() {
-        let opts = EngineOptions::default();
-        assert!(opts.enable_fold_fallback, "worth +0.92pp coverage");
-        assert!(
-            opts.enable_line_gutter,
-            "worth +0.61pp coverage, but only arbitrated"
-        );
-        assert!(opts.enable_lossy_key_factoring);
-        assert!(opts.strict_lossless);
-    }
-}
+#[path = "options_measured_defaults_tests.rs"]
+mod measured_defaults;

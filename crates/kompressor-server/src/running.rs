@@ -14,16 +14,18 @@ use serde_json::Value;
 
 /// The proxy settings that are off, or at a conservative value, unless a
 /// deployment chose otherwise: the ones worth seeing at a glance.
-const OPT_IN: [&str; 18] = [
+const OPT_IN: [&str; 20] = [
     "compress",
     "retrieve_tool",
     "frozen_prefix",
     "cache_ttl",
     "cache_keep_warm",
+    "cache_keep_warm_zero_tokens",
     "prompt_cache_retention",
     "prompt_cache_key",
     "tools_order",
     "sticky_beta",
+    "retrieve_replay",
     "tools_compact",
     "tools_defer",
     "output_shaping",

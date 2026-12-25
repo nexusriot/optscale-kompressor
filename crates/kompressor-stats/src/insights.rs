@@ -124,7 +124,45 @@ pub struct ErrorBucket {
     pub errors: u64,
 }
 fn ratio(n: i64, d: i64) -> Option<f64> {
-    (d > 0).then(|| n as f64 / d as f64)
+    (d > 0).then_some(n as f64 / d as f64)
+}
+
+/// The band a request's prompt falls in, by the provider's own count.
+fn prompt_size(prompt: Option<i64>) -> &'static str {
+    match prompt {
+        None => "unreported",
+        Some(n) if n < 4096 => "under 4K",
+        Some(n) if n < 16384 => "4K–16K",
+        Some(n) if n < 65536 => "16K–64K",
+        Some(_) => "64K+",
+    }
+}
+/// Requests, errors and latencies by dimension and name.
+type Groups = BTreeMap<(String, String), (u64, u64, Vec<f64>)>;
+fn latency_groups(groups: Groups) -> Vec<LatencyGroup> {
+    groups
+        .into_iter()
+        .map(
+            |((dimension, name), (requests, errors, values))| LatencyGroup {
+                dimension,
+                name,
+                requests,
+                errors,
+                latency: distribution(values),
+            },
+        )
+        .collect()
+}
+/// Requests and errors by the bucket they started in.
+fn error_buckets(timeline: BTreeMap<i64, (u64, u64)>) -> Vec<ErrorBucket> {
+    timeline
+        .into_iter()
+        .map(|(time_ms, (requests, errors))| ErrorBucket {
+            time_ms,
+            requests,
+            errors,
+        })
+        .collect()
 }
 
 impl StatsReader {
@@ -151,7 +189,7 @@ impl StatsReader {
         result.saved_gross=self.conn.query_row("SELECT coalesce(SUM(tokens_in-tokens_out),0) FROM optimization_events WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 AND coalesce(outcome,'')<>'discarded'",params![tenant,from,to],|r|r.get(0))?;
         result.debit_to_gross = ratio(result.retrieved_tokens, result.saved_gross);
         let sql = "WITH o AS (SELECT request_id,SUM(CASE WHEN coalesce(outcome,'')<>'discarded' THEN tokens_in-tokens_out ELSE 0 END) gross FROM optimization_events WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 GROUP BY request_id), r AS (SELECT request_id,MIN(time_ms) time_ms,SUM(CASE WHEN found=1 AND withheld=0 THEN returned_tokens ELSE 0 END) debit FROM retrieval_events WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 AND request_id IS NOT NULL GROUP BY request_id), p AS (SELECT request_id,MAX(conversation) conversation,SUM(retrieve_rounds) rounds FROM proxy_requests WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 AND keep_warm=0 GROUP BY request_id) SELECT r.request_id,p.conversation,r.time_ms,coalesce(o.gross,0),r.debit,coalesce(p.rounds,0) FROM r LEFT JOIN o ON o.request_id=r.request_id LEFT JOIN p ON p.request_id=r.request_id ORDER BY r.debit-coalesce(o.gross,0) DESC,r.request_id";
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params![tenant, from, to])?;
         while let Some(r) = rows.next()? {
             result.requests_total += 1;
@@ -173,7 +211,7 @@ impl StatsReader {
         // A missing fingerprint cannot establish that two asks share a
         // conversation: keep those under their individual request IDs.
         let sql = "WITH asks AS (SELECT r.ref,r.returned_tokens,r.found,r.withheld,r.request_id,(SELECT p.conversation FROM proxy_requests p WHERE p.tenant=r.tenant AND p.request_id=r.request_id AND p.keep_warm=0 LIMIT 1) conversation FROM retrieval_events r WHERE r.tenant=?1 AND r.time_ms>=?2 AND r.time_ms<?3) SELECT conversation,ref,COUNT(*),SUM(CASE WHEN found=1 AND withheld=0 THEN returned_tokens ELSE 0 END) FROM asks WHERE request_id IS NOT NULL GROUP BY coalesce(conversation,'request:'||request_id),ref HAVING COUNT(*)>1 ORDER BY 4 DESC,2";
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params![tenant, from, to])?;
         while let Some(r) = rows.next()? {
             result.repeated_refs_total += 1;
@@ -186,7 +224,7 @@ impl StatsReader {
                 });
             }
         }
-        let mut stmt=self.conn.prepare("SELECT CASE WHEN retrieve_rounds=0 THEN '0' WHEN retrieve_rounds=1 THEN '1' WHEN retrieve_rounds<=3 THEN '2–3' WHEN retrieve_rounds<=7 THEN '4–7' ELSE '8+' END,COUNT(*) FROM proxy_requests WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 AND keep_warm=0 GROUP BY 1 ORDER BY MIN(retrieve_rounds)")?;
+        let mut stmt=self.conn.prepare_cached("SELECT CASE WHEN retrieve_rounds=0 THEN '0' WHEN retrieve_rounds=1 THEN '1' WHEN retrieve_rounds<=3 THEN '2–3' WHEN retrieve_rounds<=7 THEN '4–7' ELSE '8+' END,COUNT(*) FROM proxy_requests WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 AND keep_warm=0 GROUP BY 1 ORDER BY MIN(retrieve_rounds)")?;
         result.rounds = stmt
             .query_map(params![tenant, from, to], |r| {
                 Ok(CountBucket {
@@ -206,7 +244,11 @@ impl StatsReader {
     ) -> Result<LatencyReport, StatsError> {
         let _snapshot = self.conn.unchecked_transaction()?;
         let rows_total:i64=self.conn.query_row("SELECT COUNT(*) FROM proxy_requests WHERE tenant=?1 AND time_ms>=?2 AND time_ms<?3 AND keep_warm=0",params![tenant,from,to],|r|r.get(0))?;
-        let mut stmt=self.conn.prepare("SELECT p.request_id,p.conversation,p.time_ms,p.model,p.total_ms,p.upstream_ms,p.retrieve_rounds,p.status,p.error,CASE WHEN p.api_family='anthropic_messages' AND p.prompt_tokens IS NOT NULL THEN p.prompt_tokens+coalesce(p.cache_read_tokens,0)+coalesce(p.cache_write_tokens,0) ELSE p.prompt_tokens END,p.timing_json,(SELECT SUM(o.engine_ms) FROM optimization_events o WHERE o.tenant=p.tenant AND o.request_id=p.request_id AND o.time_ms>=?2 AND o.time_ms<?3) FROM proxy_requests p WHERE p.tenant=?1 AND p.time_ms>=?2 AND p.time_ms<?3 AND p.keep_warm=0 ORDER BY p.time_ms DESC,p.id DESC LIMIT ?4")?;
+        // `+o.tenant`: look each request's runs up by request id. Without
+        // `ANALYZE` statistics SQLite prefers the (tenant, time) index for the
+        // bounded time range, and so reads the whole window again for every
+        // request in it — minutes, for a month of traffic.
+        let mut stmt=self.conn.prepare_cached("SELECT p.request_id,p.conversation,p.time_ms,p.model,p.total_ms,p.upstream_ms,p.retrieve_rounds,p.status,p.error,CASE WHEN p.api_family='anthropic_messages' AND p.prompt_tokens IS NOT NULL THEN p.prompt_tokens+coalesce(p.cache_read_tokens,0)+coalesce(p.cache_write_tokens,0) ELSE p.prompt_tokens END,p.timing_json,(SELECT SUM(o.engine_ms) FROM optimization_events o WHERE +o.tenant=p.tenant AND o.request_id=p.request_id AND o.time_ms>=?2 AND o.time_ms<?3) FROM proxy_requests p WHERE p.tenant=?1 AND p.time_ms>=?2 AND p.time_ms<?3 AND p.keep_warm=0 ORDER BY p.time_ms DESC,p.id DESC LIMIT ?4")?;
         let mut rows = stmt.query(params![tenant, from, to, MAX_LATENCY_ROWS as i64])?;
         let (mut total, mut upstream, mut first, mut engine, mut retrieve, mut attempts) = (
             Vec::new(),
@@ -216,7 +258,7 @@ impl StatsReader {
             Vec::new(),
             Vec::new(),
         );
-        let mut groups = BTreeMap::<(String, String), (u64, u64, Vec<f64>)>::new();
+        let mut groups = Groups::new();
         let mut slow = Vec::new();
         let mut timeline = BTreeMap::<i64, (u64, u64)>::new();
         let (mut count, mut errors, mut with_timing) = (0, 0, 0);
@@ -265,13 +307,7 @@ impl StatsReader {
                 attempts.extend(t.attempts.iter().map(|a| a.duration_ms));
             }
             let prompt: Option<i64> = r.get(9)?;
-            let size = match prompt {
-                None => "unreported",
-                Some(n) if n < 4096 => "under 4K",
-                Some(n) if n < 16384 => "4K–16K",
-                Some(n) if n < 65536 => "16K–64K",
-                Some(_) => "64K+",
-            };
+            let size = prompt_size(prompt);
             for (dim, name) in [
                 (
                     "model",
@@ -326,27 +362,9 @@ impl StatsReader {
             engine: distribution(engine),
             retrieval_execution: distribution(retrieve),
             attempt_wait: distribution(attempts),
-            groups: groups
-                .into_iter()
-                .map(
-                    |((dimension, name), (requests, errors, values))| LatencyGroup {
-                        dimension,
-                        name,
-                        requests,
-                        errors,
-                        latency: distribution(values),
-                    },
-                )
-                .collect(),
+            groups: latency_groups(groups),
             slowest: slow,
-            errors_over_time: timeline
-                .into_iter()
-                .map(|(time_ms, (requests, errors))| ErrorBucket {
-                    time_ms,
-                    requests,
-                    errors,
-                })
-                .collect(),
+            errors_over_time: error_buckets(timeline),
             raw_only: true,
         })
     }

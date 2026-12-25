@@ -1,0 +1,5 @@
+Usage: kompressor hook uninstall cursor [OPTIONS]
+
+Options:
+      --project  The install in the current workspace's .cursor directory
+  -h, --help     Print help

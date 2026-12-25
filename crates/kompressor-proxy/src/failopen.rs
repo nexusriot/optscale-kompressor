@@ -34,7 +34,7 @@ pub enum Stage {
     Discarded,
     /// The retrieve tool could not be added to the outgoing request.
     Inject,
-    /// A retrieve round failed upstream, so the previous response stands.
+    /// A retrieve round failed after the original request was sent.
     RetrieveRound,
     /// A stability guard under `enforce` found a fault the rewrite
     /// introduced, so the client's original went out. See [`crate::guard`].
@@ -105,7 +105,11 @@ impl FailOpen {
                 first.set(Some(stage));
             }
         });
-        tracing::warn!(stage = stage.as_str(), %reason, "forwarding the request as it arrived");
+        if stage == Stage::RetrieveRound {
+            tracing::warn!(stage = stage.as_str(), %reason, "upstream retrieve round failed");
+        } else {
+            tracing::warn!(stage = stage.as_str(), %reason, "forwarding the request as it arrived");
+        }
     }
 
     /// How often each stage has given up.

@@ -16,11 +16,14 @@ use http::{HeaderMap, Method, StatusCode};
 use serde_json::Value;
 
 use crate::bodycodec::BodyEncoding;
+use crate::client::{self, Lease, UpstreamClient};
 use crate::retention;
 
 /// A request in flight to the provider.
 pub(crate) struct Outbound {
-    client: reqwest::Client,
+    /// Asked for a client on every send, not once: a retrieve round minutes
+    /// after the first send goes on whatever connection is current then.
+    upstream: UpstreamClient,
     method: Method,
     url: String,
     headers: HeaderMap,
@@ -65,7 +68,7 @@ impl Outbound {
     }
 
     pub(crate) fn new(
-        client: reqwest::Client,
+        upstream: UpstreamClient,
         method: Method,
         url: String,
         headers: HeaderMap,
@@ -73,7 +76,7 @@ impl Outbound {
         encoding: BodyEncoding,
     ) -> Outbound {
         Outbound {
-            client,
+            upstream,
             method,
             url,
             headers,
@@ -168,32 +171,48 @@ impl Outbound {
     /// A body carrying a `prompt_cache_retention` this proxy added is sent
     /// without it once the upstream has refused it, and the request that is
     /// refused is sent again without it, so the setting can cost a round trip
-    /// but never a request. Every other answer comes back as it arrived.
+    /// but never a request.
+    ///
+    /// A `403` from the provider's edge — the network refused, not the key —
+    /// replaces the shared client and sends the request once more on a new
+    /// connection: the one refused may be on a route the network has since
+    /// left (see [`crate::client`]). The edge refused it before the API saw
+    /// it, so sending it again cannot do anything twice. Every other answer
+    /// comes back as it arrived.
     pub(crate) async fn send(&self) -> reqwest::Result<reqwest::Response> {
+        let lease = self.upstream.get();
+        let response = self.send_on(&lease).await?;
+        match after_edge_refusal(&self.upstream, &lease, response, &self.path()).await? {
+            EdgeRefusal::Relay(response) => Ok(response),
+            EdgeRefusal::Retry(fresh) => self.send_on(&fresh).await,
+        }
+    }
+
+    async fn send_on(&self, lease: &Lease) -> reqwest::Result<reqwest::Response> {
         let Some(guard) = &self.retention else {
-            return self.send_body(self.body.clone()).await;
+            return self.send_body(lease, self.body.clone()).await;
         };
         if guard.refused() {
             // A retrieve round extends the body it was given, field and all.
             let body = guard
                 .strip(&self.body, self.encoding)
                 .unwrap_or_else(|| self.body.clone());
-            return self.send_body(body).await;
+            return self.send_body(lease, body).await;
         }
         // Once per field this request was given: an upstream that reports one
         // unknown parameter at a time refuses the second only after the first
         // is gone, and the client sent neither.
         let mut body = self.body.clone();
         for _ in 0..=guard.fields() {
-            let response = self.send_body(body.clone()).await?;
+            let response = self.send_body(lease, body.clone()).await?;
             if response.status() != StatusCode::BAD_REQUEST {
                 return Ok(response);
             }
             // An error is small; reading it is the only way to know whose it is.
-            let status = response.status();
-            let version = response.version();
-            let headers = response.headers().clone();
-            let bytes = response.bytes().await?;
+            let (bytes, head) = match sniff(response).await? {
+                Sniffed::Passed(response) => return Ok(response),
+                Sniffed::Read { bytes, head } => (bytes, head),
+            };
             // Stripped from the original each time: every field refused so
             // far comes out, and a refusal that names nothing new ends it.
             match guard
@@ -202,24 +221,18 @@ impl Outbound {
                 .flatten()
             {
                 Some(stripped) if stripped != body => body = stripped,
-                _ => {
-                    let mut rebuilt = http::Response::new(bytes);
-                    *rebuilt.status_mut() = status;
-                    *rebuilt.version_mut() = version;
-                    *rebuilt.headers_mut() = headers;
-                    return Ok(reqwest::Response::from(rebuilt));
-                }
+                _ => return Ok(head.rebuild(bytes.into())),
             }
         }
-        self.send_body(body).await
+        self.send_body(lease, body).await
     }
 
-    async fn send_body(&self, body: Bytes) -> reqwest::Result<reqwest::Response> {
+    async fn send_body(&self, lease: &Lease, body: Bytes) -> reqwest::Result<reqwest::Response> {
         let mut headers = self.headers.clone();
         if let Some(signer) = &self.signer {
             signer.sign(self.method.as_str(), &self.url, &mut headers, &body);
         }
-        let mut request = self
+        let mut request = lease
             .client
             .request(self.method.clone(), &self.url)
             .headers(headers)
@@ -229,6 +242,18 @@ impl Outbound {
         }
         let began = Instant::now();
         let result = request.send().await;
+        if let Ok(response) = &result {
+            // Which address answered, so a connection on a route the network
+            // has left can be seen for what it is.
+            tracing::debug!(
+                path = %self.path(),
+                status = response.status().as_u16(),
+                remote = ?response.remote_addr(),
+                version = ?response.version(),
+                generation = lease.generation,
+                "upstream answered"
+            );
+        }
         if let Err(error) = &result {
             // Display alone drops the nested transport cause. Keep phase and
             // classification without logging credentials, payloads or URL queries.
@@ -261,5 +286,240 @@ impl Outbound {
     /// it. Cloned before the `Outbound` is moved into the path that sends it.
     pub(crate) fn waited(&self) -> Arc<AtomicU64> {
         self.waited_us.clone()
+    }
+}
+
+/// Why a buffered upstream reply could not be read whole.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    /// The connection failed or the body ended early.
+    Transport(reqwest::Error),
+    /// The body is, or would grow, larger than `proxy.max_body_bytes`.
+    TooLarge { limit: usize },
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BodyError::Transport(error) => error.fmt(f),
+            BodyError::TooLarge { limit } => write!(
+                f,
+                "the upstream response is larger than proxy.max_body_bytes ({limit} bytes)"
+            ),
+        }
+    }
+}
+
+impl From<reqwest::Error> for BodyError {
+    fn from(error: reqwest::Error) -> Self {
+        BodyError::Transport(error)
+    }
+}
+
+/// What to do with an answer, as [`after_edge_refusal`] decides it.
+pub(crate) enum EdgeRefusal {
+    /// Hand it on: it is not the edge's refusal, or no new connection is to be
+    /// had. Rebuilt from what was read when the body had to be looked at.
+    Relay(reqwest::Response),
+    /// The edge refused the network: send the same request again on this.
+    Retry(Lease),
+}
+
+/// Whether `response`, sent on `lease`, is the provider's edge refusing the
+/// network the connection is on, and if so, the new client to send again on.
+///
+/// The one place both callers decide this: the request path
+/// ([`Outbound::send`]) and the keep-warm pings, which would otherwise stop
+/// keeping a conversation warm over a connection the VPN has left behind. See
+/// [`crate::client`].
+pub(crate) async fn after_edge_refusal(
+    upstream: &UpstreamClient,
+    lease: &Lease,
+    response: reqwest::Response,
+    path: &str,
+) -> reqwest::Result<EdgeRefusal> {
+    if response.status() != StatusCode::FORBIDDEN {
+        return Ok(EdgeRefusal::Relay(response));
+    }
+    let (bytes, head) = match sniff(response).await? {
+        Sniffed::Passed(response) => return Ok(EdgeRefusal::Relay(response)),
+        Sniffed::Read { bytes, head } => (bytes, head),
+    };
+    if !client::is_edge_refusal(&bytes) {
+        return Ok(EdgeRefusal::Relay(head.rebuild(bytes.into())));
+    }
+    let Some(fresh) = upstream.reconnect(lease) else {
+        tracing::info!(
+            %path,
+            generation = lease.generation,
+            "the upstream's edge refused the request on a new connection too; relaying it"
+        );
+        return Ok(EdgeRefusal::Relay(head.rebuild(bytes.into())));
+    };
+    tracing::info!(
+        %path,
+        generation = fresh.generation,
+        "sending the request the edge refused again on a new connection"
+    );
+    Ok(EdgeRefusal::Retry(fresh))
+}
+
+/// How much of a 400 or 403 reply is read to see whose refusal it is. Such a
+/// refusal is a short JSON error; a longer reply is relayed as it is.
+const REFUSAL_SNIFF_LIMIT: usize = 64 * 1024;
+
+/// A reply read to see what it says, or passed on because it is too long to be
+/// a refusal.
+enum Sniffed {
+    Read { bytes: Bytes, head: Head },
+    Passed(reqwest::Response),
+}
+
+/// What a response is rebuilt from once its body has been read.
+struct Head {
+    status: StatusCode,
+    version: http::Version,
+    headers: HeaderMap,
+}
+
+impl Head {
+    fn rebuild(&self, body: reqwest::Body) -> reqwest::Response {
+        let mut rebuilt = http::Response::new(body);
+        *rebuilt.status_mut() = self.status;
+        *rebuilt.version_mut() = self.version;
+        *rebuilt.headers_mut() = self.headers.clone();
+        reqwest::Response::from(rebuilt)
+    }
+}
+
+/// Read up to [`REFUSAL_SNIFF_LIMIT`] of `response`.
+///
+/// A reply past the limit goes on unread, or with what was read put back in
+/// front, so the caller's own bound still applies to the whole of it.
+async fn sniff(response: reqwest::Response) -> reqwest::Result<Sniffed> {
+    if response
+        .content_length()
+        .is_some_and(|declared| declared > REFUSAL_SNIFF_LIMIT as u64)
+    {
+        return Ok(Sniffed::Passed(response));
+    }
+    let head = Head {
+        status: response.status(),
+        version: response.version(),
+        headers: response.headers().clone(),
+    };
+    let mut response = response;
+    let mut read = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > REFUSAL_SNIFF_LIMIT - read.len() {
+            use futures_util::StreamExt;
+            // Relay the crossing chunk directly. It can be much larger than
+            // the sniff budget, so never copy it into the prefix.
+            let front =
+                futures_util::stream::iter([Ok::<_, reqwest::Error>(read.freeze()), Ok(chunk)]);
+            let body = reqwest::Body::wrap_stream(front.chain(response.bytes_stream()));
+            return Ok(Sniffed::Passed(head.rebuild(body)));
+        }
+        read.extend_from_slice(&chunk);
+    }
+    Ok(Sniffed::Read {
+        bytes: read.freeze(),
+        head,
+    })
+}
+
+/// The whole body of `response`, or an error once it passes `limit` bytes.
+///
+/// `Response::bytes` buffered whatever the provider sent, however large;
+/// requests were bounded by `proxy.max_body_bytes` and replies by nothing.
+/// A declared length over the limit is refused before anything is read, and
+/// an undeclared one stops at the first chunk past it. Either way the caller
+/// gets an error, never a truncated body it could relay as complete.
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Bytes, BodyError> {
+    if response
+        .content_length()
+        .is_some_and(|declared| declared > limit as u64)
+    {
+        return Err(BodyError::TooLarge { limit });
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - body.len() {
+            return Err(BodyError::TooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+/// Run alone so unrelated test allocations cannot inflate the high-water mark.
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "peak RSS measurement, run with --ignored --nocapture --test-threads=1"]
+async fn buffered_reply_peak_memory() {
+    fn kib(field: &str) -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let limit = kompressor_core::config::Config::default()
+        .proxy
+        .max_body_bytes;
+    for size in [limit, limit + 1] {
+        // Generate one chunk at a time, without another copy of the reply.
+        let chunks = (0..size).step_by(65536).map(move |start| {
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; (size - start).min(65536)]))
+        });
+        let response = http::Response::new(reqwest::Body::wrap_stream(futures_util::stream::iter(
+            chunks,
+        )));
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before = kib("VmRSS:");
+        let result = read_bounded(response.into(), limit).await;
+        let peak = kib("VmHWM:");
+        println!(
+            "buffered reply bytes={size} baseline_kib={before} peak_kib={peak} increase_kib={}",
+            peak.saturating_sub(before)
+        );
+        if size == limit {
+            assert_eq!(result.unwrap().len(), limit);
+        } else {
+            assert!(matches!(result, Err(BodyError::TooLarge { .. })));
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bounded_reply_accepts_exact_limit_and_rejects_one_more() {
+    for len in [8, 9] {
+        for declared in [false, true] {
+            let bytes = Bytes::from(vec![42; len]);
+            let body = if declared {
+                reqwest::Body::from(bytes.clone())
+            } else {
+                reqwest::Body::wrap_stream(futures_util::stream::iter([
+                    Ok::<_, std::io::Error>(bytes.slice(..4)),
+                    Ok(bytes.slice(4..)),
+                ]))
+            };
+            let response = http::Response::new(body);
+            let result = read_bounded(response.into(), 8).await;
+            if len == 8 {
+                assert_eq!(result.unwrap(), bytes);
+            } else {
+                assert!(matches!(result, Err(BodyError::TooLarge { limit: 8 })));
+            }
+        }
     }
 }

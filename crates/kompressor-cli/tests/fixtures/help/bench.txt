@@ -1,0 +1,11 @@
+Replay a corpus through the engine
+
+Usage: kompressor bench <COMMAND>
+
+Commands:
+  replay   Replay a corpus and score what came back
+  extract  Build a corpus from what real runs elided, so floors track real traffic
+  price    Price a conversation corpus under the fixed elision gate and the net-cost one: removal value minus expected fetch cost, per provider
+
+Options:
+  -h, --help  Print help

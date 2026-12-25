@@ -21,9 +21,9 @@
 //! agent shares: a reply that is always valid JSON, a deadline, a one-shot
 //! statistics sink, and `emit`.
 
-pub mod cursor;
-pub mod install;
-pub mod shell;
+pub(crate) mod cursor;
+pub(crate) mod install;
+pub(crate) mod shell;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ static REPLIED: AtomicBool = AtomicBool::new(false);
 /// Exactly once: a second call is ignored, so a reply raced by the deadline or
 /// a panic hook cannot produce two documents. A failed write is ignored — the
 /// reader is gone, and nothing printed now would reach it.
-pub fn reply(value: &serde_json::Value) {
+pub(crate) fn reply(value: &serde_json::Value) {
     if REPLIED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -55,16 +55,16 @@ pub fn reply(value: &serde_json::Value) {
 }
 
 /// The empty reply: "change nothing".
-pub fn nothing() -> serde_json::Value {
+pub(crate) fn nothing() -> serde_json::Value {
     serde_json::json!({})
 }
 
 /// Arguments of `kompressor hook cursor`.
-pub struct CursorArgs {
-    pub config: Option<PathBuf>,
+pub(crate) struct CursorArgs {
+    pub(crate) config: Option<PathBuf>,
     /// Force shadow mode, whatever the configuration says. Written into the
     /// command by `install --shadow`.
-    pub shadow: bool,
+    pub(crate) shadow: bool,
 }
 
 /// Run `kompressor hook cursor`: read one event, write one reply, exit 0.
@@ -73,7 +73,7 @@ pub struct CursorArgs {
 /// deadline, a panic — becomes `{}`. On `preToolUse` an invalid reply with
 /// exit 0 *blocks the tool call*, and exit 2 blocks it on any hook, so this
 /// never returns an error and never lets a panic choose the exit status.
-pub fn run_cursor(args: CursorArgs) -> CliResult {
+pub(crate) fn run_cursor(args: CursorArgs) -> CliResult {
     std::panic::set_hook(Box::new(|info| {
         let _ = writeln!(std::io::stderr(), "kompressor hook: internal error: {info}");
         reply(&nothing());
@@ -131,7 +131,7 @@ pub fn run_cursor(args: CursorArgs) -> CliResult {
 
 /// One diagnostic line on standard error, where Cursor logs a hook's output.
 /// Standard output is the protocol.
-pub fn note(message: &str) {
+pub(crate) fn note(message: &str) {
     let _ = writeln!(std::io::stderr(), "kompressor hook: {message}");
 }
 
@@ -139,15 +139,15 @@ pub fn note(message: &str) {
 ///
 /// The writer's batch timer is 100 ms and a hook is gone in 40, so whatever is
 /// sent has to be committed explicitly before exit: [`OneShot::finish`].
-pub struct OneShot {
-    pub sink: StatsSink,
+pub(crate) struct OneShot {
+    pub(crate) sink: StatsSink,
     handle: Option<StatsHandle>,
 }
 
 impl OneShot {
     /// Open the configured `stats.db`, or a sink that records nothing (with
     /// one line on standard error) when it cannot be opened.
-    pub fn open(config: &Config) -> OneShot {
+    pub(crate) fn open(config: &Config) -> OneShot {
         if !config.stats.enabled {
             return OneShot {
                 sink: kompressor_stats::writer::null_sink(),
@@ -184,7 +184,7 @@ impl OneShot {
     }
 
     /// Commit everything sent and stop the writer.
-    pub fn finish(self) {
+    pub(crate) fn finish(self) {
         if let Some(handle) = self.handle
             && let Err(error) = handle.shutdown()
         {
@@ -201,7 +201,7 @@ impl OneShot {
 /// megabytes takes longer than that: every hook would be cut off mid-step,
 /// roll back, and the next would start again. So `install` and `wrap`, which
 /// have no deadline, do it first.
-pub fn prepare_stats(config: &Config) {
+pub(crate) fn prepare_stats(config: &Config) {
     if !config.stats.enabled {
         return;
     }
@@ -220,7 +220,7 @@ pub fn prepare_stats(config: &Config) {
 }
 
 /// Where hook mode keeps its own small state: `$KOMPRESSOR_HOME/installed`.
-pub fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     crate::wrap::paths::Paths::from_env()
         .run_dir()
         .parent()
@@ -229,14 +229,14 @@ pub fn state_dir() -> PathBuf {
 }
 
 /// The file `hook status` reads to say when a hook last ran.
-pub fn last_call_file(agent: &str) -> PathBuf {
+pub(crate) fn last_call_file(agent: &str) -> PathBuf {
     state_dir().join(format!("{agent}-last-call"))
 }
 
 /// Note that a hook ran, best-effort. A managed account can disable user
 /// hooks, and then `install` succeeds and nothing ever fires: this is what
 /// makes that visible instead of silent.
-pub fn touch_last_call(agent: &str, event: &str) {
+pub(crate) fn touch_last_call(agent: &str, event: &str) {
     let path = last_call_file(agent);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -245,7 +245,7 @@ pub fn touch_last_call(agent: &str, event: &str) {
     let _ = std::fs::write(path, line);
 }
 
-pub fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -253,13 +253,13 @@ pub fn now_ms() -> i64 {
 }
 
 /// Arguments of `kompressor hook emit`.
-pub struct EmitArgs {
-    pub file: PathBuf,
-    pub status: i32,
-    pub config: Option<PathBuf>,
-    pub request: Option<String>,
-    pub conversation: Option<String>,
-    pub model: Option<String>,
+pub(crate) struct EmitArgs {
+    pub(crate) file: PathBuf,
+    pub(crate) status: i32,
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) request: Option<String>,
+    pub(crate) conversation: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 /// `kompressor hook emit --status N FILE`: print FILE compressed, delete it,
@@ -269,7 +269,7 @@ pub struct EmitArgs {
 /// output is printed unchanged and the exit status is still `N`: the command
 /// ran, and its result must reach the model one way or the other. The file is
 /// deleted only once something has been printed from it.
-pub fn run_emit(args: EmitArgs) -> ! {
+pub(crate) fn run_emit(args: EmitArgs) -> ! {
     let status = args.status;
     let code = |s: i32| -> i32 { s.clamp(0, 255) };
     let path = args.file.clone();
@@ -439,7 +439,7 @@ fn sweep_captures(dir: &Path) {
 /// rewrite, so a temporary directory that cannot be written is found here —
 /// where declining costs nothing — and not by the shell, where the redirect
 /// would fail and the command would not run at all.
-pub fn create_capture(tool_use_id: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn create_capture(tool_use_id: Option<&str>) -> Option<PathBuf> {
     let dir = std::env::temp_dir();
     sweep_captures(&dir);
     let id: String = tool_use_id
@@ -478,12 +478,12 @@ pub fn create_capture(tool_use_id: Option<&str>) -> Option<PathBuf> {
 
 /// The running binary, made absolute: hooks and rewritten commands run from
 /// directories this process does not choose, with a `PATH` it does not set.
-pub fn exe() -> Option<PathBuf> {
+pub(crate) fn exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
 /// How long ago `ms` was, for humans.
-pub fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let secs = ((now_ms() - ms) / 1000).max(0) as u64;
     let d = Duration::from_secs(secs);
     match secs {

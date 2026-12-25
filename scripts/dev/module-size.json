@@ -1,0 +1,58 @@
+{
+  "function crates/kompressor-cli/src/hook/install/mod.rs::install": {
+    "lines": 257,
+    "reason": "Cursor hook install, written before the size limits and carried over the merge unedited; to be split in a change of its own."
+  },
+  "function crates/kompressor-cli/src/hook/shell.rs::scan": {
+    "lines": 355,
+    "reason": "One shell-command scanner: a single state machine over the command text, written before the size limits and carried over the merge unedited."
+  },
+  "function crates/kompressor-cli/src/main.rs::run": {
+    "lines": 168,
+    "reason": "The command dispatch: one arm per subcommand, no logic of its own."
+  },
+  "function crates/kompressor-core/src/config/env.rs::apply_proxy_field": {
+    "lines": 308,
+    "reason": "One match arm per environment key, two lines each; tests/fixtures/keys.txt covers the keys."
+  },
+  "function crates/kompressor-core/src/config/env.rs::apply_structured": {
+    "lines": 176,
+    "reason": "One match arm per environment key, as apply_proxy_field."
+  },
+  "function crates/kompressor-core/src/config/validate.rs::validate": {
+    "lines": 203,
+    "reason": "One flat list of independent config checks; grew with the Cursor-branch settings in the merge, to be split in a change of its own."
+  },
+  "function crates/kompressor-engine/src/detect.rs::detect_content_with": {
+    "lines": 226,
+    "reason": "One ordered ladder of content probes: the order is the classification, and splitting it would hide which probe wins."
+  },
+  "production crates/kompressor-core/src/config/env.rs": {
+    "lines": 858,
+    "reason": "One match arm per environment key; grew past the limit with the Cursor-branch keys in the merge, to be split in a change of its own."
+  },
+  "production crates/kompressor-engine/src/code.rs": {
+    "lines": 982,
+    "reason": "One compressor and its rules. docs/design/REFACTOR.md 4C keeps it whole."
+  },
+  "production crates/kompressor-engine/src/crusher.rs": {
+    "lines": 992,
+    "reason": "One compressor and its rules. docs/design/REFACTOR.md 4C keeps it whole."
+  },
+  "production crates/kompressor-engine/src/detect.rs": {
+    "lines": 1284,
+    "reason": "The content classifier: one probe per format, read as one table. docs/design/REFACTOR.md 4C keeps it whole."
+  },
+  "production crates/kompressor-engine/src/mixed.rs": {
+    "lines": 973,
+    "reason": "One algorithm, splitting a payload into parts and joining them. docs/design/REFACTOR.md 4C keeps it whole."
+  },
+  "production crates/kompressor-stats/src/schema.rs": {
+    "lines": 944,
+    "reason": "The migration ladder: one SQL constant per schema version, append-only (v18-v21 came with the merge)."
+  },
+  "production crates/kompressor-store/src/redis.rs": {
+    "lines": 968,
+    "reason": "The Redis refs backend, written before the size limits and carried over the merge unedited; to be split in a change of its own."
+  }
+}

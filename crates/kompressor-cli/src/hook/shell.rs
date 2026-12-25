@@ -26,7 +26,7 @@ use std::path::Path;
 
 /// Why a command was left as the model wrote it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Leave {
+pub(crate) enum Leave {
     /// Nothing to run.
     Empty,
     /// It already runs this binary: `kompressor retrieve` must come back whole.
@@ -52,7 +52,7 @@ pub enum Leave {
 }
 
 impl Leave {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Leave::Empty => "empty",
             Leave::OwnBinary => "own_binary",
@@ -580,7 +580,7 @@ fn on_skip_list(words: &[String], skip: &[String]) -> bool {
 }
 
 /// Decide whether `command` may be rewritten.
-pub fn classify(command: &str, skip: &[String]) -> Result<(), Leave> {
+pub(crate) fn classify(command: &str, skip: &[String]) -> Result<(), Leave> {
     if cfg!(windows) {
         return Err(Leave::Platform);
     }
@@ -635,7 +635,7 @@ pub fn classify(command: &str, skip: &[String]) -> Result<(), Leave> {
 
 /// Single-quote a path for `sh`, or `None` when it cannot be done without an
 /// escape the allow-list might refuse.
-pub fn quote(path: &Path) -> Option<String> {
+pub(crate) fn quote(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     if text.is_empty() || text.contains(['\'', '\n', '\r']) {
         return None;
@@ -644,7 +644,7 @@ pub fn quote(path: &Path) -> Option<String> {
 }
 
 /// A token safe to pass to `hook emit` unquoted inside single quotes.
-pub fn safe_token(value: &str) -> bool {
+pub(crate) fn safe_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -654,11 +654,11 @@ pub fn safe_token(value: &str) -> bool {
 
 /// What the tail of the rewrite carries for attribution.
 #[derive(Default)]
-pub struct EmitArgs<'a> {
-    pub config: Option<&'a Path>,
-    pub request: Option<&'a str>,
-    pub conversation: Option<&'a str>,
-    pub model: Option<&'a str>,
+pub(crate) struct EmitArgs<'a> {
+    pub(crate) config: Option<&'a Path>,
+    pub(crate) request: Option<&'a str>,
+    pub(crate) conversation: Option<&'a str>,
+    pub(crate) model: Option<&'a str>,
 }
 
 /// How this binary is named at the head of a command Cursor will judge.
@@ -676,7 +676,7 @@ pub struct EmitArgs<'a> {
 /// approves that); quoted as a last resort, which runs where everything is
 /// approved and is refused under an allow-list. `None` when not even quoting
 /// is safe.
-pub fn program_word(exe: &Path, path: Option<&std::ffi::OsStr>) -> Option<String> {
+pub(crate) fn program_word(exe: &Path, path: Option<&std::ffi::OsStr>) -> Option<String> {
     let canonical = |p: &Path| std::fs::canonicalize(p).ok();
     if let Some(path) = path
         && let Some(this) = canonical(exe)
@@ -709,7 +709,7 @@ pub fn program_word(exe: &Path, path: Option<&std::ffi::OsStr>) -> Option<String
 /// name it with no `PATH` to search, or `None` when a path cannot be quoted
 /// safely.
 #[cfg(test)]
-pub fn rewrite(
+pub(crate) fn rewrite(
     command: &str,
     binary: &Path,
     capture: &Path,
@@ -723,7 +723,7 @@ pub fn rewrite(
 ///
 /// `command` is embedded verbatim: no quoting pass that could change what it
 /// means. The newline before `}` lets it end in a heredoc or a comment.
-pub fn rewrite_with(
+pub(crate) fn rewrite_with(
     command: &str,
     program: &str,
     capture: &Path,

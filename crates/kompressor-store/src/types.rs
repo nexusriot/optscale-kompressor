@@ -311,7 +311,9 @@ pub trait RefStore: Send + Sync {
         self.put_many(tenant, refs, meta).map(|()| None)
     }
 
-    /// Point read scoped by tenant.
+    /// Point read scoped by tenant. The result describes the snapshot read:
+    /// a concurrent reissue can still race an Expired answer. Cleanup never
+    /// deletes a live reissue. The next lookup observes the new issuance.
     ///
     /// With `touch`, a hit restarts the idle window. Pass `false` for reads
     /// that must not keep an entry alive, such as an operator inspecting the
@@ -323,6 +325,27 @@ pub trait RefStore: Send + Sync {
     /// implementations with a cache override this to consult the backing store.
     fn verify(&self, tenant: &Tenant, id: &RefId) -> Result<Lookup, StoreError> {
         self.get(tenant, id, false)
+    }
+
+    /// The first of `refs` that durable storage does not hold live and at its
+    /// full length, or `None` when every one can be handed out:
+    /// [`verify`](Self::verify) for a whole batch.
+    ///
+    /// Length, not content: the handle is a hash of the fragment. A store that
+    /// can answer without reading the fragments back should override this; it
+    /// is asked about everything a request elided, on every request.
+    fn first_unretained(
+        &self,
+        tenant: &Tenant,
+        refs: &[(RefId, String)],
+    ) -> Result<Option<RefId>, StoreError> {
+        for (id, fragment) in refs {
+            match self.verify(tenant, id)? {
+                Lookup::Hit(record) if record.fragment.len() == fragment.len() => {}
+                _ => return Ok(Some(*id)),
+            }
+        }
+        Ok(None)
     }
 
     /// Restart the idle window of several entries, returning how many were

@@ -52,6 +52,69 @@ pub(crate) fn extend_cache_ttl(body: &mut Value) -> usize {
     changed
 }
 
+/// Whether the body carries a `cache_control` marker anywhere the Messages
+/// API reads one — the same places [`extend_cache_ttl`] looks. A body without
+/// one writes nothing to the provider's cache, so there is nothing to read
+/// back or keep warm.
+pub(crate) fn marks_cache(body: &Value) -> bool {
+    any_marker(body, &|_| true)
+}
+
+/// Whether any marker in the body leaves its entry on the default five-minute
+/// lifetime -- the only kind a keep-warm ping does anything for.
+///
+/// False for a body whose every marker asks for an hour, whoever wrote them.
+/// Keep-warm used to skip only the requests this proxy had upgraded itself;
+/// a client that asks for `"ttl": "1h"` on its own markers was pinged every
+/// few minutes all the same, each ping a read of the whole prefix to refresh
+/// entries with most of an hour left on them. The API wants longer lifetimes
+/// before shorter ones, so a five-minute marker anywhere means the end of the
+/// prefix is on five minutes.
+pub(crate) fn marks_five_minutes(body: &Value) -> bool {
+    any_marker(body, &|marker| {
+        marker.get("ttl").and_then(Value::as_str) != Some(ONE_HOUR)
+    })
+}
+
+/// Whether a `cache_control` marker that `wanted` accepts sits anywhere the
+/// Messages API reads one.
+fn any_marker(body: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
+    let marked = |block: &Value| -> bool {
+        block
+            .get("cache_control")
+            .is_some_and(|marker| !marker.is_null() && wanted(marker))
+    };
+    let Some(object) = body.as_object() else {
+        return false;
+    };
+    let blocks = |value: Option<&Value>| -> bool {
+        value
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(marked))
+    };
+    marked(body)
+        || blocks(object.get("system"))
+        || blocks(object.get("tools"))
+        || object
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| {
+                            content.iter().any(|block| {
+                                marked(block)
+                                    || (block.get("type").and_then(Value::as_str)
+                                        == Some("tool_result")
+                                        && blocks(block.get("content")))
+                            })
+                        })
+                })
+            })
+}
+
 fn upgrade_block(block: &mut Value) -> usize {
     block.as_object_mut().map_or(0, upgrade)
 }
@@ -122,10 +185,70 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_is_found_wherever_the_api_reads_one() {
+        let text = |marker: Value| json!({"type": "text", "text": "x", "cache_control": marker});
+        let mark = json!({"type": "ephemeral"});
+        for body in [
+            json!({"cache_control": mark, "messages": []}),
+            json!({"system": [text(mark.clone())], "messages": []}),
+            json!({"tools": [{"name": "Bash", "input_schema": {}, "cache_control": mark}]}),
+            json!({"messages": [{"role": "user", "content": [text(mark.clone())]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": [text(mark.clone())]}
+            ]}]}),
+        ] {
+            assert!(marks_cache(&body), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_body_the_api_reads_no_marker_in_is_unmarked() {
+        for body in [
+            json!({"system": "plain", "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"system": [{"type": "text", "text": "x", "cache_control": null}]}),
+            // The agent's own data and a schema property, not markers.
+            json!({"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t", "name": "Write",
+                 "input": {"content": {"cache_control": {"type": "ephemeral"}}}}
+            ]}]}),
+            json!({"tools": [{"name": "Api", "input_schema": {"properties": {
+                "cache_control": {"type": "object"}
+            }}}]}),
+            json!([1, 2]),
+        ] {
+            assert!(!marks_cache(&body), "{body}");
+        }
+    }
+
+    #[test]
     fn a_body_with_no_markers_is_left_alone() {
         let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
         assert_eq!(extend_cache_ttl(&mut body), 0);
         let mut not_an_object = json!([1, 2]);
         assert_eq!(extend_cache_ttl(&mut not_an_object), 0);
+    }
+
+    #[test]
+    fn a_body_marked_for_an_hour_throughout_has_nothing_on_five_minutes() {
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        let short = json!({"type": "ephemeral"});
+        let body = |system: &Value, last: &Value| {
+            json!({
+                "system": [{"type": "text", "text": "rules", "cache_control": system}],
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi", "cache_control": last}
+                ]}],
+            })
+        };
+        assert!(!marks_five_minutes(&body(&hour, &hour)));
+        // Mixed: the hour-long head needs nothing, the five-minute tail does.
+        assert!(marks_five_minutes(&body(&hour, &short)));
+        assert!(marks_five_minutes(&body(
+            &short,
+            &json!({"type": "ephemeral", "ttl": "5m"})
+        )));
+        // No marker at all marks nothing, on any lifetime.
+        assert!(!marks_five_minutes(&json!({"messages": []})));
+        assert!(marks_cache(&body(&hour, &hour)));
     }
 }

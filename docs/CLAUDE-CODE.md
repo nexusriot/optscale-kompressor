@@ -167,6 +167,10 @@ Two things to know:
   directory the agent is in — so `wrap` resolves the path to an absolute one
   before handing it over. Without that the tool server would open a different
   SQLite file, create it happily, and then report every handle as expired.
+* **`kompressor setup --with-mcp` is the durable exception, on request.** It
+  registers the same server at user scope with `claude mcp add`, records that it
+  did, and `kompressor setup remove` takes it out again
+  ([SETUP.md](SETUP.md)). Without the flag setup registers nothing.
 * **`--attach` and GUI wiring go without.** Both exist precisely because the
   agent is started by something other than `wrap`, so there is no command line
   to put the flag on. Registering durably so those cases could be covered is the
@@ -501,7 +505,7 @@ else — `role:assistant`, `flagged` — is a different story and worth looking 
 ## Reading the outcome field
 
 `outcome` under-reports the frozen case, so do not take it at face value here.
-[`CompressStats::outcome`](../crates/kompressor-engine/src/messages.rs) returns
+[`CompressStats::outcome`](../crates/kompressor-engine/src/messages/mod.rs) returns
 `prefix_frozen` only when `frozen_messages == skipped_messages` exactly. One
 eligible-but-unclaimed message flips the label:
 
@@ -614,27 +618,34 @@ export KOMPRESSOR__PROXY__PROVIDERS__ANTHROPIC__FROZEN_PREFIX=first_seen
 
 A fifth setting, **on by default** (`cache_keep_warm = false` turns it off),
 keeps the cache entry alive through those pauses instead of paying for them.
-With `proxy.cache_keep_warm = true`, after a response that stopped on
-`tool_use` the proxy re-sends that request with `max_tokens: 1` every 270
-seconds until Claude Code's next request arrives, at most 11 times; after an
+After a response to a marked request (one with `cache_control`, as Claude
+Code's always are) that stopped on `tool_use`, the proxy re-sends that
+request with `max_tokens: 0` every 270 seconds until Claude Code's next request arrives, at most 11 times; after an
 `end_turn` while a background task or `Monitor` watch Claude Code started is
 still running (its end neither reported nor caused by `TaskStop`; a `Monitor` watch runs until it expires, whatever events it sends, and a wait on watches alone stops at the longest one's stated expiry, three pings for the usual ten minutes), at most 4 times (`proxy.cache_keep_warm_background_pings`,
 0 to turn that off), or while a `ScheduleWakeup` wake is still to come, until
 it is due: a wake whose delay the tool stated bounds the wait even with a task
 still running, and is held to the 11-ping limit only, not the background one.
-Each ping costs the conversation at the cache-read price plus one output token,
+Each ping costs the conversation at the cache-read price and generates nothing,
 and is recorded as its own `proxy_requests` row with `keep_warm = 1`. Simulated
 over the request logs of seven 89-task runs, it would have saved $1.84–$3.00 a
 run (5–9%) after $0.34–$0.58 of pings, which is more than compression saves on
 the same runs. Measured live on one 89-task run, it cut cache-write spend per
 agent step by 20% and cache-loss turns from 13 to 2, for 25 pings costing
-$0.15. It is off because it is the one thing the proxy does that no client
-asked for, using the client's credentials while the client is busy elsewhere
-(DESIGN §12.10):
+$0.15. It is the one thing the proxy does that no client asked for, using
+the client's credentials while the client is busy elsewhere (DESIGN §12.10),
+so to turn it off:
 
 ```bash
-export KOMPRESSOR__PROXY__PROVIDERS__ANTHROPIC__CACHE_KEEP_WARM=true
+export KOMPRESSOR__PROXY__PROVIDERS__ANTHROPIC__CACHE_KEEP_WARM=false
 ```
+
+A request that forces a tool, asks for structured output or asks for compaction
+cannot go out with zero output tokens, so its pings ask for one. So does every
+ping to an upstream that answered a zero one with a 400, for the next hour. If
+a gateway in front of the provider mishandles zero in some other way, set
+`cache_keep_warm_zero_tokens = false` and every ping asks for one token, as
+before.
 
 ## What else the proxy gives you
 
@@ -644,7 +655,7 @@ Compression is not the only thing the proxy does:
   and the full usage breakdown — prompt, completion, cache read and cache write
   — per turn. That is a usable picture of where a subscription is going, and it
   exists whether or not anything compressed.
-- **Cache management.** The adaptive TTL and, if you turn it on, keep-warm act
+- **Cache management.** The adaptive TTL and keep-warm act
   on the cache Claude Code builds, with compression on or off.
 - **A control run.** With `proxy.compress = false` the proxy forwards
   byte-identically and still records every request, which is the baseline the

@@ -32,26 +32,26 @@ use super::{OneShot, note, nothing};
 /// The prefix of every tool this project's MCP server offers. A retrieval
 /// result is a fragment the model just asked for; compressing it would hand
 /// back a marker for the thing the marker pointed at.
-pub const OWN_TOOL_PREFIX: &str = "optscale_kompressor";
+pub(crate) const OWN_TOOL_PREFIX: &str = "optscale_kompressor";
 
 /// Cursor's spill threshold: a tool result over this many bytes is written to
 /// a file and the model is handed a reference (`fileOutputThresholdBytes` on
 /// every shell call; the MCP threshold measured between 32 and 164 KB).
 /// Removal is counted only against what would otherwise have been inline.
-pub const SPILL_BYTES: usize = 40_000;
+pub(crate) const SPILL_BYTES: usize = 40_000;
 
 /// The fields of an event this handler reads.
 #[derive(Debug, Default)]
-pub struct Event {
-    pub name: String,
-    pub conversation_id: Option<String>,
-    pub generation_id: Option<String>,
-    pub model: Option<String>,
-    pub tool_name: Option<String>,
-    pub tool_use_id: Option<String>,
-    pub tool_input: Option<Value>,
-    pub tool_output: Option<Value>,
-    pub raw: Value,
+pub(crate) struct Event {
+    pub(crate) name: String,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) generation_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) tool_use_id: Option<String>,
+    pub(crate) tool_input: Option<Value>,
+    pub(crate) tool_output: Option<Value>,
+    pub(crate) raw: Value,
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -64,7 +64,7 @@ fn text(value: &Value, key: &str) -> Option<String> {
 
 /// Parse one event, or `None` for anything that is not an object naming its
 /// `hook_event_name`.
-pub fn parse(input: &[u8]) -> Option<Event> {
+pub(crate) fn parse(input: &[u8]) -> Option<Event> {
     let raw: Value = serde_json::from_slice(input).ok()?;
     let name = raw.get("hook_event_name")?.as_str()?.to_string();
     Some(Event {
@@ -92,7 +92,7 @@ fn decoded_output(event: &Event) -> Option<Value> {
 }
 
 /// Answer one event. Never panics on input it does not recognise.
-pub fn handle(
+pub(crate) fn handle(
     input: &[u8],
     config: &Config,
     config_path: Option<&Path>,
@@ -121,7 +121,7 @@ pub fn handle(
 }
 
 /// The command a model runs to resolve a handle without the tool server.
-pub fn retrieve_command(config_path: Option<&Path>) -> String {
+pub(crate) fn retrieve_command(config_path: Option<&Path>) -> String {
     // Named as an allow-list can match it, like the rewrite's tail.
     let path = std::env::var_os("PATH");
     let binary = super::exe()
@@ -535,7 +535,7 @@ fn workspace_roots(event: &Event) -> Vec<std::path::PathBuf> {
 /// `~/.cursor/cli-config.json`, merged with each workspace's
 /// `.cursor/cli.json` — approves `program` as the rewrite writes it, and no
 /// deny entry names it.
-pub fn cli_approves(program: &str, workspaces: &[std::path::PathBuf]) -> bool {
+pub(crate) fn cli_approves(program: &str, workspaces: &[std::path::PathBuf]) -> bool {
     let read = |path: std::path::PathBuf| -> Option<Value> {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     };
@@ -587,7 +587,7 @@ fn merge_like_cursor(base: &mut Value, over: Value) {
 }
 
 /// `~/.cursor`.
-pub fn cursor_home() -> Option<std::path::PathBuf> {
+pub(crate) fn cursor_home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())

@@ -89,6 +89,18 @@ const TEXT_FOLDS_IN_PLACE: &str = "Plain text folded by a value-normalised \
      run the tasks that saw the wide fold took 17.5% more agent steps than the \
      uncompressed run.";
 
+/// Why a GenBank record moved when column alignment stopped being enough to
+/// call a payload a listing.
+const WRAPPED_TEXT_IS_NOT_A_LISTING: &str = "A GenBank flat file. Its `ORIGIN` \
+     section is six ten-letter words per line at fixed offsets, which the \
+     column test read as a listing, so the sampler dropped 89 of its 98 lines \
+     — sequence and feature table — behind one handle. On a Harbor run the \
+     model fetched that handle back in all three trials that read the file, \
+     once in full. A listing's rows are records and carry a digit or a name's \
+     punctuation somewhere past any leading counter; these rows carry only \
+     letters, so the file is text now and ships whole. Lossless was already \
+     whole and still is; nothing else in either corpus moved.";
+
 /// Why disassembly moved when the detector learned to recognise it.
 const DISASSEMBLY_SHIPS_WHOLE: &str = "Disassembly. The vectors were recorded \
      by a detector that read `objdump` rows as a listing, which samples away the \
@@ -111,6 +123,14 @@ const SEGMENTER_KEEPS_ORDER: &str = "The segmenter sampled these as dump rows. \
      take the whole-message route: the first comes out smaller as a listing, \
      the second ships whole.";
 
+const TABULAR_MARKER_IN_PLACE: &str = "\
+     The vectors put the tabular marker after the table's last row: header, \
+     the first rows, the last row, then `[... N rows omitted]`. The omitted \
+     rows lie between the kept run and the last row, so that reads as a gap \
+     trailing the table with the last row adjacent to the kept ones. The \
+     marker now stands where the rows were. Same lines, same length, same \
+     handle; only the order of the last two differs.";
+
 /// Payloads where the engine deliberately and verifiably differs from the
 /// vectors, and why.
 ///
@@ -124,6 +144,8 @@ const SEGMENTER_KEEPS_ORDER: &str = "The segmenter sampled these as dump rows. \
 /// mode's own policy rather than a compressor's output: exempting all three
 /// would hide a real regression behind a deliberate one.
 const KNOWN_DELTAS: &[(&str, &str, &str)] = &[
+    ("tabular_csv", "*", TABULAR_MARKER_IN_PLACE),
+    ("tabular_markdown", "*", TABULAR_MARKER_IN_PLACE),
     ("08c92201eb649bc8", "*", SEGMENTER_KEEPS_ORDER),
     ("1050dae918634df1", "*", SEGMENTER_KEEPS_ORDER),
     ("f152552d55d43587", "*", SEGMENTER_KEEPS_ORDER),
@@ -148,6 +170,16 @@ const KNOWN_DELTAS: &[(&str, &str, &str)] = &[
     ("edd95442fd9778ef", "*", TEXT_FOLDS_IN_PLACE),
     ("f77897c833d80e11", "*", TEXT_FOLDS_IN_PLACE),
     ("dae24a04ef823b86", "*", DISASSEMBLY_SHIPS_WHOLE),
+    (
+        "974de7dccea4e853",
+        "aggressive",
+        WRAPPED_TEXT_IS_NOT_A_LISTING,
+    ),
+    (
+        "974de7dccea4e853",
+        "recoverable",
+        WRAPPED_TEXT_IS_NOT_A_LISTING,
+    ),
     (
         "97cf0b663b3a8011",
         "*",
@@ -422,6 +454,7 @@ const KNOWN_DETECTION_DELTAS: &[(&str, &str)] = &[
     ("48bedede9df6b003", DISASSEMBLY_SHIPS_WHOLE),
     ("dae24a04ef823b86", DISASSEMBLY_SHIPS_WHOLE),
     ("dd9ba3749d237e37", DISASSEMBLY_SHIPS_WHOLE),
+    ("974de7dccea4e853", WRAPPED_TEXT_IS_NOT_A_LISTING),
     (
         "d0175da218a5e184",
         "A JSON document behind a harness frame. The vectors were recorded by a \
@@ -463,6 +496,8 @@ fn recorded_options(mode: Mode) -> EngineOptions {
         strict_lossless: false,
         // a claimed-then-declined payload was returned whole
         enable_fold_fallback: false,
+        // the scorer's dropped lines were announced by one marker at the end
+        log_markers_in_place: false,
         // off by default anyway; named so the harness states what it assumes
         enable_preamble_aware_detection: false,
         // a fold over variants was announced as a plain repeat
@@ -471,6 +506,17 @@ fn recorded_options(mode: Mode) -> EngineOptions {
         enable_line_gutter: false,
         // there was no last-resort clip for over-long lines
         max_line_chars: 0,
+        // a clipped line kept its head only (moot while the clip is off above,
+        // and stated so the vectors do not depend on that)
+        long_line_tail_chars: 0,
+        // grep output was never regrouped under one heading per file: the
+        // handle-free fold of `crate::reversible`. The vectors record the
+        // old reading, and the corpus bench measures the new one.
+        enable_reversible_folds: false,
+        // a re-read matched an earlier read only line for line, numbers and all
+        crossturn_renumbered: false,
+        // an elided Python body took its docstring with it
+        code_keep_docstring_line: false,
         // a line-numbered payload was classified by its numbers, so `grep -n`
         // over source read as YAML config. Ten of these vectors reclassify with
         // it on and not one of them compresses differently — the corpus figure

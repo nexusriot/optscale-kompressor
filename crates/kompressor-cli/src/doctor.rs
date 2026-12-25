@@ -28,7 +28,7 @@ use crate::wrap::agents::{AGENTS, Wiring};
 /// How one check came out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Status {
+pub(crate) enum Status {
     Ok,
     Warn,
     Fail,
@@ -46,13 +46,13 @@ impl Status {
 
 /// One line of the report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Check {
-    pub check: String,
-    pub status: Status,
-    pub detail: String,
+pub(crate) struct Check {
+    pub(crate) check: String,
+    pub(crate) status: Status,
+    pub(crate) detail: String,
     /// What to do about it; empty when nothing needs doing.
     #[serde(skip_serializing_if = "String::is_empty")]
-    pub remedy: String,
+    pub(crate) remedy: String,
 }
 
 fn check(
@@ -71,7 +71,7 @@ fn check(
 
 /// What a listener answered on `GET /healthz`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Probe {
+pub(crate) enum Probe {
     /// Nothing accepted the connection.
     Refused,
     /// A kompressor answered: status 200 with `{"status":"ok"}`.
@@ -82,7 +82,7 @@ pub enum Probe {
 
 /// What a store's location looks like on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OnDisk {
+pub(crate) enum OnDisk {
     /// The file exists, this many bytes.
     Exists(u64),
     /// No file yet, and its directory can be created and written.
@@ -93,24 +93,24 @@ pub enum OnDisk {
 
 /// A base-URL variable currently set in this shell, and what answered there.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EnvRoute {
-    pub name: String,
-    pub value: String,
+pub(crate) struct EnvRoute {
+    pub(crate) name: String,
+    pub(crate) value: String,
     /// `None` when the value is not a loopback URL, which this does not probe.
-    pub probe: Option<Probe>,
+    pub(crate) probe: Option<Probe>,
 }
 
 /// Everything the checks read, gathered once by [`observe`].
 #[derive(Clone, Debug)]
-pub struct Observed {
-    pub listener: String,
-    pub probe: Probe,
-    pub refs: Option<OnDisk>,
-    pub redis: Option<Result<(), String>>,
-    pub stats: Option<OnDisk>,
+pub(crate) struct Observed {
+    pub(crate) listener: String,
+    pub(crate) probe: Probe,
+    pub(crate) refs: Option<OnDisk>,
+    pub(crate) redis: Option<Result<(), String>>,
+    pub(crate) stats: Option<OnDisk>,
     /// Catalogue agents found on `PATH`, by name.
-    pub agents_found: Vec<&'static str>,
-    pub env_routes: Vec<EnvRoute>,
+    pub(crate) agents_found: Vec<&'static str>,
+    pub(crate) env_routes: Vec<EnvRoute>,
 }
 
 /// The variables an agent reads its provider's address from, checked for a
@@ -125,7 +125,7 @@ const ROUTE_VARIABLES: [&str; 6] = [
 ];
 
 /// Every check, in report order.
-pub fn checks(config: &Config, observed: &Observed) -> Vec<Check> {
+pub(crate) fn checks(config: &Config, observed: &Observed) -> Vec<Check> {
     let mut out = vec![check("config", Status::Ok, "loads and validates", "")];
     out.push(listener_check(config, observed));
     out.push(upstreams_check(config));
@@ -336,7 +336,7 @@ fn redact_url(url: &str) -> String {
 }
 
 /// The exit code a report earns: 0 all well, 1 warnings only, 2 any failure.
-pub fn exit_code(checks: &[Check]) -> i32 {
+pub(crate) fn exit_code(checks: &[Check]) -> i32 {
     if checks.iter().any(|c| c.status == Status::Fail) {
         2
     } else if checks.iter().any(|c| c.status == Status::Warn) {
@@ -347,7 +347,7 @@ pub fn exit_code(checks: &[Check]) -> i32 {
 }
 
 /// The loopback `host:port` a URL names, when it names one.
-pub fn loopback_target(url: &str) -> Option<String> {
+pub(crate) fn loopback_target(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split('/').next()?;
     let (host, port) = match authority.rsplit_once(':') {
@@ -368,7 +368,7 @@ pub fn loopback_target(url: &str) -> Option<String> {
 }
 
 /// `GET /healthz` on `addr`, by hand: no runtime, a short timeout.
-pub fn probe(addr: &str) -> Probe {
+pub(crate) fn probe(addr: &str) -> Probe {
     let Some(target) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
         return Probe::Other(format!("{addr} does not resolve"));
     };
@@ -395,7 +395,7 @@ fn probe_socket(target: SocketAddr) -> Probe {
 }
 
 /// What a `/healthz` response says about who answered.
-pub fn classify_health(response: &str) -> Probe {
+pub(crate) fn classify_health(response: &str) -> Probe {
     let status = response.lines().next().unwrap_or("").trim();
     if status.is_empty() {
         return Probe::Other("no HTTP answer".into());
@@ -489,7 +489,7 @@ fn observe(config: &Config) -> Observed {
 }
 
 /// `kompressor doctor`.
-pub fn run(config_path: Option<&Path>, json: bool) -> CliResult {
+pub(crate) fn run(config_path: Option<&Path>, json: bool) -> CliResult {
     let config = match Config::load(config_path) {
         Ok(config) => config,
         Err(error) => {

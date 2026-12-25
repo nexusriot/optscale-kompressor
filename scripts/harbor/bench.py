@@ -20,7 +20,7 @@ nothing. They run before Harbor starts.
 1. **Effective configuration.** The config is generated into the dump and read
    back with `kompressor check-config`. The run refuses unless the effective
    result is the one asked for -- above all `api_family = "openai"` on the
-   upstream mount, because the default `"passthrough"` makes `handler.rs` relay
+   upstream mount, because the default `"passthrough"` makes `handler/` relay
    every request unparsed while `/healthz` stays green.
 2. **`/healthz` + `/readyz`**, the latter per-subsystem: a proxy listening with
    a dead ref store would mint no handles and still look up.
@@ -60,6 +60,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+from prices import row_dollars
 
 
 # ------------------------------------------------------------------- plumbing
@@ -106,6 +108,19 @@ def redact(text):
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(lambda m: f"{m.group(1)}REDACTED", text)
     return text
+
+
+def printable_cmd(cmd_str, api_key=""):
+    """The harbor command as it may be shown or stored: no key in it.
+
+    Pattern redaction alone is not enough here. The key is substituted into the
+    command verbatim, and a virtual key need not look like `sk-...` at all, so
+    the exact value is removed as well as anything secret-shaped.
+    """
+    # Match first, before a pattern can hide just part of a compound key.
+    if api_key:
+        cmd_str = cmd_str.replace(api_key, "REDACTED")
+    return redact(cmd_str)
 
 
 def redact_file(path):
@@ -365,7 +380,7 @@ class KompressorRs:
             f'path_prefix = "{"/v1/messages" if cfg.provider == "anthropic" else "/v1"}"',
             f'base_url = "{cfg.upstream}"',
             "forward_auth = true",
-            # THE line. Default "passthrough" means handler.rs never parses the
+            # THE line. Default "passthrough" means handler/ never parses the
             # body, so the proxy relays byte-for-byte and reports itself
             # healthy while compressing nothing.
             f'api_family = "{cfg.provider}"',
@@ -722,7 +737,7 @@ def harbor_run(krs, cfg):
     agent_base = (krs.agent_base.rstrip("/").removesuffix("/v1")
                   if cfg.provider == "anthropic" else krs.agent_base)
     print(f"  agent  -> {cfg.provider} base_url={agent_base}  "
-          f"key=...{cfg.api_key[-6:]}  model={cfg.model}")
+          f"model={cfg.model}")
     # From the effective config, not from `cfg`: this line hardcoded "auto" and
     # so contradicted a run that had deliberately set something else --
     # printing `retrieve_tool=auto` while the proxy was running `always`, on the
@@ -730,7 +745,9 @@ def harbor_run(krs, cfg):
     tool = re.search(r'^retrieve_tool\s*=\s*"([^"]+)"', krs.effective or "", re.M)
     print(f"  proxy  -> upstream {cfg.upstream}  mode={cfg.mode}  "
           f"retrieve_tool={tool.group(1) if tool else 'unknown'}")
-    print("  $ " + cmd_str)
+    # Redacted: by here `{vk}` has been substituted, so the raw string carries
+    # the provider key into scrollback, a tee'd log and ab.py's ledger tail.
+    print("  $ " + printable_cmd(cmd_str, cfg.api_key))
     start = int(time.time())
     subprocess.run(cmd, env=run_env, check=False)
     end = int(time.time())
@@ -743,7 +760,7 @@ def per_request_rows(stats_db, start_ms, end_ms):
 
     The join key is `request_id`, NOT the `compression_event_id` column.
     That column is declared as a foreign key in the schema and is deliberately
-    never written (kompressor-stats/src/writer.rs: the rowid it would point at
+    never written (kompressor-stats/src/writer/: the rowid it would point at
     may not exist yet, because the proxy can finish a request before the
     compression event it queued has been committed). Joining on it returns
     NULL for every row and reports a fully working run as "nothing was
@@ -758,6 +775,10 @@ def per_request_rows(stats_db, start_ms, end_ms):
     columns = {row[1] for row in con.execute("PRAGMA table_info(proxy_requests)")}
     write_1h = ("pr.cache_write_1h_tokens" if "cache_write_1h_tokens" in columns
                 else "NULL AS cache_write_1h_tokens")
+    # The proxy flags its own keep-warm pings (schema v12). Older databases
+    # have no such column; `is_keepwarm_ping` falls back to the request id.
+    keep_warm = ("pr.keep_warm" if "keep_warm" in columns
+                 else "NULL AS keep_warm")
     try:
         rows = con.execute(
             f"""
@@ -765,7 +786,7 @@ def per_request_rows(stats_db, start_ms, end_ms):
                    pr.prompt_tokens, pr.completion_tokens, pr.cache_read_tokens,
                    pr.cache_write_tokens, {write_1h},
                    pr.retrieve_rounds, pr.retrieve_tokens_injected,
-                   pr.upstream_ms, pr.total_ms, pr.error,
+                   pr.upstream_ms, pr.total_ms, pr.error, {keep_warm},
                    oe.mode, oe.tokens_in, oe.tokens_out, oe.chars_in, oe.chars_out,
                    oe.messages_total, oe.messages_compressed, oe.messages_skipped,
                    oe.frozen_messages, oe.skipped_by_reason, oe.outcome,
@@ -1068,6 +1089,75 @@ def billed_tokens(rows, field, provider="openai"):
     return weighted, flat, unique
 
 
+def is_keepwarm_ping(row):
+    """A request the proxy's keep-warm sent, not one the agent made.
+
+    The stats database flags these in `proxy_requests.keep_warm`. A row read
+    from a database or dump older than that column falls back to the id the
+    proxy gives every ping: `<request_id>.keepwarm<n>`
+    (kompressor-proxy/src/keepwarm/).
+    """
+    flag = row.get("keep_warm")
+    if flag is not None:
+        return bool(flag)
+    return ".keepwarm" in str(row.get("request_id") or "")
+
+
+def billed_prompt_of(rows, provider):
+    """The billed prompt over `rows`, assembled as `efficiency` explains."""
+    prompt = sum(r.get("prompt_tokens") or 0 for r in rows)
+    if provider != "anthropic":
+        return prompt
+    return (prompt + sum(r.get("cache_read_tokens") or 0 for r in rows)
+            + sum(r.get("cache_write_tokens") or 0 for r in rows))
+
+
+def full_cost(rows):
+    """What the run cost by the proxy's own rows, keep-warm pings included.
+
+    Harbor's figure is too low for a trial whose agent was woken again by a
+    background task: on the 2.7.3 keepwarm_check run it said $5.46 where Claude
+    Code's own totals came to $7.15. It also never sees the pings. Compared on
+    it, 2.8.0 looked 22% dearer than 2.7.3 when it was 6% cheaper.
+
+    Rows whose model has no price are counted by name, never guessed at.
+    """
+    by_model, unpriced = {}, {}
+    total = pings = 0.0
+    for row in rows:
+        dollars = row_dollars(row)
+        name = row.get("model") or "unknown"
+        if dollars is None:
+            unpriced[name] = unpriced.get(name, 0) + 1
+            continue
+        if not dollars:
+            continue
+        total += dollars
+        by_model[name] = by_model.get(name, 0.0) + dollars
+        if is_keepwarm_ping(row):
+            pings += dollars
+    return {"usd": total if by_model or not unpriced else None,
+            "keepwarm_usd": pings, "by_model": by_model, "unpriced": unpriced}
+
+
+def full_cost_line(cost):
+    """The report's `full cost` line. A partial total says that it is one."""
+    notes = []
+    if cost["keepwarm_usd"]:
+        notes.append(f"{fmt_usd(cost['keepwarm_usd'])} of it keep-warm pings")
+    if len(cost["by_model"]) > 1:
+        ranked = sorted(cost["by_model"].items(), key=lambda item: -item[1])
+        notes.append(", ".join(f"{name} {fmt_usd(usd)}" for name, usd in ranked))
+    if cost["unpriced"]:
+        notes.append("NOT PRICED: " + ", ".join(
+            f"{count:,} {name} request(s)"
+            for name, count in sorted(cost["unpriced"].items())))
+    return (f"  full cost        {fmt_usd(cost['usd'])}"
+            + (f"  ({'; '.join(notes)})" if notes else "")
+            + ("  <- every proxied request at list price; compare runs on "
+               "THIS, not harbor cost" if cost["usd"] is not None else ""))
+
+
 def efficiency(rows, retrievals, abandoned=(), provider="openai"):
     """What compression did over the window, from the per-request rows."""
     compressed = [r for r in rows if r.get("tokens_in") is not None]
@@ -1137,7 +1227,17 @@ def efficiency(rows, retrievals, abandoned=(), provider="openai"):
     # Anthropic, and summing unconditionally halved a known-good OpenAI run
     # from 95.1% to 48.8% by counting its cached tokens twice.
     billed_prompt = prompt + cache_read + cache_write if provider == "anthropic" else prompt
-    injected = sum(r["retrieve_tokens_injected"] or 0 for r in rows)
+    # Keep-warm pings are requests the proxy sends on its own while the agent
+    # is idle; the agent never asked for them. They stay in every total above,
+    # because the provider bills them, but they are taken out of the
+    # per-request figure: a ping is a 2-token prompt over a whole cached
+    # prefix, so counting it as a turn moves billed-prompt-per-request with how
+    # long agents sat idle rather than with what compression did. Measured on
+    # 2026-11-28 `21-22-24`: 343 requests, of which 24 were pings.
+    pings = [r for r in rows if is_keepwarm_ping(r)]
+    turns = [r for r in rows if not is_keepwarm_ping(r)]
+    ping_billed = billed_prompt_of(pings, provider)
+    injected =sum(r["retrieve_tokens_injected"] or 0 for r in rows)
     rounds = sum(r["retrieve_rounds"] or 0 for r in rows)
     refs = sum(
         0 if (r.get("outcome") or "") == "discarded" else (r["refs_emitted"] or 0)
@@ -1269,6 +1369,14 @@ def efficiency(rows, retrievals, abandoned=(), provider="openai"):
         "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write,
         "billed_prompt": billed_prompt,
+        # The agent's own requests, keep-warm pings excluded. Divide these two
+        # for billed prompt per request; `requests` and `billed_prompt` include
+        # the pings.
+        "agent_requests": len(turns),
+        "full_cost": full_cost(rows),
+        "agent_billed_prompt": billed_prompt - ping_billed,
+        "keepwarm_pings": len(pings),
+        "keepwarm_billed_prompt": ping_billed,
         "cache_read_share": (cache_read / billed_prompt) if billed_prompt else None,
         "cache_losses": losses,
         "cache_lost_tokens": sum(loss["lost"] for loss in losses),
@@ -1325,6 +1433,66 @@ def _counts(values):
     return dict(sorted(out.items()))
 
 
+# Skip reasons that say a message was never a candidate: the workload, not the
+# engine, decided them. `retrieved_before` / `read_again` are deliberate
+# keep-inline choices, and plain text has no compressor to decline it with.
+_NOT_A_CANDIDATE = ("opaque", "below_min_chars", "declined:text",
+                    "retrieved_before", "read_again")
+
+
+def no_compression_flag(eff):
+    """Name why a run whose requests all went through the engine saved nothing.
+
+    One sentence used to cover three different runs (the 2026-12-16 mailman
+    smoke was the third): compressors that found savings a gate then held back,
+    an engine that declined structured content it has compressors for, and a
+    workload with nothing eligible in it. Only the last is benign, and a reader
+    who can't tell them apart will chase the wrong one. All three keep the
+    `NO COMPRESSION` prefix and "none came out smaller", which ab.py and the
+    checks below match on.
+    """
+    head = (f"{eff['requests_processed']} request(s) went through the engine "
+            "and none came out smaller")
+    tokens = eff.get("skipped_tokens_by_reason") or {}
+    counts = eff.get("skipped_by_reason") or {}
+
+    def listed(reasons):
+        return ", ".join(f"{r} {tokens.get(r, 0):,} tok" for r in
+                         sorted(reasons, key=lambda r: (-tokens.get(r, 0), r)))
+
+    # Both causes can be present at once, so they are ranked by the tokens
+    # behind them, not checked in a fixed order: the 08:11 mailman run had one
+    # 163-token message held by the gate and 90k tokens of declined source,
+    # and a fixed order named the 163 and hid the 90k.
+    causes = []
+    held = [r for r in counts if r == "below_min_saving"]
+    if held or eff.get("requests_discarded"):
+        parts = [listed(held)] if held else []
+        if eff.get("requests_discarded"):
+            parts.append(f"{eff['requests_discarded']} rewrite(s) discarded, "
+                         f"{eff.get('discarded_tokens', 0):,} tok")
+        weight = (sum(tokens.get(r, 0) for r in held)
+                  + (eff.get("discarded_tokens") or 0))
+        causes.append((weight, 1, "compressors found savings and a gate held "
+                       f"them back ({'; '.join(parts)}); check "
+                       "min_elision_saving_chars and the discard rules"))
+    declined = [r for r in counts if r.startswith("declined:")
+                and r not in _NOT_A_CANDIDATE]
+    if declined:
+        weight = sum(tokens.get(r, 0) for r in declined)
+        causes.append((weight, 0, "the engine declined structured content "
+                       f"({listed(declined)}); check the engine options, "
+                       "including per-provider overrides such as enable_code_aware"))
+    if causes:
+        # Ties go to the gate: it is the cause that found something.
+        causes.sort(key=lambda c: (-c[0], -c[1]))
+        return f"NO COMPRESSION: {head} -- " + "; also, ".join(c[2] for c in causes)
+    why = listed(counts) or "no skip reasons recorded"
+    return (f"NO COMPRESSION (nothing eligible): {head} -- every message was "
+            f"protected, too small, opaque or plain text ({why}); a transport "
+            "pass, and this workload cannot measure compression")
+
+
 def validity_flags(eff, acc, selftest, mode="recoverable"):
     """The quiet-invalid modes, named. Each one is a run that completes and
     reports a number that means nothing.
@@ -1362,10 +1530,7 @@ def validity_flags(eff, acc, selftest, mode="recoverable"):
     elif eff.get("requests_token_reduced") == 0:
         # The coverage assertion, separate from transport: a run can pass its
         # task with every request through the engine and none smaller.
-        flags.append(
-            f"NO COMPRESSION: {eff['requests_processed']} request(s) went through "
-            "the engine and none came out smaller -- a transport pass, not a "
-            "compression one")
+        flags.append(no_compression_flag(eff))
     elif (eff["reduction_pct"] or 0) < 0.01:
         flags.append(f"NEAR-ZERO COMPRESSION: {fmt_pct(eff['reduction_pct'])} of "
                      "compressible tokens removed")
@@ -1478,6 +1643,8 @@ def report(cfg, krs, acc, eff, selftest, effective, window):
     hstats = (acc.get("stats") or {})
     if hstats.get("cost_usd") is not None:
         add(f"  harbor cost      {fmt_usd(hstats['cost_usd'])}")
+    if eff.get("full_cost"):
+        add(full_cost_line(eff["full_cost"]))
     if hstats.get("n_errored_trials"):
         add(f"  errored trials   {hstats['n_errored_trials']}")
     if hstats.get("n_input_tokens") is not None:
@@ -1556,10 +1723,19 @@ def report(cfg, krs, acc, eff, selftest, effective, window):
     # It is half the comparison, not the whole one. The turn count is the other
     # half and belongs to compression too -- a run that needs more turns pays
     # for them -- so it is printed right here rather than left to be looked up.
-    if eff["requests"]:
-        add(f"  per request      {eff['billed_prompt'] // eff['requests']:,} billed "
-            f"prompt tokens over {eff['requests']:,} request(s)"
+    #
+    # Over the agent's own requests only: keep-warm pings are the proxy's, and
+    # are reported on their own line below.
+    turns = eff.get("agent_requests", eff["requests"])
+    if turns:
+        billed = eff.get("agent_billed_prompt", eff["billed_prompt"])
+        add(f"  per request      {billed // turns:,} billed "
+            f"prompt tokens over {turns:,} agent request(s)"
             "  <- compare runs on this, and on the request count beside it")
+    if eff.get("keepwarm_pings"):
+        add(f"  keep-warm        {eff['keepwarm_pings']:,} ping(s), "
+            f"{eff['keepwarm_billed_prompt']:,} billed prompt tokens"
+            "  (in the totals above, not in the per-request line)")
     # Printed on every run, zero included. A reader comparing two runs has to
     # be able to see that one had no cache loss, and a line that only appears
     # when something is wrong cannot say that -- its absence reads the same as
@@ -1936,11 +2112,12 @@ def main():
         "stamp": cfg.stamp,
         "tool": "kompressor-rs",
         "provenance": provenance,
-        "config": {k: v for k, v in vars(cfg).items() if k != "api_key"},
+        "config": {k: printable_cmd(v, cfg.api_key) if k == "harbor_cmd" else v
+                   for k, v in vars(cfg).items() if k != "api_key"},
         "effective_config_toml": effective,
         "server_config": server_config,
         "agent_base_url": krs.agent_base,
-        "harbor_cmd": redact(cmd_str),
+        "harbor_cmd": printable_cmd(cmd_str, cfg.api_key),
         "window": window,
         "selftest": selftest,
         "proxy_preflight": proxy_preflight,
@@ -1975,6 +2152,21 @@ def self_test():
         ran += 1
         if got != want:
             failures.append(f"{name}: got {got!r}, want {want!r}")
+
+    # The command line is printed and stored after the key has been substituted
+    # into it. It was printed raw once: the whole key in scrollback and in the
+    # ledger tail ab.py keeps on failure.
+    shaped = "sk-ant-" + "a1B2" * 8
+    check("a secret-shaped key is not shown in the command",
+          printable_cmd(f"harbor run --ae ANTHROPIC_API_KEY={shaped} -m x", shaped),
+          "harbor run --ae ANTHROPIC_API_KEY=REDACTED -m x")
+    for key in ("vk_123", f"{shaped}.private"):
+        check("the entire virtual key is hidden",
+              printable_cmd(f"harbor run --ae OPENAI_API_KEY={key}", key),
+              "harbor run --ae OPENAI_API_KEY=REDACTED")
+    check("a key of no known shape is not shown either",
+          printable_cmd("harbor run --ae OPENAI_API_KEY=vk_0123456789abcdef", "vk_0123456789abcdef"),
+          "harbor run --ae OPENAI_API_KEY=REDACTED")
 
     # A real loss: the prefix shrank, same conversation, no rounds in between.
     real = [
@@ -2134,6 +2326,29 @@ def self_test():
     flagged = [f for f in validity_flags(eff, {"counts": (1, 1)}, {}) if "zero" in f]
     check("but 40% of a run is", len(flagged), 1)
 
+    # Keep-warm pings are billed but are not agent turns: they stay in the
+    # totals and leave the per-request figure. Shaped like the 2026-11-28 run's.
+    turn = dict(row(prompt=10, completion=50, model="claude-opus-5-5"),
+                request_id="kp-1-00000015", cache_read_tokens=1000,
+                cache_write_tokens=200)
+    ping = dict(row(prompt=2, completion=1, stream=0, model="claude-opus-5-5"),
+                request_id="kp-1-00000015.keepwarm1", cache_read_tokens=1000,
+                cache_write_tokens=0)
+    eff = efficiency([turn, turn, ping], [], provider="anthropic")
+    check("pings stay in the request total", eff["requests"], 3)
+    check("and in the billed total", eff["billed_prompt"], 2 * 1210 + 1002)
+    check("but not in the agent's requests", eff["agent_requests"], 2)
+    check("nor in the agent's billed prompt", eff["agent_billed_prompt"], 2 * 1210)
+    check("they are counted on their own", (eff["keepwarm_pings"],
+          eff["keepwarm_billed_prompt"]), (1, 1002))
+    # The database's flag is what decides; the id is only the fallback for
+    # rows from before the column existed.
+    flagged_ping = dict(turn, request_id="kp-1-00000016", keep_warm=1)
+    unflagged = dict(ping, keep_warm=0)
+    check("the keep_warm column decides when present",
+          (is_keepwarm_ping(flagged_ping), is_keepwarm_ping(unflagged)),
+          (True, False))
+
     # The control arm's config. `off` is a --mode choice argparse accepts and
     # the engine has no variant for, so for as long as it was written into
     # [engine] every uncompressed run died at check-config -- which is why
@@ -2175,6 +2390,46 @@ def self_test():
     check("and is a transport pass", [f for f in idle_flags if "TRAFFIC" in f], [])
     check("but fails the coverage flag, by name",
           [f for f in idle_flags if "none came out smaller" in f] != [], True)
+    # The three causes of a zero are named apart. Shaped like the 2026-12-16
+    # mailman smoke: nothing but protected, small, opaque and text messages is
+    # the workload's doing; one declined source_code message is the engine's.
+    def zero(skips, **extra):
+        made = dict(idle, skipped_by_reason={r: 1 for r in skips},
+                    skipped_tokens_by_reason=dict(skips), **extra)
+        return [f for f in validity_flags(made, {"counts": (1, 1)}, {}, "recoverable")
+                if "NO COMPRESSION" in f]
+    benign = {"protected:frozen": 25330, "declined:text": 13000,
+              "below_min_chars": 300, "opaque": 0}
+    check("a workload with nothing eligible says so",
+          [f.startswith("NO COMPRESSION (nothing eligible):") for f in zero(benign)],
+          [True])
+    with_code = dict(benign, **{"declined:source_code": 18010})
+    declined = zero(with_code)
+    check("a declined structured type is the engine's, and names it",
+          [("declined structured content (declined:source_code 18,010 tok)" in f,
+            f.startswith("NO COMPRESSION:")) for f in declined], [(True, True)])
+    check("a gate that held savings back says so",
+          ["a gate held them back (below_min_saving 900 tok)" in f
+           for f in zero(dict(benign, below_min_saving=900))], [True])
+    # The 08:11 mailman run: a 163-token message held by the gate on 8 turns
+    # beside 90k tokens of declined source. The bigger cause leads, and the
+    # smaller one is still named rather than dropped.
+    ranked = zero(dict(benign, below_min_saving=1304,
+                       **{"declined:source_code": 90264, "declined:listing": 750}))
+    check("causes are ranked by the tokens behind them",
+          [(f.index("declined structured content") < f.index("a gate held them back"),
+            "declined:source_code 90,264 tok, declined:listing 750 tok" in f)
+           for f in ranked], [(True, True)])
+    check("and a gate holding more than was declined leads instead",
+          [f.index("a gate held them back") < f.index("declined structured content")
+           for f in zero(dict(with_code, below_min_saving=20000))], [True])
+    check("as does a discarded rewrite",
+          ["1 rewrite(s) discarded, 600 tok" in f
+           for f in zero(benign, requests_discarded=1, discarded_tokens=600)], [True])
+    check("every variant keeps the phrase the analysis matches on",
+          all("none came out smaller" in f for f in
+              zero(benign) + declined + zero(benign, requests_discarded=1)), True)
+
     # A discarded rewrite changed nothing that left the machine.
     mixed = efficiency([engine_row(900, 900), engine_row(900, 400),
                         engine_row(900, 300, outcome="discarded")], [])

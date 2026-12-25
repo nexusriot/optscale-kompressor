@@ -110,10 +110,16 @@ async fn under_the_net_cost_gate_a_message_ships_the_same_bytes_as_the_prompt_gr
         "turn one admits the elision against a small prompt: {first:.300}"
     );
     // Turn two reports a ten-million-token prompt, which no elision pays for:
-    // the output that is new on turn two ships whole.
+    // the output that is new on turn two keeps every row and carries no
+    // handle. It may still be regrouped by file, which drops nothing and
+    // costs no fetch, so the gate has no say in it.
     let new = sent[1]["messages"][5]["content"].as_str().unwrap();
+    let whole = search_payload("crate");
     assert!(
-        new == search_payload("crate"),
+        handles(new) == 0
+            && whole
+                .lines()
+                .all(|row| new.contains(row.split_once(':').map_or(row, |(_, rest)| rest))),
         "the gate really did see the larger prompt: {} handles in the new output",
         handles(new)
     );

@@ -1,0 +1,12 @@
+Cursor, desktop and CLI: ~/.cursor/hooks.json and ~/.cursor/mcp.json
+
+Usage: kompressor hook install cursor [OPTIONS]
+
+Options:
+      --project        Install into the current workspace's .cursor directory instead of ~/.cursor
+      --print          Print the entries as JSON and write nothing (for the enterprise path)
+      --shadow         Measure only: record what would be removed, change nothing
+      --force          Install beside another tool's preToolUse hook on Shell
+      --allow-list     Add Shell(kompressor) to the Cursor CLI's allow-list
+      --config <PATH>  Configuration the hooks run under
+  -h, --help           Print help

@@ -25,8 +25,8 @@ use kompressor_wire::ApiFamily;
 
 use crate::failopen::{FailOpen, Stage};
 use crate::retrieve::{Budget, Retriever};
-use crate::turn::{self, Turn};
-use crate::upstream::Outbound;
+use crate::turn::{self, ModelToolCall, Turn};
+use crate::upstream::{BodyError, Outbound};
 
 /// What the buffered path produced.
 pub(crate) struct Relayed {
@@ -40,6 +40,9 @@ pub(crate) struct Relayed {
     /// Each round's own usage, round 0 first, for the rounds whose response
     /// was read: what `retrieve_round_usage` is filed from.
     pub(crate) round_usage: Vec<Value>,
+    /// What the loop appended to the request, when it ran a round and the
+    /// client was given an answer: for `proxy.retrieve_replay`.
+    pub(crate) exchange: Option<Vec<Value>>,
 }
 
 /// Forward the request and, where the model asks for it, fetch fragments back.
@@ -47,34 +50,47 @@ pub(crate) struct Relayed {
 /// `retriever` is `None` when the loop must not run at all — client-side
 /// execution, a family with no walker, or a request that carries no handle.
 pub(crate) async fn run(
-    outbound: Outbound,
+    mut outbound: Outbound,
+    response: reqwest::Response,
     family: Option<ApiFamily>,
     retriever: Option<&Retriever>,
     budget: Budget,
     failopen: &FailOpen,
-) -> Result<Relayed, reqwest::Error> {
+    max_body: usize,
+) -> Result<Relayed, BodyError> {
+    let base = crate::replay::message_count(outbound.json());
     let mut per_round = Vec::new();
-    let mut relayed = run_rounds(
-        outbound,
+    let mut relayed = rounds(
+        &mut outbound,
+        response,
         family,
         retriever,
         budget,
         failopen,
+        max_body,
         &mut per_round,
     )
     .await?;
     relayed.round_usage = per_round;
+    if relayed.rounds > 0 && relayed.status.is_success() {
+        relayed.exchange = crate::replay::appended(outbound.json(), base);
+    }
     Ok(relayed)
 }
 
-async fn run_rounds(
-    mut outbound: Outbound,
+/// `per_round` takes each round's own usage as it is read, before it is folded
+/// into the sum: the sum cannot say which round read what.
+#[allow(clippy::too_many_arguments)]
+async fn rounds(
+    outbound: &mut Outbound,
+    mut response: reqwest::Response,
     family: Option<ApiFamily>,
     retriever: Option<&Retriever>,
     mut budget: Budget,
     failopen: &FailOpen,
+    max_body: usize,
     per_round: &mut Vec<Value>,
-) -> Result<Relayed, reqwest::Error> {
+) -> Result<Relayed, BodyError> {
     let mut rounds = 0u32;
     let mut injected = 0u32;
     // usage of the rounds the client will never see
@@ -107,26 +123,17 @@ async fn run_rounds(
     let mut refusals = 0u32;
 
     loop {
-        let response = match outbound.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                if rounds > 0 {
-                    failopen.record(Stage::RetrieveRound, &error);
-                }
-                return Err(error);
-            }
-        };
         let status = response.status();
         let headers = response.headers().clone();
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
+        // Bounded like the request: a reply past `proxy.max_body_bytes` is an
+        // error, never a truncated body relayed as complete.
+        let body = crate::upstream::read_bounded(response, max_body)
+            .await
+            .inspect_err(|error| {
                 if rounds > 0 {
-                    failopen.record(Stage::RetrieveRound, &error);
+                    failopen.record(Stage::RetrieveRound, error);
                 }
-                return Err(error);
-            }
-        };
+            })?;
 
         let Some(family) = family else {
             return Ok(finish(status, headers, body, rounds, injected, None));
@@ -145,8 +152,6 @@ async fn run_rounds(
             // a success we cannot read is still a success; relay it
             return Ok(finish(status, headers, body, rounds, injected, None));
         };
-        // This round's own figure, before it is folded into the sum: the
-        // sum cannot say which round read what.
         per_round.push(turn::usage_of(&parsed).cloned().unwrap_or(Value::Null));
 
         // Client-side execution and requests carrying no handle still come
@@ -165,35 +170,19 @@ async fn run_rounds(
         };
 
         let calls = match turn::classify(family, &parsed) {
-            Turn::OtherTool => {
-                let mut parsed = parsed;
-                let body = if turn::strip_retrieve_calls(family, &mut parsed) {
-                    Bytes::from(parsed.to_string())
-                } else {
-                    body
-                };
-                return Ok(complete(
-                    status,
-                    headers,
-                    body,
-                    parsed,
-                    &earlier_usage,
-                    rounds,
-                    injected,
-                ));
-            }
-            Turn::Answered => {
-                return Ok(complete(
-                    status,
-                    headers,
-                    body,
-                    parsed,
-                    &earlier_usage,
-                    rounds,
-                    injected,
-                ));
-            }
             Turn::Retrieve(calls) => calls,
+            answered => {
+                let (body, parsed) = without_our_calls(family, answered, body, parsed);
+                return Ok(complete(
+                    status,
+                    headers,
+                    body,
+                    parsed,
+                    &earlier_usage,
+                    rounds,
+                    injected,
+                ));
+            }
         };
 
         let spent = budget.is_spent();
@@ -210,43 +199,9 @@ async fn run_rounds(
                 return Ok(refusals_exhausted(rounds, injected));
             }
         }
-        let mut results = Vec::with_capacity(calls.len());
-        let mut round_tokens = 0u32;
-        // The allowance is spent within the round, not after it. Each answer is
-        // measured against what is left and refused when it does not fit, so a
-        // single oversized fragment — or several ordinary ones — cannot carry
-        // the request past the ceiling before anything checks.
-        let mut left = budget.remaining();
-        for call in &calls {
-            let (payload, tokens) = if spent {
-                retriever.refuse(call)
-            } else {
-                let (payload, tokens) = retriever.answer(call);
-                if tokens > left {
-                    tracing::warn!(
-                        stage = "retrieve_round",
-                        tokens,
-                        remaining = left,
-                        "refusing a retrieval that would pass the per-request token budget"
-                    );
-                    retriever.refuse(call)
-                } else {
-                    (payload, tokens)
-                }
-            };
-            left = left.saturating_sub(tokens);
-            round_tokens = round_tokens.saturating_add(tokens);
-            results.push((call.clone(), payload));
-        }
-        // `proxy.retrieve_attach_siblings`: what is left of the allowance may
-        // carry the rest of each asked-for output, so the next round need not.
-        if !spent && let Some(submission) = outbound.json() {
-            let attached = retriever.attach_siblings(submission, &mut results, left);
-            round_tokens = round_tokens.saturating_add(attached.tokens);
-        }
+        let (results, round_tokens) = answer(retriever, &calls, spent, &budget, outbound);
 
-        let mut next = outbound.json().cloned().unwrap_or(Value::Null);
-        if !turn::append_round(family, &mut next, &parsed, &results) || !outbound.set_json(next) {
+        if !ask_again(outbound, family, &parsed, &results, retriever, rounds + 1) {
             // Deliberately NOT failopen.record: that counter means "forwarded
             // the request as it arrived", and logs exactly those words. This
             // path now answers 502 rather than handing over a response holding
@@ -264,17 +219,104 @@ async fn run_rounds(
                 "kompressor: could not build the next retrieval round",
             ));
         }
-        if let Some(submission) = outbound.json() {
-            retriever.capture_round(rounds + 1, submission);
-        }
-
         if let Some(usage) = turn::usage_of(&parsed) {
             turn::add_usage(&mut earlier_usage, usage);
         }
         budget.spend(round_tokens);
         injected = injected.saturating_add(round_tokens);
         rounds += 1;
+        response = outbound.send().await.map_err(|error| {
+            failopen.record(Stage::RetrieveRound, &error);
+            BodyError::from(error)
+        })?;
     }
+}
+
+/// A final turn as the client may see it: one that calls a tool of the
+/// client's own can hold a call of ours beside it, which is taken out.
+fn without_our_calls(
+    family: ApiFamily,
+    kind: Turn,
+    body: Bytes,
+    mut parsed: Value,
+) -> (Bytes, Value) {
+    if matches!(kind, Turn::OtherTool) && turn::strip_retrieve_calls(family, &mut parsed) {
+        (Bytes::from(parsed.to_string()), parsed)
+    } else {
+        (body, parsed)
+    }
+}
+
+/// Answer one round's calls out of what `budget` has left, or refuse them all
+/// when it is `spent`. Returns the answers and what they cost.
+fn answer(
+    retriever: &Retriever,
+    calls: &[ModelToolCall],
+    spent: bool,
+    budget: &Budget,
+    outbound: &Outbound,
+) -> (Vec<(ModelToolCall, String)>, u32) {
+    let mut results = Vec::with_capacity(calls.len());
+    let mut round_tokens = 0u32;
+    // The allowance is spent within the round, not after it. Each answer is
+    // measured against what is left and refused when it does not fit, so a
+    // single oversized fragment — or several ordinary ones — cannot carry
+    // the request past the ceiling before anything checks.
+    let mut left = budget.remaining();
+    for call in calls {
+        let (payload, tokens) = if spent {
+            retriever.refuse(call)
+        } else {
+            let (payload, tokens) = retriever.answer(call);
+            if tokens > left {
+                tracing::warn!(
+                    stage = "retrieve_round",
+                    tokens,
+                    remaining = left,
+                    "refusing a retrieval that would pass the per-request token budget"
+                );
+                retriever.refuse(call)
+            } else {
+                (payload, tokens)
+            }
+        };
+        left = left.saturating_sub(tokens);
+        round_tokens = round_tokens.saturating_add(tokens);
+        results.push((call.clone(), payload));
+    }
+    // `proxy.retrieve_attach_siblings`: what is left of the allowance may
+    // carry the rest of each asked-for output, so the next round need not.
+    if !spent && let Some(submission) = outbound.json() {
+        let attached = retriever.attach_siblings(submission, &mut results, left);
+        round_tokens = round_tokens.saturating_add(attached.tokens);
+    }
+    (results, round_tokens)
+}
+
+/// Extend the request with a round and its answers, and put that submission
+/// in the body capture when one is armed. False when it cannot be extended.
+fn ask_again(
+    outbound: &mut Outbound,
+    family: ApiFamily,
+    parsed: &Value,
+    results: &[(ModelToolCall, String)],
+    retriever: &Retriever,
+    round: u32,
+) -> bool {
+    let mut next = outbound.json().cloned().unwrap_or(Value::Null);
+    // A provider may have answered a streaming request with JSON.
+    // Keep subsequent rounds in the format this loop can consume.
+    if let Some(object) = next.as_object_mut()
+        && object.get("stream").and_then(Value::as_bool) == Some(true)
+    {
+        object.remove("stream");
+        object.remove("stream_options");
+    }
+    let built = turn::append_round(family, &mut next, parsed, results) && outbound.set_json(next);
+    if built && let Some(submission) = outbound.json() {
+        retriever.capture_round(round, submission);
+    }
+    built
 }
 
 /// How many rounds of "no" the loop will send before giving up on the model
@@ -314,6 +356,7 @@ fn loop_error(rounds: u32, injected: u32, code: &str, message: &str) -> Relayed 
         injected_tokens: injected,
         usage: None,
         round_usage: Vec::new(),
+        exchange: None,
     }
 }
 
@@ -363,5 +406,6 @@ fn finish(
         injected_tokens: injected,
         usage,
         round_usage: Vec::new(),
+        exchange: None,
     }
 }

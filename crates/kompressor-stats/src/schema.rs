@@ -524,6 +524,20 @@ CREATE INDEX IF NOT EXISTS oe_outcome ON optimization_events (tenant, outcome);
 CREATE INDEX IF NOT EXISTS oe_tool ON optimization_events (provider, tool);
 "#;
 
+// v21: `oe_request` made again, so it is the newest index of the table. v20
+// rebuilt `optimization_events` and made its indexes in one statement list,
+// and from then on the planner, which has no statistics on a database nobody
+// has optimized, answered "this request's compression" (`tenant = ? AND
+// request_id = ?`, the correlated lookup every history query makes per row)
+// from `oe_outcome`: every row of the tenant, once per request. Measured by
+// `report_bench::no_report_rereads_the_window_for_every_row`: the trends
+// report took 33,814 VM steps for 200 requests and 393,934 for 800. Between
+// two indexes it costs the same the planner takes the newer.
+const V21: &str = r#"
+DROP INDEX IF EXISTS oe_request;
+CREATE INDEX oe_request ON optimization_events (request_id);
+"#;
+
 pub const MIGRATIONS: &[(u32, &str)] = &[
     (1, V1),
     (2, V2),
@@ -545,6 +559,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (18, V18),
     (19, V19),
     (20, V20),
+    (21, V21),
 ];
 
 /// The version a freshly migrated database reports in `PRAGMA user_version`.
@@ -817,6 +832,9 @@ const WAL_SWITCH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(
 /// 1,000-page interval.
 pub const JOURNAL_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// Compiled statements a read-only connection keeps: every report's.
+const READ_STATEMENTS: usize = 128;
+
 /// Pragmas every connection to `stats.db` sets, read-only ones included.
 ///
 /// `WAL` is what lets the reader and the CLI query the file while the writer
@@ -865,6 +883,7 @@ fn set_pragmas(conn: &Connection, read_only: bool) -> Result<(), StatsError> {
         conn.execute_batch(&format!(
             "PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT};"
         ))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     }
     if read_only {
         // Report queries sort and group whole windows (percentiles, per-request
@@ -877,6 +896,9 @@ fn set_pragmas(conn: &Connection, read_only: bool) -> Result<(), StatsError> {
              PRAGMA cache_size=-16384;
              PRAGMA mmap_size=268435456;",
         )?;
+        // The default of 16 is fewer than the reports have statements, so a
+        // pooled reader serving several pages kept compiling the same SQL.
+        conn.set_prepared_statement_cache_capacity(READ_STATEMENTS);
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{MethodRouter, get};
 use serde::Deserialize;
 
 use crate::api::authenticate;
@@ -29,7 +29,7 @@ use crate::middleware::json_response;
 use crate::state::ServerState;
 
 /// The window when the caller names none: the plan's baseline window.
-pub const DEFAULT_WINDOW: &str = "7d";
+pub(crate) const DEFAULT_WINDOW: &str = "7d";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -80,24 +80,25 @@ enum Measure {
 
 /// The routes, mounted under each version prefix beside the other reports.
 pub(crate) fn measurement_routes() -> Router<Arc<ServerState>> {
-    let mut router = Router::new();
-    for (path, measure) in [
-        ("/stats/restarts", Measure::Restarts),
-        ("/stats/retrieve-rounds", Measure::RetrieveRounds),
-        ("/stats/fetch-probability", Measure::FetchProbability),
-    ] {
-        router = router.route(
-            path,
-            get(
-                move |state: State<Arc<ServerState>>,
-                      headers: HeaderMap,
-                      query: Result<Query<MeasureQuery>, QueryRejection>| async move {
-                    respond(measure, state.0, headers, query).await
-                },
-            ),
-        );
-    }
-    router
+    // One literal path per call: the route census in tests/api/routes.rs
+    // reads them from the source.
+    Router::new()
+        .route("/stats/restarts", measured(Measure::Restarts))
+        .route("/stats/retrieve-rounds", measured(Measure::RetrieveRounds))
+        .route(
+            "/stats/fetch-probability",
+            measured(Measure::FetchProbability),
+        )
+}
+
+fn measured(measure: Measure) -> MethodRouter<Arc<ServerState>> {
+    get(
+        move |state: State<Arc<ServerState>>,
+              headers: HeaderMap,
+              query: Result<Query<MeasureQuery>, QueryRejection>| async move {
+            respond(measure, state.0, headers, query).await
+        },
+    )
 }
 
 async fn respond(

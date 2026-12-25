@@ -95,7 +95,8 @@ pub struct OptimizationEvent {
     pub mode: Mode,
     /// Estimated tokens before compression.
     pub tokens_in: u32,
-    /// Estimated tokens after compression.
+    /// Estimated tokens after compression, plus any [`Event::Replayed`] put
+    /// back.
     pub tokens_out: u32,
     /// Characters before compression. Kept next to tokens because tokens are an
     /// estimate and characters are not, so a ratio that looks wrong can be
@@ -391,8 +392,8 @@ pub struct ProxyRequestEvent {
     pub error: Option<String>,
     /// A keep-warm ping the proxy sent on its own, not a client request.
     ///
-    /// Its usage is real spend — cache reads plus one output token — and is
-    /// filed so a cost report includes it. Anything that counts *client*
+    /// Its usage is real spend — cache reads, plus one output token where the
+    /// ping could not ask for none — and is filed so a cost report includes it. Anything that counts *client*
     /// requests, or reads a turn's latency, should leave these rows out.
     #[serde(default)]
     pub keep_warm: bool,
@@ -567,6 +568,25 @@ pub enum Event {
         /// The request whose rewrite was dropped.
         request_id: String,
     },
+    /// Fetched fragments the proxy put back into a compressed request
+    /// (`proxy.retrieve_replay`), after the engine had measured it.
+    ///
+    /// Added to the optimization row's output, so the saving is what the
+    /// request really went out smaller by. Not a [`RetrievalEvent`]: nothing
+    /// was fetched, and counting one would inflate the retrieval rates and the
+    /// per-handle demand. Sent after the optimization event, like
+    /// [`Event::Discarded`]; a request the engine never measured has no row and
+    /// claims no saving, so there is nothing to amend.
+    Replayed {
+        /// Tenant the request resolved to.
+        tenant: String,
+        /// The request that carried them.
+        request_id: String,
+        /// Estimated tokens they added.
+        tokens: u32,
+        /// Characters they added.
+        chars: u64,
+    },
     /// A backup was taken, or failed.
     Backup(BackupEvent),
     /// Maintenance work was done on a database or an archive.
@@ -597,7 +617,7 @@ impl Event {
             Event::ProtectedRefs(e) => e.time_ms,
             Event::ProxyRequest(e) => e.time_ms,
             // an amendment to a row that already carries its own timestamp
-            Event::Discarded { .. } => 0,
+            Event::Discarded { .. } | Event::Replayed { .. } => 0,
             Event::StoreSample { time_ms, .. } => *time_ms,
             Event::Backup(e) => e.time_ms,
             Event::Maintenance(e) => e.time_ms,
@@ -614,7 +634,7 @@ impl Event {
             Event::Retrieval(e) => Some(&e.tenant),
             Event::ProtectedRefs(e) => Some(&e.tenant),
             Event::ProxyRequest(e) => Some(&e.tenant),
-            Event::Discarded { tenant, .. } => Some(tenant),
+            Event::Discarded { tenant, .. } | Event::Replayed { tenant, .. } => Some(tenant),
             Event::RetrieveRounds(e) => Some(&e.tenant),
             Event::Elisions(e) => Some(&e.tenant),
             Event::StoreSample { .. }

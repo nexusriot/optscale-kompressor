@@ -20,7 +20,7 @@ use super::paths::Paths;
 use crate::error::{CliError, CliResult};
 
 /// The executable on `PATH`, trying each name in turn.
-pub fn find_on_path(names: &[&str], path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(crate) fn find_on_path(names: &[&str], path: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = path.iter().flat_map(std::env::split_paths).collect();
     for name in names {
         for dir in &dirs {
@@ -42,7 +42,7 @@ pub fn find_on_path(names: &[&str], path: Option<std::ffi::OsString>) -> Option<
 
 /// The arguments the agent is started with: the flag and directory first,
 /// then the user's own.
-pub fn agent_args(flag: &str, plugin: Option<&Path>, user: &[String]) -> Vec<String> {
+pub(crate) fn agent_args(flag: &str, plugin: Option<&Path>, user: &[String]) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(dir) = plugin {
         args.push(flag.to_string());
@@ -53,7 +53,7 @@ pub fn agent_args(flag: &str, plugin: Option<&Path>, user: &[String]) -> Vec<Str
 }
 
 /// Run an agent wired with hooks.
-pub fn run(
+pub(crate) fn run(
     agent: &'static Agent,
     flag: &'static str,
     user_args: &[String],
@@ -110,24 +110,27 @@ pub fn run(
     // An agent that failed to start (a sandbox the system cannot provide,
     // say) has said why itself; a line about hooks would only mislead.
     report(&config, started_ms, plugin.is_some() && status.success());
-    super::exit_of(status)
+    super::signals::exit_of(status)
 }
 
 /// This session's plugin directory and pinned configuration.
-pub struct SessionPlugin {
-    pub dir: PathBuf,
-    pub config: PathBuf,
+pub(crate) struct SessionPlugin {
+    pub(crate) dir: PathBuf,
+    pub(crate) config: PathBuf,
 }
 
 impl SessionPlugin {
-    pub fn release(&self) {
+    pub(crate) fn release(&self) {
         let _ = std::fs::remove_dir_all(&self.dir);
         let _ = std::fs::remove_file(&self.config);
     }
 }
 
 /// Write the plugin for one session, keyed by this process.
-pub fn write_session_plugin(paths: &Paths, config: &Config) -> Result<SessionPlugin, CliError> {
+pub(crate) fn write_session_plugin(
+    paths: &Paths,
+    config: &Config,
+) -> Result<SessionPlugin, CliError> {
     let run = paths.run_dir();
     let pid = std::process::id();
     let dir = run.join(format!("cursor-plugin-{pid}"));
