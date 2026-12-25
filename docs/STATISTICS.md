@@ -33,7 +33,7 @@ accept the same `from`/`to` pair. Analysis uses retained raw events; daily
 archives cannot reconstruct turn history. Token reduction remains an estimate
 per request, not a monetary saving or a count of unique content.
 
-Sixteen more pages sit beside those on the statistics listener, linked from each
+Seventeen more pages sit beside those on the statistics listener, linked from each
 other and from every page's **Dashboards** link:
 
 - `/health`: one verdict for the last hour (or any window) — upstream incidents
@@ -125,6 +125,14 @@ other and from every page's **Dashboards** link:
   recompaction would rewrite, whether a client names its own cache key) are
   measured on every request without acting on them.
 
+- `/cursor`: what hook mode did for Cursor, per agent tool — results seen and
+  compressed, tokens in and the estimate removed, what shadow mode says it
+  would have removed, MCP results Cursor had already spilled to a file (out of
+  a hook's reach), and results over the spill threshold that reached the model
+  inline because they were compressed. Under it, usage per conversation from
+  the desktop's `stop` events (empty for CLI sessions). `kompressor stats
+  by-tool` prints the same per-tool rows; see [CURSOR.md](CURSOR.md).
+
 - `/context-growth`: how large the prompt is on each turn, how it grows with a
   conversation's length, and what the part past 200K tokens costs at the least
   (every such token at the cache-read price). Turns by context size,
@@ -174,6 +182,7 @@ statistics listener (`server.stats_listen`) as well.
 | `GET /v1/stats/cohorts?window=7d` | conversations bucketed by client turns, each with its billed input, cost share, net saving and median length, and the share of conversations that carries half the cost |
 | `GET /v1/stats/prefix?window=24h` | compared requests and how many moved nothing; per prompt segment the turns the client changed it and the turns only the proxy did, with the prefix-change losses, tokens and cost put down to each; losses the observations cannot explain; request composition per model; volatile values in instructions; predicted-cold precision and recall per lifetime and margin |
 | `GET /v1/stats/advisor?window=24h` | one `advice` row per opt-in setting: `verdict` (`turn_on`, `not_worth_it`, `not_enough_data`), `value` to set, `enabled` now, `built`, the `measure` and `threshold` with what they are a share of, a `saving` ceiling in input-equivalent tokens, `why`, and the `facts` behind it; plus `effects`, what the settings that are on did in the window |
+| `GET /v1/stats/cursor?window=24h` | hook-mode results per agent `tools` row (results, compressed, chars and tokens in, tokens removed, shadow estimate, spilled, kept inline, conversations) and usage per Cursor conversation |
 | `GET /v1/stats/context-growth?window=7d` | context per turn: median and largest, input and cost by size band and by each conversation's largest context, context by turn of the conversation, a timeline split at 200K tokens, the 50 costliest conversations |
 | `GET /v1/stats/missed-savings?window=7d` | tokens left alone by reason (per turn and distinct, share of the tokens shown in each half of the window), by kind over time, and by build |
 | `GET /v1/stats/tool-overhead?window=7d` | tool-definition bytes, count and share per request with estimated tokens and cost: over time, by model, by number of tools, and the 50 conversations with the costliest lists |
