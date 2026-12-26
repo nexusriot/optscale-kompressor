@@ -148,7 +148,9 @@ Zen and Go.
 ## Permanent setup
 
 `wrap opencode` is per session: `--attach` edits the config, holds a proxy up
-and puts the file back on exit. To leave compression on for every opencode
+and puts the file back on exit. `kompressor setup` does the permanent setup
+below in one command, and `kompressor setup remove` undoes it
+([SETUP.md](SETUP.md)). To leave compression on for every opencode
 session — Desktop, the TUI, `opencode run` — run kompressor as a service and
 write the opencode side once. Everything served by the background service then
 goes through the proxy, with no terminal left open.
@@ -311,6 +313,13 @@ the head; the sweep's own config raises `tool_output` so the proxy sees each
 fixture whole, and a run where opencode still cut one is VOID.
 
 ## Known limits
+
+- **A long tool catalogue.** opencode sends every tool schema on every request
+  (about 135 with a few MCP servers). On the `anthropic` provider,
+  `[proxy] tools_defer = true` keeps all but the core tools out of the prompt
+  behind Anthropic's tool search; opencode's Anthropic SDK round-trips the
+  search blocks. Off by default because the model then has to search for a
+  tool before its first use. See the README's opt-in settings table.
 
 - **Retrieval tools as MCP.** `wrap claude` hands Claude Code the retrieve tool
   as an MCP server for the session. opencode gets the in-band tool the proxy

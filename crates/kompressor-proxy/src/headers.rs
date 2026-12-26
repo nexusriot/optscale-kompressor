@@ -47,7 +47,13 @@ const CONTROL: [&str; 4] = [
 ];
 
 /// Credential headers, dropped when the upstream supplies its own.
-const CREDENTIAL: [&str; 3] = ["authorization", "x-api-key", "api-key"];
+pub(crate) const CREDENTIAL: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "x-amz-security-token",
+];
 
 /// The request id header, read inbound and written in both directions.
 pub const REQUEST_ID: &str = "x-request-id";

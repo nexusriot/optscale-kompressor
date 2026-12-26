@@ -217,3 +217,227 @@ async fn a_request_that_is_not_connect_is_refused_in_http() {
     let _ = stop_tx.send(());
     let _ = std::fs::remove_dir_all(&ca_dir);
 }
+
+#[tokio::test]
+async fn a_client_that_stalls_in_the_handshake_is_let_go() {
+    let ca_dir = temp_dir("stalled");
+    let intercept = Intercept::bind(
+        "127.0.0.1:0",
+        &["api.anthropic.com".to_string()],
+        &ca_dir,
+        &["http/1.1".to_string()],
+        8,
+    )
+    .await
+    .expect("bind");
+    let proxy = intercept.address();
+    tokio::spawn(intercept.serve(router(), std::future::pending()));
+
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\r\n\r\n") {
+        reply.push(client.read_u8().await.expect("a reply to CONNECT"));
+    }
+    assert!(reply.starts_with(b"HTTP/1.1 200"));
+
+    // The client says nothing more and keeps its socket open.
+    tokio::time::pause();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        client.read(&mut [0u8; 1]),
+    )
+    .await
+    .expect("the listener closed the connection");
+    assert_eq!(closed.unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// A restart must not cut an answer that is being written, and must not wait
+/// for a tunnel nobody is using.
+#[tokio::test]
+async fn a_stop_waits_for_the_intercepted_request_under_way() {
+    let ca_dir = temp_dir("graceful");
+    let intercept = Intercept::bind(
+        "127.0.0.1:0",
+        &["api.anthropic.com".to_string()],
+        &ca_dir,
+        &["h2".to_string(), "http/1.1".to_string()],
+        8,
+    )
+    .await
+    .expect("bind");
+    let proxy = intercept.address();
+    let ca_pem = std::fs::read(intercept.certificate_path()).expect("ca pem");
+    let (arrived_tx, mut arrived) = tokio::sync::mpsc::channel::<()>(1);
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let held = answer.clone();
+    let slow = Router::new().route(
+        "/v1/messages",
+        get(move || async move {
+            arrived_tx.send(()).await.unwrap();
+            held.notified().await;
+            "the whole answer"
+        }),
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut serving = tokio::spawn(intercept.serve(slow, async move {
+        let _ = stop_rx.await;
+    }));
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut tunnel = TcpStream::connect(proxy).await.unwrap();
+    let connect = format!("CONNECT {} HTTP/1.1\r\n\r\n", origin.local_addr().unwrap());
+    tunnel.write_all(connect.as_bytes()).await.unwrap();
+    let _origin_end = origin.accept().await.unwrap();
+
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{proxy}")).expect("proxy"))
+        .add_root_certificate(reqwest::Certificate::from_pem(&ca_pem).expect("cert"))
+        .build()
+        .expect("client");
+    let request = tokio::spawn(client.get("https://api.anthropic.com/v1/messages").send());
+    arrived.recv().await.expect("the request is under way");
+
+    stop_tx.send(()).unwrap();
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut serving).await;
+    assert!(early.is_err(), "stopped with a request under way");
+    answer.notify_one();
+    let response = request.await.unwrap().expect("an answer");
+    assert_eq!(response.text().await.unwrap(), "the whole answer");
+    tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+        .await
+        .expect("nothing left to wait for, the tunnel included")
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// Send `CONNECT target` to the listener at `proxy` and return its status
+/// line and the stream, positioned after the response head.
+async fn connect_via(proxy: std::net::SocketAddr, target: &str) -> (String, TcpStream) {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).await.is_err() {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    let status = String::from_utf8_lossy(&head)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    (status, stream)
+}
+
+/// An intercept listener with nothing to intercept — a plain `CONNECT`
+/// proxy — whose tunnels leave through `network`.
+async fn tunnel_only(
+    name: &str,
+    network: kompressor_core::config::NetworkConfig,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    PathBuf,
+) {
+    let ca_dir = temp_dir(name);
+    let intercept = Intercept::bind("127.0.0.1:0", &[], &ca_dir, &["http/1.1".to_string()], 8)
+        .await
+        .expect("bind")
+        .with_outbound(network.outbound().expect("valid"));
+    let proxy = intercept.address();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(intercept.serve(router(), async move {
+        let _ = stop_rx.await;
+    }));
+    (proxy, stop_tx, ca_dir)
+}
+
+#[tokio::test]
+async fn a_tunnelled_host_is_reached_through_the_socks5_proxy() {
+    use kompressor_core::config::NetworkConfig;
+    use kompressor_core::network::testing::{SocksServer, http_origin};
+    let origin = http_origin("through socks");
+    let server = SocksServer::with_password("alice", "s3cret");
+    let (proxy, stop, ca_dir) = tunnel_only(
+        "socks",
+        NetworkConfig {
+            socks5: server.url(),
+            socks5_username: "alice".into(),
+            socks5_password: "s3cret".into(),
+            no_proxy: vec![],
+        },
+    )
+    .await;
+
+    // What Claude Code or Desktop does with HTTPS_PROXY pointed here, for a
+    // host only the SOCKS5 proxy can resolve.
+    let (status, mut stream) = connect_via(proxy, &format!("origin.test:{origin}")).await;
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.ends_with("through socks"), "{reply}");
+    assert_eq!(server.connected(), [format!("origin.test:{origin}")]);
+
+    let _ = stop.send(());
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+#[tokio::test]
+async fn a_rejected_socks5_password_answers_the_connect_with_502() {
+    use kompressor_core::config::NetworkConfig;
+    use kompressor_core::network::testing::{Outcome, SocksServer};
+    let server = SocksServer::with_password("alice", "s3cret");
+    let (proxy, stop, ca_dir) = tunnel_only(
+        "socks-refused",
+        NetworkConfig {
+            socks5: format!("socks5h://alice:wrong@{}", server.address()),
+            ..NetworkConfig::default()
+        },
+    )
+    .await;
+
+    let (status, _stream) = connect_via(proxy, "origin.test:443").await;
+    assert!(status.starts_with("HTTP/1.1 502"), "{status}");
+    assert_eq!(server.seen()[0].outcome, Outcome::AuthRejected);
+
+    let _ = stop.send(());
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+#[tokio::test]
+async fn a_loopback_tunnel_does_not_use_the_socks5_proxy() {
+    use kompressor_core::config::NetworkConfig;
+    use kompressor_core::network::testing::{SocksServer, http_origin};
+    let origin = http_origin("direct");
+    let server = SocksServer::open();
+    let (proxy, stop, ca_dir) = tunnel_only(
+        "socks-loopback",
+        NetworkConfig {
+            socks5: server.url(),
+            ..NetworkConfig::default()
+        },
+    )
+    .await;
+
+    let (status, mut stream) = connect_via(proxy, &format!("127.0.0.1:{origin}")).await;
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.ends_with("direct"), "{reply}");
+    assert!(server.seen().is_empty(), "{:?}", server.seen());
+
+    let _ = stop.send(());
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}

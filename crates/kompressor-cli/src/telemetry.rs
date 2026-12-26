@@ -13,7 +13,7 @@ use kompressor_core::config::OtelConfig;
 
 /// Flushes whatever is buffered when dropped: hold it for the life of the
 /// process.
-pub struct Guard {
+pub(crate) struct Guard {
     #[cfg(feature = "otel")]
     traces: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
     #[cfg(feature = "otel")]
@@ -35,7 +35,7 @@ impl Drop for Guard {
 }
 
 /// What [`init`] sets up.
-pub struct Telemetry {
+pub(crate) struct Telemetry {
     /// The span layer, when traces are on.
     pub layer: Option<Layer>,
     /// A `metrics` recorder to run beside Prometheus's, when metrics are on.
@@ -47,15 +47,15 @@ pub struct Telemetry {
 
 /// `metrics::Recorder` without naming the crate in a build that lacks it.
 #[cfg(feature = "otel")]
-pub trait MetricsRecorder: metrics::Recorder + Send + Sync {}
+pub(crate) trait MetricsRecorder: metrics::Recorder + Send + Sync {}
 #[cfg(feature = "otel")]
 impl<T: metrics::Recorder + Send + Sync> MetricsRecorder for T {}
 #[cfg(not(feature = "otel"))]
-pub trait MetricsRecorder: Send + Sync {}
+pub(crate) trait MetricsRecorder: Send + Sync {}
 
 /// What a build without the feature does with `otel.enabled = true`.
 #[cfg(not(feature = "otel"))]
-pub fn init(cfg: &OtelConfig) -> Option<Telemetry> {
+pub(crate) fn init(cfg: &OtelConfig) -> Option<Telemetry> {
     if cfg.enabled {
         eprintln!(
             "kompressor: otel.enabled = true, but this binary was built without the `otel` \
@@ -68,12 +68,12 @@ pub fn init(cfg: &OtelConfig) -> Option<Telemetry> {
 /// Never constructed here (`init` returns `None`); `Identity` is a layer that
 /// does nothing, which keeps the call site's types the same in both builds.
 #[cfg(not(feature = "otel"))]
-pub type Layer = tracing_subscriber::layer::Identity;
+pub(crate) type Layer = tracing_subscriber::layer::Identity;
 
 /// Set export up, or `None` when it is off or could not be (reported on
 /// stderr; the proxy runs regardless).
 #[cfg(feature = "otel")]
-pub fn init(cfg: &OtelConfig) -> Option<Telemetry> {
+pub(crate) fn init(cfg: &OtelConfig) -> Option<Telemetry> {
     use opentelemetry::KeyValue;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
@@ -247,7 +247,7 @@ impl opentelemetry_http::HttpClient for RuntimeClient {
 
 /// The tracing layer type; generic so it sits on any subscriber.
 #[cfg(feature = "otel")]
-pub type Layer = tracing_opentelemetry::OpenTelemetryLayer<
+pub(crate) type Layer = tracing_opentelemetry::OpenTelemetryLayer<
     tracing_subscriber::Registry,
     opentelemetry_sdk::trace::Tracer,
 >;

@@ -32,6 +32,11 @@ use kompressor_store::memory::MemoryRefStore;
 ///   how it was spawned.
 /// * `die` — exits without answering, as a crashed server would.
 /// * `slow` — answers two seconds later, and goes on serving meanwhile.
+/// * `never` — is read and not answered, as a call whose result was lost is.
+///
+/// A `notifications/cancelled` it receives is appended to `FAKE_CANCEL_LOG`.
+///
+/// With `FAKE_STALL_LIST` set it answers `initialize` and never `tools/list`.
 ///
 /// Spawned as `bash <script>` (see [`spawned`]), never as the script itself.
 fn fake_server(dir: &std::path::Path, lines: usize) -> std::path::PathBuf {
@@ -49,8 +54,10 @@ while IFS= read -r line; do
       emit '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fake","version":"0"}}}}}}' ;;
     *'"method":"notifications/initialized"'*) ;;
     *'"method":"tools/list"'*)
+      # Started, then silent: answers initialize but never a listing.
+      [ -n "${{FAKE_STALL_LIST-}}" ] && continue
       tools=''
-      for name in big_result small_result with_image echo whoami die slow; do
+      for name in big_result small_result with_image echo whoami die slow never; do
         tools="$tools"'{{"name":"'"$name"'","description":"fake '"$name"'","inputSchema":{{"type":"object"}}}},'
       done
       emit '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"tools":['"${{tools%,}}"']}}}}' ;;
@@ -68,6 +75,9 @@ while IFS= read -r line; do
       exit 3 ;;
     *'"method":"tools/call"'*'"name":"slow"'*)
       ( sleep 2; text 'late' ) & ;;
+    *'"method":"tools/call"'*'"name":"never"'*) ;;
+    *'"method":"notifications/cancelled"'*)
+      [ -n "${{FAKE_CANCEL_LOG-}}" ] && printf '%s\n' "$line" >> "$FAKE_CANCEL_LOG" ;;
     *'"method":"ping"'*)
       emit '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}' ;;
   esac
@@ -693,6 +703,53 @@ async fn a_slow_call_holds_up_nothing_else() {
 
 /// A name with no fronted server's prefix is one of ours, and is never
 /// forwarded anywhere -- including a prefix that merely looks like one.
+/// A call has no timeout of its own, so the client's cancel is the only thing
+/// that ends one whose answer never comes. rmcp does not drop a handler when
+/// the cancel arrives, it only fires the request's token; the call did not
+/// watch it, so the task stayed parked for the life of the session and the
+/// server behind it was never told to stop.
+#[tokio::test]
+async fn cancelling_a_call_that_never_answers_reaches_the_server_behind_it() {
+    let dir = tempdir("cancel");
+    let script = fake_server(&dir, 1);
+    let log = dir.join("cancelled.log");
+    let mut server = fake(&script, true);
+    server.env.insert(
+        "FAKE_CANCEL_LOG".to_string(),
+        log.to_string_lossy().into_owned(),
+    );
+    let (client, serving) = session(vec![server]).await;
+
+    // Dropping the client's call is what sends its cancel.
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        client.call_tool(request("fake__never", None)),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the call answered: {abandoned:?}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !log.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let seen = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        seen.contains("notifications/cancelled"),
+        "the fronted server was never told the call was cancelled"
+    );
+
+    // And the session is still serving.
+    let after = client
+        .call_tool(request("fake__small_result", None))
+        .await
+        .expect("a call after the cancelled one");
+    assert_eq!(texts(&after), ["all good"]);
+
+    let _ = client.cancel().await;
+    serving.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn an_unknown_prefix_is_answered_locally_not_forwarded() {
     let dir = tempdir("unknown");
@@ -792,6 +849,55 @@ async fn a_server_that_never_answers_does_not_hold_the_session() {
         "the server after it: {names:?}"
     );
     assert!(!names.iter().any(|n| n.starts_with("hang__")), "{names:?}");
+
+    let _ = client.cancel().await;
+    serving.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tier 3.1: servers are listed concurrently, each under its own
+/// `list_timeout`. One that started and then went silent costs its own tools
+/// after the deadline, not the listing; the others keep configured order.
+#[tokio::test]
+async fn a_server_that_stops_answering_tools_list_costs_only_its_own_tools() {
+    let dir = tempdir("stall");
+    let script = fake_server(&dir, 1);
+    let named = |name: &str| McpServerConfig {
+        name: name.to_string(),
+        ..fake(&script, true)
+    };
+    let mut stall = named("stall");
+    stall
+        .env
+        .insert("FAKE_STALL_LIST".to_string(), "1".to_string());
+    stall.list_timeout = std::time::Duration::from_millis(300);
+    let (client, serving) = session(vec![named("a"), stall, named("b")]).await;
+
+    let started = std::time::Instant::now();
+    let listed = client.list_all_tools().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the listing waited {:?} on a silent server",
+        started.elapsed()
+    );
+    let names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
+    assert!(
+        names[0].starts_with("optscale_kompressor_"),
+        "ours first: {names:?}"
+    );
+    assert!(names.contains(&"optscale_kompressor_retrieve"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("stall__")), "{names:?}");
+    let first = |prefix: &str| names.iter().position(|n| n.starts_with(prefix));
+    let (a, b) = (
+        first("a__").expect("a listed"),
+        first("b__").expect("b listed"),
+    );
+    assert!(a < b, "configured order kept: {names:?}");
+
+    // The silent server is still fronted, and a second listing is as quick.
+    let started = std::time::Instant::now();
+    assert_eq!(client.list_all_tools().await.unwrap().len(), listed.len());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 
     let _ = client.cancel().await;
     serving.abort();

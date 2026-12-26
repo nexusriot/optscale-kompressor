@@ -45,6 +45,8 @@
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
+pub mod bedrock;
+pub mod gemini;
 pub mod openai_chat;
 pub mod openai_responses;
 pub mod path;
@@ -63,8 +65,14 @@ pub enum ApiFamily {
     OpenAiChat,
     /// OpenAI Responses: `POST /v1/responses`.
     OpenAiResponses,
-    /// Anthropic Messages: `POST /v1/messages`.
+    /// Anthropic Messages: `POST /v1/messages`, and the same body on Vertex
+    /// AI (`…/publishers/anthropic/models/{m}:rawPredict`) and on Bedrock
+    /// (`/model/{id}/invoke`). See [`platform`].
     AnthropicMessages,
+    /// Gemini `generateContent`, on Google AI or Vertex AI.
+    GeminiGenerateContent,
+    /// AWS Bedrock Converse: `POST /model/{id}/converse`.
+    BedrockConverse,
 }
 
 impl ApiFamily {
@@ -74,6 +82,8 @@ impl ApiFamily {
         match self {
             ApiFamily::AnthropicMessages => "anthropic",
             ApiFamily::OpenAiChat | ApiFamily::OpenAiResponses => "openai",
+            ApiFamily::GeminiGenerateContent => "gemini",
+            ApiFamily::BedrockConverse => "bedrock",
         }
     }
 
@@ -83,6 +93,8 @@ impl ApiFamily {
             ApiFamily::OpenAiChat => "openai_chat",
             ApiFamily::OpenAiResponses => "openai_responses",
             ApiFamily::AnthropicMessages => "anthropic_messages",
+            ApiFamily::GeminiGenerateContent => "gemini_generate_content",
+            ApiFamily::BedrockConverse => "bedrock_converse",
         }
     }
 }
@@ -121,7 +133,147 @@ pub fn detect_family(path: &str) -> Option<ApiFamily> {
     if path.ends_with("/v1/messages") || path == "/messages" {
         return Some(ApiFamily::AnthropicMessages);
     }
-    None
+    match platform(path) {
+        Platform::Vertex | Platform::GoogleAi => {
+            let action = path.rsplit_once(':').map(|(_, action)| action)?;
+            match action {
+                "rawPredict" | "streamRawPredict"
+                    if path.contains("/publishers/anthropic/models/") =>
+                {
+                    Some(ApiFamily::AnthropicMessages)
+                }
+                "generateContent" | "streamGenerateContent" => {
+                    Some(ApiFamily::GeminiGenerateContent)
+                }
+                _ => None,
+            }
+        }
+        Platform::Bedrock => match path.rsplit('/').next()? {
+            "invoke" | "invoke-with-response-stream" => Some(ApiFamily::AnthropicMessages),
+            "converse" | "converse-stream" => Some(ApiFamily::BedrockConverse),
+            _ => None,
+        },
+        Platform::Direct => None,
+    }
+}
+
+/// Which cloud's transport a path belongs to. The body may be one this crate
+/// already knows — Claude on Vertex and on Bedrock `invoke` is an Anthropic
+/// Messages body — but the transport decides the rest: where the model is
+/// named, how a stream is framed and how the request is signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Platform {
+    /// The provider's own API, or a gateway speaking it.
+    Direct,
+    /// Vertex AI: `…/projects/{p}/locations/{l}/publishers/{pub}/models/{m}:{action}`.
+    Vertex,
+    /// Google AI (`generativelanguage.googleapis.com`): `…/models/{m}:{action}`.
+    GoogleAi,
+    /// AWS Bedrock runtime: `/model/{modelId}/{action}`.
+    Bedrock,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Direct => "direct",
+            Platform::Vertex => "vertex",
+            Platform::GoogleAi => "google_ai",
+            Platform::Bedrock => "bedrock",
+        }
+    }
+}
+
+/// The platform a path is on. Matched on whole segments, under any mount
+/// prefix, like [`detect_family`].
+pub fn platform(path: &str) -> Platform {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    let segments: Vec<&str> = path.split('/').collect();
+    if path.contains("/projects/")
+        && path.contains("/locations/")
+        && path.contains("/publishers/")
+        && path.contains("/models/")
+        && path
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.contains(':'))
+    {
+        return Platform::Vertex;
+    }
+    if let Some(at) = segments.iter().rposition(|s| *s == "model")
+        && segments.len() == at + 3
+        && !segments[at + 1].is_empty()
+    {
+        return Platform::Bedrock;
+    }
+    if let Some(at) = segments.iter().rposition(|s| *s == "models")
+        && segments.len() == at + 2
+        && segments[at + 1].contains(':')
+    {
+        return Platform::GoogleAi;
+    }
+    Platform::Direct
+}
+
+/// The model a path names, for the platforms that name it there rather than
+/// in the body: `gemini-2.5-pro`, `claude-sonnet-4-5@20250929`,
+/// `anthropic.claude-sonnet-4-5-20250929-v1:0`. `None` on the direct APIs.
+pub fn model_in_path(path: &str) -> Option<String> {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    match platform(path) {
+        Platform::Direct => None,
+        Platform::Vertex | Platform::GoogleAi => {
+            let tail = path.rsplit_once("/models/")?.1;
+            let model = tail.rsplit_once(':').map_or(tail, |(model, _)| model);
+            (!model.is_empty()).then(|| model.to_string())
+        }
+        Platform::Bedrock => {
+            let mut segments = path.rsplit('/');
+            segments.next()?;
+            let model = segments.next()?;
+            Some(percent_decode(model))
+        }
+    }
+}
+
+/// Whether the path itself asks for a stream: the cloud platforms put it in
+/// the action rather than in a `stream` field of the body.
+pub fn streams_by_path(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    match platform(path) {
+        Platform::Direct => false,
+        Platform::Vertex | Platform::GoogleAi => path
+            .rsplit_once(':')
+            .is_some_and(|(_, action)| action.starts_with("stream")),
+        Platform::Bedrock => {
+            path.ends_with("/invoke-with-response-stream") || path.ends_with("/converse-stream")
+        }
+    }
+}
+
+/// `%3A` and friends in a Bedrock model id (an inference-profile ARN).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(byte) = text
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// One text slot's origin in the request body.
@@ -256,6 +408,8 @@ pub fn walker_for(family: ApiFamily) -> Box<dyn Walker> {
         ApiFamily::OpenAiChat => Box::new(openai_chat::OpenAiChatWalker),
         ApiFamily::OpenAiResponses => Box::new(openai_responses::OpenAiResponsesWalker),
         ApiFamily::AnthropicMessages => Box::new(anthropic::AnthropicMessagesWalker),
+        ApiFamily::GeminiGenerateContent => Box::new(gemini::GeminiWalker),
+        ApiFamily::BedrockConverse => Box::new(bedrock::BedrockConverseWalker),
     }
 }
 
@@ -368,278 +522,9 @@ pub(crate) fn model_of(body: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_families_endpoint_is_recognised_under_any_mount_prefix() {
-        assert_eq!(
-            detect_family("/v1/chat/completions"),
-            Some(ApiFamily::OpenAiChat)
-        );
-        assert_eq!(
-            detect_family("/openai/v1/chat/completions"),
-            Some(ApiFamily::OpenAiChat)
-        );
-        assert_eq!(
-            detect_family("/v1/responses?stream=true"),
-            Some(ApiFamily::OpenAiResponses)
-        );
-        assert_eq!(
-            detect_family("/anthropic/v1/messages/"),
-            Some(ApiFamily::AnthropicMessages)
-        );
-    }
-
-    #[test]
-    fn the_codex_subscription_responses_paths_are_the_responses_family() {
-        // A ChatGPT subscription moves Responses off /v1 entirely. These are
-        // ordinary Responses bodies; failing to recognise them forwards a
-        // full-size prompt and reports success, so each spelling is pinned.
-        for path in [
-            "/backend-api/codex/responses",
-            "/backend-api/responses",
-            "/v1/codex/responses",
-            "/backend-api/codex/responses?stream=true",
-        ] {
-            assert_eq!(
-                detect_family(path),
-                Some(ApiFamily::OpenAiResponses),
-                "{path} should be recognised as OpenAI Responses"
-            );
-        }
-    }
-
-    #[test]
-    fn the_rest_of_the_codex_backend_api_surface_is_not_a_family() {
-        // Subscription-mode Codex polls rate limits, identity and JWT refresh
-        // under the same prefix. Those carry no conversation, and claiming them
-        // would hand a non-completion body to the compressor.
-        for path in [
-            "/backend-api/models",
-            "/backend-api/codex/models",
-            "/backend-api/accounts/check",
-            "/backend-api/codex/responses/resp_123/cancel",
-        ] {
-            assert_eq!(detect_family(path), None, "{path} should not be a family");
-        }
-    }
-
-    #[test]
-    fn a_neighbouring_endpoint_with_a_different_body_is_not_a_family() {
-        // count_tokens takes a Messages-shaped body but is not a completion;
-        // /v1/embeddings and /v1/models carry no conversation at all
-        assert_eq!(detect_family("/v1/messages/count_tokens"), None);
-        assert_eq!(detect_family("/v1/messages/batches"), None);
-        assert_eq!(detect_family("/v1/embeddings"), None);
-        assert_eq!(detect_family("/v1/models"), None);
-        assert_eq!(detect_family("/v1/completions"), None);
-    }
-
-    #[test]
-    fn a_real_compression_pass_reaches_the_body_and_stops_at_the_pinned_prefix() {
-        use kompressor_engine::EngineOptions;
-        use kompressor_engine::messages::{RequestOptions, compress_messages};
-
-        let log = (0..400)
-            .map(|i| {
-                format!(
-                    "2026-01-02T03:04:{:02}Z INFO worker heartbeat seq={i}",
-                    i % 60
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut body = serde_json::json!({
-          "model": "claude-sonnet-4-5",
-          "messages": [
-            {"role": "user", "content": [
-              {"type": "tool_result", "tool_use_id": "t1",
-               "cache_control": {"type": "ephemeral"}, "content": log}]},
-            {"role": "assistant", "content": [{"type": "text", "text": log}]},
-            {"role": "user", "content": [
-              {"type": "tool_result", "tool_use_id": "t2", "content": log}]}
-          ]
-        });
-
-        let walker = walker_for(ApiFamily::AnthropicMessages);
-        let mut walk = walker.walk(&body).expect("known shape");
-        assert_eq!(walk.frozen_message_count, 1);
-
-        let options = EngineOptions::default();
-        let mut refs = options.collector();
-        let stats = compress_messages(
-            &mut walk.messages,
-            &options,
-            &RequestOptions {
-                frozen_message_count: walk.frozen_message_count,
-                context: "",
-                ..Default::default()
-            },
-            &mut refs,
-        );
-        assert!(
-            stats.tokens_out < stats.tokens_in,
-            "the engine did shrink it"
-        );
-
-        assert_eq!(walker.apply(&mut body, &walk), 1);
-        assert_eq!(
-            body["messages"][0]["content"][0]["content"], log,
-            "frozen and pinned"
-        );
-        assert_eq!(body["messages"][1]["content"][0]["text"], log, "assistant");
-        let compressed = body["messages"][2]["content"][0]["content"]
-            .as_str()
-            .expect("still a string");
-        assert!(compressed.len() < log.len());
-    }
-
-    #[test]
-    fn apply_refuses_a_slot_whose_bytes_changed_since_the_walk() {
-        // between walk and apply the body is ours alone, so this cannot happen
-        // by accident — which is the reason to make it impossible rather than
-        // to trust it: whatever produced the new bytes, we never inspected them
-        let mut body = serde_json::json!({
-          "model": "gpt-4o",
-          "messages": [{"role": "user", "content": "the text the walk read"}]
-        });
-        let mut walk = openai_chat::OpenAiChatWalker
-            .walk(&body)
-            .expect("known shape");
-        walk.messages[0].content = MessageContent::Text("compressed".into());
-        body["messages"][0]["content"] = Value::String("something else entirely".into());
-        assert_eq!(openai_chat::OpenAiChatWalker.apply(&mut body, &walk), 0);
-        assert_eq!(body["messages"][0]["content"], "something else entirely");
-    }
-
-    #[test]
-    fn the_size_gate_counts_only_what_the_engine_may_touch() {
-        let body = serde_json::json!({
-          "model": "claude-sonnet-4-5",
-          "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "0123456789"},
-            {"type": "text", "text": "pinned", "cache_control": {"type": "ephemeral"}}
-          ]}]
-        });
-        let walk = anthropic::AnthropicMessagesWalker
-            .walk(&body)
-            .expect("known shape");
-        assert_eq!(
-            walk.compressible_chars(),
-            0,
-            "the breakpoint is on the last block, so the whole message is inside \
-             the cached prefix — including the unmarked block before it"
-        );
-        assert!(
-            walk.is_empty(),
-            "every origin is protected, so there is nothing to hand the engine"
-        );
-    }
-
-    /// The reason the floor is per block and not per message.
-    ///
-    /// A breakpoint on an early block leaves everything after it outside the
-    /// provider's cache, whatever message it shares. Claude Code's shape
-    /// exactly: it marks `block[0]` of its final message and puts the tool
-    /// output after it, which under a message-granular floor was withheld and
-    /// compressed nothing at all.
-    #[test]
-    fn blocks_after_the_breakpoint_are_still_on_offer() {
-        let body = serde_json::json!({
-          "model": "claude-sonnet-4-5",
-          "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "cached context", "cache_control": {"type": "ephemeral"}},
-            {"type": "tool_result", "tool_use_id": "t1", "content": "0123456789"}
-          ]}]
-        });
-        let walk = anthropic::AnthropicMessagesWalker
-            .walk(&body)
-            .expect("known shape");
-        assert_eq!(
-            walk.compressible_chars(),
-            10,
-            "the tool result follows the breakpoint and is not cached"
-        );
-        assert_eq!(
-            walk.frozen_message_count, 0,
-            "and the floor stops before a message that still has something to give"
-        );
-    }
-
-    #[test]
-    fn walker_for_returns_the_walker_that_speaks_that_family() {
-        for family in [
-            ApiFamily::OpenAiChat,
-            ApiFamily::OpenAiResponses,
-            ApiFamily::AnthropicMessages,
-        ] {
-            assert_eq!(walker_for(family).family(), family);
-        }
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod claude_code_shape {
-    use super::*;
-    use kompressor_engine::EngineOptions;
-    use kompressor_engine::messages::{RequestOptions, compress_messages};
-
-    /// End to end on the shape that produced no compression at all.
-    ///
-    /// Claude Code marks `block[0]` of its final message and puts the tool
-    /// output after it. Under a message-granular floor the whole message was
-    /// withheld and the request removed nothing; the recorded outcome was
-    /// `prefix_frozen` and the measurement was zero.
-    #[test]
-    fn the_shape_that_used_to_compress_nothing_now_compresses() {
-        let log = (0..400)
-            .map(|i| {
-                format!(
-                    "2026-09-25T10:{:02}:{:02}Z INFO [req-{i:05}] handled /api/v2/items/{} in {}ms",
-                    i / 60,
-                    i % 60,
-                    i % 7,
-                    i % 40
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut body = serde_json::json!({
-          "model": "claude-sonnet-4-5",
-          "messages": [
-            {"role": "user", "content": [{"type": "text", "text": "earlier turn"}]},
-            {"role": "user", "content": [
-              {"type": "text", "text": "cached context", "cache_control": {"type": "ephemeral"}},
-              {"type": "tool_result", "tool_use_id": "t1", "content": log}
-            ]}
-          ]
-        });
-
-        let walker = walker_for(ApiFamily::AnthropicMessages);
-        let mut walk = walker.walk(&body).expect("known shape");
-        let options = EngineOptions::default();
-        let mut refs = options.collector();
-        let stats = compress_messages(
-            &mut walk.messages,
-            &options,
-            &RequestOptions {
-                frozen_message_count: walk.frozen_message_count,
-                ..Default::default()
-            },
-            &mut refs,
-        );
-        assert!(
-            stats.chars_out < stats.chars_in,
-            "the tool result after the breakpoint has to compress: {} -> {}",
-            stats.chars_in,
-            stats.chars_out
-        );
-        assert_eq!(walker.apply(&mut body, &walk), 1, "one slot rewritten");
-        assert_eq!(
-            body["messages"][1]["content"][0]["text"],
-            serde_json::json!("cached context"),
-            "and the cached block is byte-identical"
-        );
-    }
-}
+#[path = "lib_claude_code_shape_tests.rs"]
+mod claude_code_shape;

@@ -93,6 +93,16 @@ pub struct EngineOptions {
     /// not gated: nothing can be fetched through them.
     pub min_elision_saving_chars: usize,
 
+    /// The net-cost gate, which replaces `min_elision_saving_chars` when set.
+    ///
+    /// Not configuration: the caller builds it per request from what it knows
+    /// of the conversation — the prompt size the provider last billed, its
+    /// prices, and the pins earlier requests took — so it is never read from
+    /// or written to a file. `None`, the default, is the fixed gate. See
+    /// [`crate::gate`].
+    #[serde(skip)]
+    pub elision_gate: Option<crate::gate::ElisionGate>,
+
     pub enable_smart_crusher: bool,
     pub enable_search_compressor: bool,
     pub enable_log_compressor: bool,
@@ -173,6 +183,55 @@ pub struct EngineOptions {
     /// changes. Off restores the older wording, which is what the golden
     /// vectors were recorded under.
     pub fold_marks_variants: bool,
+
+    /// Collapse a run of runtime and library frames in a stack trace into one
+    /// marker line.
+    ///
+    /// A traceback's frames inside `site-packages`, `node_modules`, `java.*`,
+    /// `std::`/`core::`/`tokio::` or Go's `runtime` say where the language and
+    /// its libraries were, not where the bug is; the agent acts on the frames
+    /// in its own code. The first and last frame of every trace and every
+    /// frame outside those locations stay verbatim, and the collapsed run
+    /// keeps a handle in `recoverable` mode. `lossless` never collapses.
+    /// Borrowed from Headroom's log compressor (`log_compressor.rs`).
+    pub enable_runtime_frame_collapse: bool,
+
+    /// Keep a test run's totals line and its first assertion or failure line,
+    /// whatever the log scorer would otherwise drop.
+    ///
+    /// `=== 3 failed, 40 passed ===`, `test result: FAILED.`, `Tests: 2
+    /// failed, 9 passed` and the first `AssertionError` are the lines an agent
+    /// acts on, and the scorer keeps a bounded budget by score: a long run
+    /// whose summary sat outside the tail and the error context could lose it.
+    pub keep_test_totals: bool,
+
+    /// Offer a homogeneous JSON array of objects as a typed header plus CSV
+    /// rows, taken when it saves at least 15% and beats every JSON form.
+    ///
+    /// Lossless: each column carries its type (`num`, `str`, `bool`, `json`)
+    /// and an empty unquoted cell is `null`, so the array is rebuilt exactly
+    /// from the text and nothing needs a handle. **Off by default**: the plan
+    /// adopts it only if it beats key factoring on the JSON part of the
+    /// corpus, and the committed corpus of real traffic holds no JSON array.
+    /// On the hand-written golden JSON it takes `lossless` from 10,164 to
+    /// 9,465 characters and changes nothing in `recoverable`, where sampling
+    /// is smaller (`tests/borrows.rs`, `csv_against_key_factoring_on_the_corpus`).
+    pub enable_json_csv: bool,
+
+    /// A tool result its tool flagged as failed (`is_error`) and no longer than
+    /// this many characters is never compressed, whatever the size gates say.
+    /// `0` turns the protection off.
+    ///
+    /// A short error is the message the agent is about to act on, and every
+    /// line of it is usually load-bearing: the path, the code, the hint.
+    /// Headroom protects tool errors up to 8,000 characters the same way.
+    ///
+    /// 2,000 rather than Headroom's 8,000, measured on the committed Claude
+    /// Code capture (`cachesavings.rs`, `a_captured_run_replayed_through_both_arms`):
+    /// at 8,000 the proxied input-side saving falls from 2.28% to 1.37% —
+    /// long failed tool runs are where the log compressor earns its keep — and
+    /// at 2,000 it stays at 2.28%.
+    pub protect_tool_error_chars: usize,
 
     /// Compress HTML by folding its repeated lines.
     ///
@@ -288,6 +347,31 @@ pub struct EngineOptions {
     /// [`crate::longline`]. `0` disables it.
     pub max_line_chars: usize,
 
+    /// Characters of a clipped line's end kept after the elision, so the
+    /// reader sees how an opaque blob closes (a checksum, a closing bracket,
+    /// a `sourceMappingURL`) as well as how it opens. The idea is Headroom's
+    /// dense-line elider, which keeps a head and an 80-character tail. `0`, the
+    /// default, keeps the head only: see `longline::DEFAULT_TAIL_CHARS` for the
+    /// replay that decided it.
+    pub long_line_tail_chars: usize,
+
+    /// Handle-free reversible folds (`crate::reversible`): `grep -n` output
+    /// grouped under one heading per file. The fold round-trips byte for byte,
+    /// so it mints no fragment and invites no retrieval.
+    pub enable_reversible_folds: bool,
+
+    /// Let cross-message de-duplication match a re-read whose line numbers
+    /// moved by a constant, as they do after an edit above the region read
+    /// twice. See `crate::crossturn`.
+    pub crossturn_renumbered: bool,
+
+    /// Keep the first line of a Python docstring visible above an elided
+    /// body's marker. See `crate::code`. Off by default: it costs the
+    /// `source_code` bucket 0.56 points of coverage on the committed corpus,
+    /// and what it buys — fewer agents acting on a body they never fetched —
+    /// is a retention gain the corpus bench cannot see.
+    pub code_keep_docstring_line: bool,
+
     /// Fall back to duplicate folding when the chosen compressor declines a
     /// payload that is mostly repeated lines.
     ///
@@ -297,6 +381,14 @@ pub struct EngineOptions {
     /// payloads — warning spew shaped like YAML, repeated compiler invocations
     /// shaped like source.
     pub enable_fold_fallback: bool,
+
+    /// Announce each run of log lines the scorer dropped where it was, rather
+    /// than with one marker after everything kept.
+    ///
+    /// A single trailing marker reads as "what follows came after": on an MCP
+    /// git server's commit history the newest commits went behind it and a
+    /// week-old one passed for the latest. Off reproduces the recorded vectors.
+    pub log_markers_in_place: bool,
 
     /// Hold lossless mode to its promise.
     ///
@@ -353,6 +445,25 @@ pub struct EngineOptions {
     /// Source payloads larger than this decline rather than being parsed.
     pub max_code_bytes: usize,
 
+    /// Payloads larger than this, in UTF-8 bytes, are not compressed at all:
+    /// returned whole and counted as skipped for `above_max_bytes`. 0, the
+    /// default, sets no bound.
+    ///
+    /// The proxy gives the engine one deadline for a whole request
+    /// (`proxy.compress_timeout`, 2 s) and forwards the client's body when it
+    /// runs out, so one payload slow enough loses the compression of every
+    /// other in the request. Engine time is linear in size on every shape in
+    /// `tests/pathological.rs`, but the slowest shapes take close to a second
+    /// per MiB in a release build on a loaded machine (a million
+    /// one-character lines, 0.85 s; Python followed by text its grammar cannot
+    /// read, 0.97 s for 610 KB) where most take 0.1–0.4 s. A bound of 1 MiB
+    /// keeps any one payload inside the deadline with room for the rest of
+    /// the request. In `recoverable` mode it also costs little: an elision
+    /// larger than `max_ref_bytes` (1 MiB) is refused after the work is done,
+    /// and most of the generated 2 MiB payloads in that test came back whole
+    /// for that reason.
+    pub max_compress_bytes: usize,
+
     /// Roles whose messages are never compressed.
     ///
     /// The assistant's own analysis and plan turns are the agent's working
@@ -377,6 +488,7 @@ impl Default for EngineOptions {
             ref_max_lifetime_multiplier: 8,
             max_ref_bytes: 1024 * 1024,
             min_elision_saving_chars: 0,
+            elision_gate: None,
             enable_smart_crusher: true,
             enable_search_compressor: true,
             enable_log_compressor: true,
@@ -393,6 +505,10 @@ impl Default for EngineOptions {
             enable_build_templates: true,
             fold_handles_identical_repeats: false,
             fold_marks_variants: true,
+            enable_runtime_frame_collapse: true,
+            keep_test_totals: true,
+            enable_json_csv: false,
+            protect_tool_error_chars: 2_000,
             enable_html_compressor: true,
             enable_normalised_text_fold: true,
             enable_tabular_ratio: true,
@@ -402,7 +518,12 @@ impl Default for EngineOptions {
             enable_line_gutter: true,
             enable_cross_turn_dedup: true,
             max_line_chars: crate::longline::DEFAULT_MAX_LINE_CHARS,
+            long_line_tail_chars: crate::longline::DEFAULT_TAIL_CHARS,
+            enable_reversible_folds: true,
+            crossturn_renumbered: true,
+            code_keep_docstring_line: false,
             enable_fold_fallback: true,
+            log_markers_in_place: true,
             strict_lossless: true,
             search_max_files: 8,
             diff_max_files: 8,
@@ -412,6 +533,7 @@ impl Default for EngineOptions {
             min_nested_chars: 512,
             max_nested_depth: 2,
             max_code_bytes: 2 * 1024 * 1024,
+            max_compress_bytes: 0,
             protected_roles: vec![
                 "assistant".to_string(),
                 "system".to_string(),
@@ -423,6 +545,12 @@ impl Default for EngineOptions {
 }
 
 impl EngineOptions {
+    /// Whether `text` is over [`Self::max_compress_bytes`] and so not to be
+    /// compressed at all.
+    pub fn above_max_bytes(&self, text: &str) -> bool {
+        self.max_compress_bytes > 0 && text.len() > self.max_compress_bytes
+    }
+
     /// Whether `role` is withheld from compression.
     pub fn is_protected_role(&self, role: &str) -> bool {
         let role = role.trim().to_ascii_lowercase();
@@ -512,6 +640,10 @@ pub struct EngineOptionsPatch {
     pub enable_build_templates: Option<bool>,
     pub fold_handles_identical_repeats: Option<bool>,
     pub fold_marks_variants: Option<bool>,
+    pub enable_runtime_frame_collapse: Option<bool>,
+    pub keep_test_totals: Option<bool>,
+    pub enable_json_csv: Option<bool>,
+    pub protect_tool_error_chars: Option<usize>,
     pub enable_html_compressor: Option<bool>,
     pub enable_normalised_text_fold: Option<bool>,
     pub enable_tabular_ratio: Option<bool>,
@@ -520,7 +652,13 @@ pub struct EngineOptionsPatch {
     pub enable_preamble_aware_detection: Option<bool>,
     pub enable_line_gutter: Option<bool>,
     pub max_line_chars: Option<usize>,
+    pub max_compress_bytes: Option<usize>,
+    pub long_line_tail_chars: Option<usize>,
+    pub enable_reversible_folds: Option<bool>,
+    pub crossturn_renumbered: Option<bool>,
+    pub code_keep_docstring_line: Option<bool>,
     pub enable_fold_fallback: Option<bool>,
+    pub log_markers_in_place: Option<bool>,
     pub strict_lossless: Option<bool>,
     pub search_max_files: Option<usize>,
     pub diff_max_files: Option<usize>,
@@ -564,6 +702,10 @@ impl EngineOptionsPatch {
             enable_build_templates,
             fold_handles_identical_repeats,
             fold_marks_variants,
+            enable_runtime_frame_collapse,
+            keep_test_totals,
+            enable_json_csv,
+            protect_tool_error_chars,
             enable_html_compressor,
             enable_normalised_text_fold,
             enable_tabular_ratio,
@@ -572,7 +714,13 @@ impl EngineOptionsPatch {
             enable_preamble_aware_detection,
             enable_line_gutter,
             max_line_chars,
+            max_compress_bytes,
+            long_line_tail_chars,
+            enable_reversible_folds,
+            crossturn_renumbered,
+            code_keep_docstring_line,
             enable_fold_fallback,
+            log_markers_in_place,
             strict_lossless,
             search_max_files,
             diff_max_files,
@@ -594,168 +742,9 @@ impl EngineOptionsPatch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_default_mode_is_recoverable() {
-        assert_eq!(EngineOptions::default().mode, Mode::Recoverable);
-    }
-
-    /// Every field a request may override has to land. The patch accepts
-    /// unknown keys nowhere, so a field that is declared but not applied is
-    /// the one way an override can be silently dropped — which is what
-    /// happened to `enable_line_gutter` and `max_line_chars`.
-    ///
-    /// Driven from the serialised shapes so a field added to the patch later
-    /// is covered without anyone remembering to extend this test.
-    #[test]
-    fn every_field_of_a_patch_lands_in_the_merged_options() {
-        use serde_json::{Value, json};
-        let defaults = serde_json::to_value(EngineOptions::default()).unwrap();
-        let fields = serde_json::to_value(EngineOptionsPatch::default()).unwrap();
-        let fields = fields.as_object().unwrap();
-        assert!(
-            fields.len() > 30,
-            "the patch lost its fields: {}",
-            fields.len()
-        );
-        for name in fields.keys() {
-            let default = defaults
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} is in the patch but not in the options"));
-            let (sent, expected): (Value, Value) = match (name.as_str(), default) {
-                ("mode", _) => (json!("aggressive"), json!("aggressive")),
-                ("token_guard", _) => (json!("tokens"), json!("tokens")),
-                ("protected_roles", _) => (json!("critic"), json!(["critic"])),
-                (_, Value::Bool(b)) => (json!(!b), json!(!b)),
-                (_, Value::Number(n)) => {
-                    let v = n.as_u64().expect("an unsigned knob") + 7;
-                    (json!(v), json!(v))
-                }
-                (_, other) => panic!("{name}: no way to vary a {other:?}"),
-            };
-            assert_ne!(
-                &expected, default,
-                "{name}: the probe must differ from the default"
-            );
-            let patch: EngineOptionsPatch =
-                serde_json::from_value(json!({ name.as_str(): sent })).unwrap();
-            let merged = serde_json::to_value(EngineOptions::default().merged(&patch)).unwrap();
-            assert_eq!(
-                merged[name.as_str()],
-                expected,
-                "{name} was sent and ignored"
-            );
-            // And nothing else moved.
-            for (other, value) in defaults.as_object().unwrap() {
-                if other != name {
-                    assert_eq!(&merged[other.as_str()], value, "{name} changed {other}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_model_and_the_instructions_are_protected_by_default() {
-        let opts = EngineOptions::default();
-        assert!(opts.is_protected_role("assistant"));
-        assert!(opts.is_protected_role("System"));
-        assert!(opts.is_protected_role("developer"));
-        assert!(
-            !opts.is_protected_role("user"),
-            "harnesses deliver tool output as user"
-        );
-        assert!(!opts.is_protected_role("tool"));
-    }
-
-    #[test]
-    fn an_empty_role_override_disables_the_gate() {
-        let patch = EngineOptionsPatch {
-            protected_roles: Some(String::new()),
-            ..Default::default()
-        };
-        let opts = EngineOptions::default().merged(&patch);
-        assert!(opts.protected_roles.is_empty());
-        assert!(!opts.is_protected_role("assistant"));
-    }
-
-    #[test]
-    fn an_override_can_extend_protection() {
-        let patch = EngineOptionsPatch {
-            protected_roles: Some("assistant, tool".into()),
-            ..Default::default()
-        };
-        let opts = EngineOptions::default().merged(&patch);
-        assert!(opts.is_protected_role("tool"));
-        assert!(!opts.is_protected_role("system"));
-    }
-
-    #[test]
-    fn merging_leaves_unset_fields_alone() {
-        let base = EngineOptions::default();
-        let patch = EngineOptionsPatch {
-            max_array_items: Some(40),
-            ..Default::default()
-        };
-        let merged = base.merged(&patch);
-        assert_eq!(merged.max_array_items, 40);
-        assert_eq!(merged.max_field_chars, base.max_field_chars);
-        assert_eq!(merged.mode, base.mode);
-    }
-
-    #[test]
-    fn a_recoverable_collector_retains_and_the_others_do_not() {
-        let mut opts = EngineOptions::default();
-        assert!(opts.collector().is_enabled());
-        opts.mode = Mode::Aggressive;
-        assert!(!opts.collector().is_enabled());
-        opts.mode = Mode::Lossless;
-        assert!(!opts.collector().is_enabled());
-    }
-
-    #[test]
-    fn validation_rejects_nonsense() {
-        let mut opts = EngineOptions::default();
-        assert!(opts.validate().is_ok());
-        opts.max_field_chars = 4;
-        assert!(opts.validate().is_err());
-    }
-}
+#[path = "options_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod measured_defaults {
-    use super::*;
-
-    /// Two knobs ship off because measurement said so, not because they are
-    /// unfinished. Pinning the defaults keeps a later reader from "fixing" them
-    /// on the reasoning alone, which is what makes them tempting.
-    #[test]
-    fn the_knobs_that_measured_worse_are_off() {
-        let opts = EngineOptions::default();
-        assert!(
-            !opts.enable_preamble_aware_detection,
-            "classifying without the harness frame is more accurate and compressed \
-             0.30pp worse on a real corpus"
-        );
-        assert_eq!(
-            opts.token_guard,
-            TokenGuard::Chars,
-            "the A/B is in (2 of 894 corpus payloads, 0 of 161 captured); turning it \
-             on is a baseline re-record, see `TokenGuard::Tokens`"
-        );
-    }
-
-    /// And the ones that measured better are on.
-    #[test]
-    fn the_knobs_that_measured_better_are_on() {
-        let opts = EngineOptions::default();
-        assert!(opts.enable_fold_fallback, "worth +0.92pp coverage");
-        assert!(
-            opts.enable_line_gutter,
-            "worth +0.61pp coverage, but only arbitrated"
-        );
-        assert!(opts.enable_lossy_key_factoring);
-        assert!(opts.strict_lossless);
-    }
-}
+#[path = "options_measured_defaults_tests.rs"]
+mod measured_defaults;

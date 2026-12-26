@@ -7,8 +7,11 @@ license.workspace = true
 repository.workspace = true
 description = "OptScale Kompressor analytics: an append-only event store in SQLite, written off the request path, and the queries that turn it into an honest savings report."
 
+[lints]
+workspace = true
+
 [dependencies]
-kompressor-engine = { path = "../kompressor-engine" }
+kompressor-engine = { path = "../kompressor-engine", default-features = false }
 
 rusqlite = { workspace = true }
 serde = { workspace = true }
@@ -22,3 +25,6 @@ humantime-serde = { workspace = true }
 # view definitions are most of what is under test, and an in-memory fake would
 # test none of them.
 tempfile = "3"
+# `hooks` gives the query benchmarks (src/query_bench.rs) a progress callback
+# to count SQLite VM steps; `trace` lets src/report_bench.rs count statements.
+rusqlite = { workspace = true, features = ["hooks", "trace"] }

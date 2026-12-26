@@ -13,6 +13,10 @@ lists the rest.)
 
 Everything after this assumes `kompressor` is on your `PATH`.
 
+To leave compression on for every agent on the machine rather than one session,
+`kompressor setup` configures the service and Claude Code, Codex and opencode
+in one go, and `kompressor setup remove` undoes it: [SETUP.md](SETUP.md).
+
 ---
 
 ## 1. Wrap an agent
@@ -65,11 +69,15 @@ Which agents are known:
 ```console
 $ kompressor wrap --list
 Agents kompressor wrap knows:
-  cursor-agent  Cursor Agent CLI — cannot be compressed (see below)
-  cursor        Cursor (GUI editor; base URL set by hand in Settings)
+  cursor-agent  Cursor Agent CLI — hook mode: tool output compressed by Cursor's own hooks, no proxy
+  cursor        Cursor (editor) — use `kompressor hook install cursor`; a base-URL override cannot reach a local proxy
   claude        Claude Code (Anthropic Messages)
   codex         OpenAI Codex CLI (OpenAI Responses), via a -c flag or its config file
   opencode      opencode CLI/TUI and Desktop (openai, anthropic, OpenCode Zen and Go), via its config
+  copilot       GitHub Copilot CLI with your own provider key (BYOK: Anthropic by default)
+  goose         Block's goose (Anthropic or OpenAI provider)
+  cline         Cline (VS Code extension) — prints the base URLs to paste and holds the proxy up
+  continue      Continue (VS Code / JetBrains) — prints the apiBase to put in config.yaml
   aider         aider (OpenAI Chat or Anthropic Messages, by model)
 
 Anything else: kompressor wrap --env NAME=root|v1 -- <command> [args]
@@ -410,7 +418,10 @@ secret_access_key = "…"
 
 Each scheduled archive is then uploaded, with its `.sha256`, as soon as it is
 written; one that could not be (the store was down) is retried every 15
-minutes. The Maintenance page's *Off-site copy* section tests the connection,
+minutes. Sync needs `GetObject` to check an existing archive's remote
+checksum against the local file. If the checksum is missing, sync reads the
+remote archive to verify its contents before writing the checksum. It leaves conflicting archives alone.
+The Maintenance page's *Off-site copy* section tests the connection,
 lists the bucket and uploads on demand (it needs `backup = true`, as a
 download does). The key is never shown, and `keep` (default 0, all) can prune
 the bucket — a lifecycle rule on the bucket is the safer way to expire
@@ -487,6 +498,19 @@ restored one takes its place with the same owner and permissions. `--only
 stats.db` or `--only refs.db` restores one and leaves the other. It refuses to
 run while the service has the databases open. An older database is migrated
 when the service starts; one written by a newer build is refused.
+
+You will find an empty `<name>.restore-lock` beside each database once the
+service has started. Leave it there, even while nothing is running. The
+service holds a shared lock on it and a restore an exclusive one. The lock is
+released when the process exits, even if it is killed, so an empty file left
+behind does not mean anything is still running. It is never deleted on
+purpose: a process that deleted it could let the next start lock a new file
+while a restore still holds the old one, and both would then use the database.
+Deleting it while the service or a restore is running allows exactly that.
+A `<name>.restore-pending` file means a restore was interrupted. The next
+start, or the next `restore --yes`, puts the original database back and
+removes it; run the restore again afterwards. A rehearsal refuses to run
+until that has happened.
 
 ---
 
@@ -670,11 +694,98 @@ Per-session overrides without touching the file:
 KOMPRESSOR__ENGINE__MODE=aggressive kompressor wrap claude
 ```
 
+**Overlays.** A file `NAME.toml` is read together with every `*.toml` in
+`NAME.d/` beside it, in file-name order, later files winning: tables merge key
+by key, `[[proxy.upstreams]]` and `[[mcp.servers]]` entries by `name`.
+`check-config` names each overlay it read on standard error. `kompressor setup`
+owns `50-setup.toml` there and nothing else ([SETUP.md](SETUP.md)).
+
 **Paths are never expanded.** `$HOME` and `~` in a TOML path are taken
 literally — a `path = "$HOME/.local/share/kompressor/refs.db"` creates a
 directory *called* `$HOME` under whatever the working directory happens to be.
 Write absolute paths, or let a service template substitute them at install time
 (below).
+
+### Behind a SOCKS5 proxy
+
+On a network with no direct route to the internet, name the SOCKS5 proxy once
+and every connection kompressor opens to a provider goes through it. The
+section is optional: without it nothing changes and connections are direct.
+
+```toml
+[network]
+socks5 = "socks5h://proxy.internal:1080"
+socks5_username = "kompressor"
+socks5_password = "change-me"           # or KOMPRESSOR__NETWORK__SOCKS5_PASSWORD
+no_proxy = ["minio.internal", "10.0.0.0/8"]   # reached directly
+```
+
+What goes through it:
+
+| Traffic | Covers |
+|---|---|
+| Provider requests | Every upstream, whatever the family: OpenAI (Chat, Responses) and the ChatGPT subscription route, Anthropic Messages, Gemini and Vertex AI, Bedrock (InvokeModel and Converse), OpenCode Zen, and any `[[proxy.upstreams]]` of your own. They share one client. |
+| The websocket relay | The upstream side of a Responses websocket session (Codex). |
+| Intercept tunnels | Hosts the intercept listener does not decrypt, tunnelled for Claude Code and Claude Desktop. |
+| S3 backups | Uploads, the bucket listing and the Maintenance page's connection test. |
+
+Not routed: the Redis ref store (`refs.redis_url`) and the MCP servers
+that run as child processes of Kompressor. They connect as they did before.
+
+* `socks5h://` has the proxy resolve host names, which is what a network
+  without DNS of its own needs, and keeps the names out of local DNS.
+  `socks5://` resolves them here and sends the proxy an address. The port
+  defaults to 1080.
+* The username and password are RFC 1929 authentication, and both are
+  optional: leave them out for a proxy that asks for none. They can be written
+  into the URL instead (`socks5h://user:pass@host:1080`, percent-encoded); the
+  two settings win over the URL. The password is shown as `<redacted>` by
+  `check-config`, `/v1/config` and the Maintenance page.
+* Loopback (`localhost`, `127.0.0.0/8`, `::1`) is always reached directly, so
+  a local model server keeps working. `no_proxy` adds names (which cover their
+  subdomains), addresses, CIDR blocks, or `*`.
+* With `socks5` set, kompressor ignores `HTTPS_PROXY` and `ALL_PROXY` for the
+  connections above: the file says where traffic goes.
+* An address that is not `socks5://` or `socks5h://`, or a username or
+  password with no `socks5`, stops the service at startup. A wrong password or
+  an unreachable proxy does not: each request then answers 502, and nothing
+  falls back to a direct connection. The log says why, in the `cause` of
+  `upstream request failed` for a provider request and as
+  `the SOCKS5 proxy rejected the username and password` for a tunnel.
+
+Every setting has an environment form, so a wrapped session can be pointed at
+the proxy without a file (`KOMPRESSOR__NETWORK__NO_PROXY` is comma-separated):
+
+```bash
+KOMPRESSOR__NETWORK__SOCKS5=socks5h://proxy.internal:1080 \
+KOMPRESSOR__NETWORK__SOCKS5_USERNAME=kompressor \
+KOMPRESSOR__NETWORK__SOCKS5_PASSWORD=change-me \
+  kompressor wrap claude
+```
+
+That covers the agent's model requests, which go to kompressor on `127.0.0.1`
+and leave through the proxy. (A proxy that `wrap` adopts because it is already
+serving keeps the settings it was started with.) An agent's other traffic,
+such as sign-in, token refresh and updates, does not pass through kompressor,
+and Claude Code speaks HTTP proxies, not SOCKS5. To route it, turn on the
+intercept listener with no intercepted hosts. That makes it a plain HTTP
+`CONNECT` proxy which decrypts nothing, so no certificate has to be trusted,
+and its tunnels go out through `[network]`:
+
+```toml
+[proxy.intercept]
+listen = "127.0.0.1:8840"
+intercept_hosts = []
+```
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:8840 NO_PROXY=127.0.0.1,localhost kompressor wrap claude
+```
+
+Claude Desktop already reaches the internet through that listener (see
+[CLAUDE-DESKTOP.md](CLAUDE-DESKTOP.md)). With `[network]` set, both the
+intercepted `api.anthropic.com` and everything it tunnels leave through the
+SOCKS5 proxy.
 
 ---
 
@@ -722,7 +833,9 @@ that is given `enabled = true` prints one line saying so and runs normally.
 
 ## 9. Running it as a service
 
-Two shapes, for two different jobs.
+Two shapes, for two different jobs. `kompressor setup` installs the first when
+no service exists, and points the agents at whichever one does
+([SETUP.md](SETUP.md)).
 
 **A user service**, for a proxy the agents on your own login talk to. It runs as
 you, reads and writes only your files, and needs no root:
@@ -808,6 +921,8 @@ time; the service account is in the `kompressor` group, so this keeps working:
 sudo chown root:kompressor /etc/kompressor/config.toml
 sudo chmod 0640 /etc/kompressor/config.toml
 ```
+
+An upgrade keeps the owner and mode you set.
 
 The state directory is world-readable too (`0755`, with `UMask=0022` giving
 `0644` databases), so `kompressor stats` against the system deployment needs no

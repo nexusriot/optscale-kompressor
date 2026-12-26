@@ -16,6 +16,102 @@
 //! span between its braces, and the replacement is a comment between the same
 //! two braces.
 
+/// How many bytes the parser may be handed while compressing one payload, as
+/// a multiple of the payload's own length.
+///
+/// Python salvage parses more than once: the whole text, the text under a
+/// synthetic scope, a bisection for the longest parseable prefix under each,
+/// and the same again for the tail after every unparseable point it resumes
+/// past (`MAX_RESUMES`, `MAX_SKIPPED_LINES`). The pipeline then offers the
+/// same payload to the grammar again behind a lead-in, file by file, and
+/// after a long-line clip. Each rung is linear, but together they multiply,
+/// and on text that is not source at all every rung is reached — where
+/// tree-sitter is also slowest, 0.5 to 2.4 MB/s on such text against 6 MB/s
+/// on clean source. Measured in a release build on a loaded machine: 610 KB
+/// of Python followed by 20 KB lines of words and short lines holding lone
+/// carriage returns took 23.2 s to compress, eleven times the proxy's whole
+/// compress deadline, so that request would have gone out uncompressed.
+/// Declining salvage on error-dense text (`MIN_LINES_PER_SALVAGE_ERROR`)
+/// takes it to 1.9 s; this budget as well, to about one second
+/// (`tests/pathological.rs`).
+///
+/// Three passes on a large payload: a clean file needs two, the parse and the
+/// re-parse that validates the edit, and the third leaves room for one rung
+/// of salvage. Salvage that bisects needs more, and on a payload past about
+/// 700 KB it now declines instead; below that the floor decides. The
+/// recorded corpus sits far under it, so `golden.rs` is unchanged.
+///
+/// A budget in bytes rather than a clock, so the answer for a payload is the
+/// same on every machine and every turn: once spent, the parser answers
+/// `None`, which every caller already treats as "decline".
+const PARSE_BUDGET_FACTOR: usize = 3;
+
+/// Small payloads are where salvage pays, so they are given more than three
+/// passes. By arithmetic rather than measurement: a 64 KB file of 1,500 lines
+/// cut off mid-function costs two whole parses and then a bisection of about
+/// eleven under each of two scopes, some 1.5 MB, which this floor covers. At
+/// the slowest rate above it costs at most 0.9 s. Halving it was tried on the
+/// slowest payload a ten-minute run of `tests/pathological.rs` found (94 KB,
+/// 1.4 s): it saved 0.3 s and lost a fifth of the compression, so it stayed.
+const PARSE_BUDGET_FLOOR: usize = 2 * 1024 * 1024;
+
+/// Large ones are bounded outright: two passes over a payload at
+/// `max_code_bytes`' default of 2 MiB, the parse and the re-parse, which is
+/// under two seconds even at the slowest rate above.
+const PARSE_BUDGET_CAP: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// Bytes left to parse for the payload being compressed on this thread;
+    /// `None` outside any [`parse_budget`] scope.
+    static PARSE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The parse budget for one payload, held for as long as it is compressed.
+///
+/// The outermost scope sets the budget and every scope inside it shares it,
+/// so a payload offered to the grammar several ways is bounded once, not once
+/// per way. Dropping the outermost scope ends it.
+pub(crate) struct ParseBudget {
+    owns: bool,
+}
+
+/// Open a parse budget sized for `content`, or join the one already open.
+pub(crate) fn parse_budget(content: &str) -> ParseBudget {
+    PARSE_BUDGET.with(|budget| {
+        if budget.get().is_some() {
+            return ParseBudget { owns: false };
+        }
+        let allowed = content
+            .len()
+            .saturating_mul(PARSE_BUDGET_FACTOR)
+            .clamp(PARSE_BUDGET_FLOOR, PARSE_BUDGET_CAP);
+        budget.set(Some(allowed));
+        ParseBudget { owns: true }
+    })
+}
+
+impl Drop for ParseBudget {
+    fn drop(&mut self) {
+        if self.owns {
+            PARSE_BUDGET.with(|budget| budget.set(None));
+        }
+    }
+}
+
+/// Take `bytes` from the open budget; `false` when there is not that much
+/// left. Unbounded outside any scope.
+#[cfg_attr(not(feature = "code-aware"), allow(dead_code))]
+fn spend_parse_budget(bytes: usize) -> bool {
+    PARSE_BUDGET.with(|budget| match budget.get() {
+        None => true,
+        Some(left) if left < bytes => false,
+        Some(left) => {
+            budget.set(Some(left - bytes));
+            true
+        }
+    })
+}
+
 /// Without the grammars the compressor declines everything rather than guessing
 /// at structure with regexes. That is the same fail-open answer the Python
 /// service gives when its optional grammar pack is not installed: less
@@ -89,6 +185,11 @@ mod imp {
         if content.len() > opts.max_code_bytes {
             return None;
         }
+        // Nor is one nested deeper than any compiler takes. See
+        // `MAX_NESTING`.
+        if nesting_depth(content) > MAX_NESTING {
+            return None;
+        }
 
         // The harness frame is not part of the source, so it comes off before
         // any parse: with it in place the grammar reports a syntax error on
@@ -96,6 +197,7 @@ mod imp {
         // (24.4K, bodies up to 83 lines) were declined for that reason alone.
         let (preamble, source) = split_harness_preamble(content);
 
+        let _budget = super::parse_budget(source);
         let crushed = match language {
             Language::Python => crush_python(source, opts, refs),
             _ => crush_braces(source, opts, refs, language),
@@ -105,6 +207,36 @@ mod imp {
         // Chars, not bytes: every size comparison in this engine counts
         // code points (see `crate::text::chars_len`).
         (chars_len(&result) < chars_len(content)).then_some(result)
+    }
+
+    /// The deepest bracket nesting a payload may have and still be parsed.
+    ///
+    /// CPython refuses source nested more than 200 brackets deep ("too many
+    /// nested parentheses"), and C requires compilers to take no more than
+    /// 256 levels of nesting, so nothing deeper is source a reader wrote. What
+    /// is deeper is data — a JSON value nested thousands deep inside text
+    /// detected as source — and tree-sitter is slowest on it: 27 KB of
+    /// `{"a":[` behind a few hundred lines of Python made each parse of a
+    /// 31 KB payload take tens of milliseconds and the payload 1.4 s, with
+    /// too few errors for salvage to give up early.
+    const MAX_NESTING: usize = 256;
+
+    /// The deepest run of open brackets in `text`, counted without regard to
+    /// strings or comments: a bracket in a string makes the count higher, and
+    /// no real file has 256 of them open at once that way either.
+    fn nesting_depth(text: &str) -> usize {
+        let (mut depth, mut deepest) = (0usize, 0usize);
+        for byte in text.bytes() {
+            match byte {
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        deepest
     }
 
     // ---------------------------------------------------------------- grammars
@@ -137,12 +269,16 @@ mod imp {
         }
     }
 
-    /// Parse, or `None` if the grammar cannot be installed at all.
+    /// Parse, or `None` if the grammar cannot be installed at all, or the
+    /// payload's parse budget ([`super::parse_budget`]) is spent.
     ///
     /// Note what this does *not* promise: tree-sitter always returns a tree,
     /// error nodes and all. Whether that tree is acceptable is a separate
     /// question each path answers for itself.
     fn parse(text: &str, language: Language) -> Option<Tree> {
+        if !super::spend_parse_budget(text.len()) {
+            return None;
+        }
         let mut parser = Parser::new();
         parser.set_language(grammar(language)).ok()?;
         parser.parse(text, None)
@@ -256,8 +392,30 @@ mod imp {
     /// mid-construct — a chunk starting at an `elif`, say — which the grammar
     /// does refuse. Every edit is re-validated the same way regardless, which is
     /// what bounds the risk of trusting a tolerant parse.
+    ///
+    /// The parse is given up at its first certain error. A tree with one is
+    /// refused whatever the rest holds, and recovering from text that is not
+    /// Python is what the grammar is slow at: compiler output mixed with
+    /// source took up to 35 ms a kilobyte, several times over as the prefix
+    /// was searched for, and one such tool result spent the whole request's
+    /// `compress_timeout`.
     fn parse_python_clean(text: &str) -> Option<Tree> {
-        let tree = parse(text, Language::Python)?;
+        let mut parser = Parser::new();
+        parser.set_language(grammar(Language::Python)).ok()?;
+        // Set only once every reading still open is in error.
+        let mut stop = |state: &tree_sitter::ParseState| {
+            if state.has_error() {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        };
+        let bytes = text.as_bytes();
+        let tree = parser.parse_with_options(
+            &mut |at, _| bytes.get(at..).unwrap_or_default(),
+            None,
+            Some(tree_sitter::ParseOptions::new().progress_callback(&mut stop)),
+        )?;
         (!has_syntax_error(tree.root_node())).then_some(tree)
     }
 
@@ -288,6 +446,20 @@ mod imp {
         best
     }
 
+    /// Salvage is not tried on text with more than one parse error per this
+    /// many lines.
+    ///
+    /// What salvage is for — a slice that opens mid-body, a file cut off in a
+    /// docstring, a codex middle truncation — is Python with a few errors at
+    /// the cut. Measured: the payloads of the recorded corpus and of the unit
+    /// tests that reach salvage have at most one error per five lines (45 in
+    /// 228); text that is not Python has about as many errors as lines or more
+    /// (3,608 in 2,565 lines of log, multibyte text and source generated by
+    /// `tests/pathological.rs`), and on it every rung of salvage parses the
+    /// whole text again at tree-sitter's slowest, about 0.5 MB/s. That 114 KB
+    /// payload took 3.3 s to compress in a release build.
+    const MIN_LINES_PER_SALVAGE_ERROR: usize = 2;
+
     /// Degrade in steps rather than give up.
     ///
     /// Tool output is not always a whole file, and the strict reading cost real
@@ -303,7 +475,10 @@ mod imp {
     /// what is removed is still only a function body, still marked, still
     /// re-validated.
     fn salvage_python(source: &str) -> Option<Salvage<'_>> {
-        if let Some(tree) = parse_python_clean(source) {
+        let whole = parse(source, Language::Python)?;
+        let errors = error_count(whole.root_node());
+        if errors == 0 {
+            let tree = whole;
             return Some(Salvage {
                 tree,
                 parsed: source.to_string(),
@@ -311,6 +486,12 @@ mod imp {
                 head: source,
                 tail: "",
             });
+        }
+        // Text the grammar cannot read most of is not a cut-off file, and
+        // every rung below would parse it again whole. See
+        // `MIN_LINES_PER_SALVAGE_ERROR`.
+        if errors.saturating_mul(MIN_LINES_PER_SALVAGE_ERROR) > source.lines().count() {
+            return None;
         }
         let scoped = format!("{SYNTHETIC_SCOPE}{source}");
         if let Some(tree) = parse_python_clean(&scoped) {
@@ -406,6 +587,39 @@ mod imp {
         out
     }
 
+    /// The first line of a body's docstring, closed again so it stands as a
+    /// one-line docstring: `"""Return the merged ledger."""`.
+    ///
+    /// `None` unless the body opens with a plain triple-quoted string whose
+    /// first line has text and nothing that would end or escape the quotes
+    /// early — a reader is better served by no summary than by a line that
+    /// changes what the string says.
+    fn docstring_line(body: Node<'_>, buffer: &str) -> Option<String> {
+        let first = body.named_child(0)?;
+        if first.kind() != "expression_statement" || first.named_child_count() != 1 {
+            return None;
+        }
+        let string = first.named_child(0)?;
+        if string.kind() != "string" {
+            return None;
+        }
+        let text = node_text(string, buffer)?;
+        let quote = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|q| text.starts_with(q))?;
+        let rest = &text[quote.len()..];
+        let line = rest.lines().next()?.trim_end();
+        let line = line.strip_suffix(quote).unwrap_or(line).trim();
+        if line.is_empty()
+            || line.contains(quote)
+            || line.ends_with('\\')
+            || line.ends_with(&quote[..1])
+        {
+            return None;
+        }
+        Some(format!("{quote}{line}{quote}"))
+    }
+
     fn crush_python(source: &str, opts: &EngineOptions, refs: &mut RefCollector) -> Option<String> {
         crush_python_at(source, opts, refs, 0)
     }
@@ -420,23 +634,12 @@ mod imp {
         })
     }
 
-    fn crush_python_at(
-        source: &str,
-        opts: &EngineOptions,
-        refs: &mut RefCollector,
-        depth: usize,
-    ) -> Option<String> {
-        let salvage = salvage_python(source)?;
-        // tree-sitter counts rows by `\n` alone; `split_lines` also breaks on
-        // form feed, vertical tab, a lone carriage return and the Unicode
-        // separators. Where the two disagree every span below is off by the
-        // number of such characters before it — the `def` line goes behind
-        // the marker and the body's last line stays out — so such a file is
-        // left to the other readings.
-        if !rows_are_lines(salvage.head) {
-            return None;
-        }
-        let lines = split_lines(salvage.head);
+    /// A body to elide: the tuple [`long_bodies`] describes, and the first line
+    /// of its docstring where that is kept.
+    type Candidate = (usize, usize, String, usize, Option<String>);
+
+    /// The bodies long enough to elide.
+    fn long_bodies(salvage: &Salvage<'_>, lines: &[&str], opts: &EngineOptions) -> Vec<Candidate> {
         // The synthetic scope shifts every row down by its own line count and
         // nothing else; columns and bytes are untouched.
         let shift = salvage.scope.matches('\n').count() as i64;
@@ -453,7 +656,7 @@ mod imp {
         // files that already compress well — the pass runs twice, and the
         // second run only happens when the first found nothing.
         let mut threshold = opts.code_max_body_lines as i64;
-        let mut candidates: Vec<(usize, usize, String, usize)> = Vec::new();
+        let mut candidates: Vec<(usize, usize, String, usize, Option<String>)> = Vec::new();
         for pass in 0..2 {
             if pass == 1 {
                 if !candidates.is_empty() || !opts.enable_code_budget {
@@ -490,21 +693,48 @@ mod imp {
                     .filter(|name| !name.is_empty())
                     .unwrap_or("body")
                     .to_string();
+                let docline = if opts.code_keep_docstring_line {
+                    docstring_line(body, &salvage.parsed)
+                } else {
+                    None
+                };
                 candidates.push((
                     (body_start - 1) as usize,
                     end as usize,
                     name,
                     node.start_position().column,
+                    docline,
                 ));
             }
         }
+        candidates
+    }
+
+    fn crush_python_at(
+        source: &str,
+        opts: &EngineOptions,
+        refs: &mut RefCollector,
+        depth: usize,
+    ) -> Option<String> {
+        let salvage = salvage_python(source)?;
+        // tree-sitter counts rows by `\n` alone; `split_lines` also breaks on
+        // form feed, vertical tab, a lone carriage return and the Unicode
+        // separators. Where the two disagree every span below is off by the
+        // number of such characters before it — the `def` line goes behind
+        // the marker and the body's last line stays out — so such a file is
+        // left to the other readings.
+        if !rows_are_lines(salvage.head) {
+            return None;
+        }
+        let lines = split_lines(salvage.head);
+        let mut candidates = long_bodies(&salvage, &lines, opts);
 
         // Outermost first, so a class that is itself being elided claims its
         // methods rather than marking them twice.
-        candidates.sort_by_key(|(start, end, _, _)| (*start, std::cmp::Reverse(*end)));
+        candidates.sort_by_key(|(start, end, _, _, _)| (*start, std::cmp::Reverse(*end)));
         let mut replacements: Vec<(usize, usize, String, String)> = Vec::new();
         let mut last_end: Option<usize> = None;
-        for (start, end, name, column) in candidates {
+        for (start, end, name, column, docline) in candidates {
             if last_end.is_some_and(|previous| start < previous) {
                 continue;
             }
@@ -529,12 +759,17 @@ mod imp {
             // and `pass`, never retrieved the 77 elided lines or the docstring
             // stating the rules, asserted the semantics and answered wrong.
             // Three characters shorter, too.
-            replacements.push((
-                start,
-                end,
-                format!("{indent}{marker}"),
-                format!("{indent}..."),
-            ));
+            // The docstring's first line, when there is one, goes above the
+            // marker: it is the body's own summary of what the body does, and
+            // the measured failure above is an agent that never fetched the
+            // docstring stating the rules. Headroom keeps it the same way
+            // (`DocstringMode::FirstLine`). The marker still counts, and the
+            // handle still holds, the whole body, docstring included.
+            let marker = match docline {
+                Some(doc) => format!("{indent}{doc}\n{indent}{marker}"),
+                None => format!("{indent}{marker}"),
+            };
+            replacements.push((start, end, marker, format!("{indent}...")));
             last_end = Some(end);
         }
         if replacements.is_empty() {
@@ -738,6 +973,12 @@ mod imp {
         Some(result)
     }
 
+    /// Whether [`parse_python_clean`] accepts `text`, for the tests.
+    #[cfg(test)]
+    pub(super) fn probe_python_clean(text: &str) -> bool {
+        parse_python_clean(text).is_some()
+    }
+
     /// Error nodes in `text` under `language`, for tests that need to assert
     /// what the grammar makes of a payload. `usize::MAX` stands for "would not
     /// parse at all", which no caller can confuse with an error count.
@@ -751,424 +992,5 @@ mod imp {
 }
 
 #[cfg(all(test, feature = "code-aware"))]
-mod tests {
-    use super::imp::probe_error_count;
-    use super::*;
-    use crate::options::EngineOptions;
-    use crate::text::chars_len;
-    use crate::types::{Context, Language, Mode};
-
-    /// Whether the grammar reads `text` without a single error node.
-    fn parses(text: &str, language: Language) -> bool {
-        probe_error_count(text, language) == 0
-    }
-
-    fn options() -> EngineOptions {
-        EngineOptions::default()
-    }
-
-    fn run(content: &str, language: Language) -> Option<String> {
-        let opts = options();
-        let mut refs = opts.collector();
-        crush_code(
-            content,
-            &opts,
-            &Context::default(),
-            &mut refs,
-            Some(language),
-        )
-    }
-
-    /// A Python function whose body is `body_lines` long, at column 0.
-    fn python_function(name: &str, body_lines: usize) -> String {
-        let mut out = format!("def {name}(value):\n");
-        for i in 0..body_lines {
-            out.push_str(&format!("    value = value + {i}\n"));
-        }
-        out.push_str("    return value\n");
-        out
-    }
-
-    fn c_body(lines: usize) -> String {
-        (0..lines)
-            .map(|i| format!("    total += {i};\n"))
-            .collect::<String>()
-    }
-
-    #[test]
-    fn a_long_python_body_is_elided_and_the_result_still_parses() {
-        let source = python_function("accumulate", 40);
-        let out = run(&source, Language::Python).expect("a 40-line body is worth eliding");
-        assert!(out.starts_with("def accumulate(value):\n"), "{out}");
-        assert!(out.contains("body lines omitted from accumulate"), "{out}");
-        assert!(
-            out.contains("    ..."),
-            "the definition keeps a body: {out}"
-        );
-        assert!(
-            !out.contains("value = value + 39"),
-            "the body is gone: {out}"
-        );
-        assert!(
-            parses(&out, Language::Python),
-            "the rewritten file must still parse: {out}"
-        );
-    }
-
-    #[test]
-    fn a_short_python_body_is_left_alone() {
-        let source = python_function("small", 3);
-        assert!(run(&source, Language::Python).is_none());
-    }
-
-    #[test]
-    fn a_file_with_nothing_to_elide_is_declined_rather_than_rebuilt() {
-        // Rebuilding would drop the trailing newline and pass a naive
-        // "shorter than the input" test with no marker to show for it.
-        let source = "import os\nimport sys\n\nVALUE = os.environ.get('X', sys.argv[0])\n";
-        assert!(run(source, Language::Python).is_none());
-    }
-
-    #[test]
-    fn the_harness_preamble_survives_verbatim() {
-        let preamble =
-            "Chunk ID: abc\nWall time: 1.2 seconds\nProcess exited with code 0\nOutput:\n";
-        let source = format!("{preamble}{}", python_function("framed", 40));
-        let out = run(&source, Language::Python).expect("the frame must not block the parse");
-        assert!(out.starts_with(preamble), "{out}");
-        assert!(out.contains("body lines omitted from framed"), "{out}");
-    }
-
-    #[test]
-    fn a_mid_file_indented_slice_is_compressed_rather_than_refused() {
-        // what `sed -n '40,90p' app.py` hands back: every line indented, which
-        // is what `ast` rejected at line 1. This grammar reads it as a module
-        // whose base indent happens to be 4, so it never reaches the synthetic
-        // scope — the payload is recovered either way, which is the guarantee.
-        let mut source = String::from("    self.count += 1\n    total = total + 1\n\n");
-        source.push_str("    def helper(self):\n");
-        for i in 0..40 {
-            source.push_str(&format!("        step = step + {i}\n"));
-        }
-        source.push_str("        return step\n");
-
-        let out = run(&source, Language::Python).expect("an indented slice is still Python");
-        assert!(out.starts_with("    self.count += 1\n"), "{out}");
-        assert!(out.contains("body lines omitted from helper"), "{out}");
-        // no column moved, so the marker lands one level inside the def
-        assert!(out.contains("\n        # [... "), "{out}");
-    }
-
-    #[test]
-    fn a_slice_that_opens_mid_construct_is_salvaged_under_the_synthetic_scope() {
-        // a chunk cut out of the middle of a module-level if/elif chain: the
-        // grammar refuses a leading `elif`, and wrapping the same bytes in a
-        // scope makes it parse without moving a single column
-        let mut source = String::from("elif mode == \"fast\":\n    total = compute(total)\n\n\n");
-        source.push_str("def helper(step):\n");
-        for i in 0..40 {
-            source.push_str(&format!("    step = step + {i}\n"));
-        }
-        source.push_str("    return step\n");
-
-        assert!(
-            !parses(&source, Language::Python),
-            "the fixture must actually need the scope"
-        );
-        assert!(parses(&format!("if True:\n{source}"), Language::Python));
-
-        let out = run(&source, Language::Python).expect("the scope rescues the slice");
-        assert!(out.starts_with("elif mode == \"fast\":\n"), "{out}");
-        assert!(out.contains("body lines omitted from helper"), "{out}");
-        // the scope shifts line numbers by exactly one and nothing else: get
-        // that wrong and the marker lands on the wrong line
-        assert!(out.contains("\n    # [... "), "{out}");
-        assert!(!out.contains("step = step + 39"), "{out}");
-    }
-
-    #[test]
-    fn a_truncated_python_file_is_salvaged_by_prefix_with_the_tail_verbatim() {
-        let mut source = python_function("complete", 40);
-        source.push_str("\n\ndef cut_off():\n    \"\"\"the harness stopped mid-docstring\n");
-        let tail = "def cut_off():\n    \"\"\"the harness stopped mid-docstring\n";
-
-        // neither whole-module nor the synthetic scope can read this, so only
-        // the prefix rung of the ladder can recover it
-        assert!(!parses(&source, Language::Python));
-        assert!(!parses(&format!("if True:\n{source}"), Language::Python));
-        let out = run(&source, Language::Python).expect("the head is ordinary Python");
-        assert!(out.contains("body lines omitted from complete"), "{out}");
-        assert!(
-            out.ends_with(tail),
-            "the unparsed tail comes back untouched: {out}"
-        );
-    }
-
-    #[test]
-    fn a_body_after_a_middle_truncation_is_still_elided() {
-        // What codex delivers when a tool result runs over its output cap: the
-        // two halves spliced together inside a line, with the join marked. The
-        // spliced line is unreadable, and a prefix salvage stops there — which
-        // used to leave every body after it in the clear. Measured on the
-        // retrieval fixture: 12 of 23 bodies and 45.5% removed, against 92.0%
-        // once the splice was repaired by hand.
-        let mut source = python_function("before_the_cut", 40);
-        source.push_str("\n\n    step_24 = compute(x, 24, offset=264");
-        source.push_str("\u{2026}1112 tokens truncated\u{2026}offset=140)\n\n");
-        source.push_str(&python_function("after_the_cut", 40));
-
-        let out = run(&source, Language::Python).expect("both halves are ordinary Python");
-        assert!(
-            out.contains("body lines omitted from before_the_cut"),
-            "the half before the splice still compresses: {out}"
-        );
-        assert!(
-            out.contains("body lines omitted from after_the_cut"),
-            "the half after the splice is reached rather than emitted whole: {out}"
-        );
-        // Nothing is dropped: the line the parser could not read goes back as
-        // it arrived.
-        assert!(
-            out.contains("\u{2026}1112 tokens truncated\u{2026}"),
-            "the splice marker survives verbatim: {out}"
-        );
-    }
-
-    #[test]
-    fn a_method_inside_an_elided_class_is_not_marked_twice() {
-        let mut source = String::from("class Big:\n");
-        source.push_str("    def method(self):\n");
-        for i in 0..40 {
-            source.push_str(&format!("        x = {i}\n"));
-        }
-        let out = run(&source, Language::Python).expect("the class body is long");
-        assert_eq!(
-            out.matches("body lines omitted").count(),
-            1,
-            "the outermost span claims the nested one: {out}"
-        );
-        assert!(out.contains("omitted from Big"), "{out}");
-    }
-
-    #[test]
-    fn a_c_function_body_is_elided_with_the_name_read_through_a_pointer_declarator() {
-        let source = format!(
-            "#include <stdlib.h>\n\nint *accumulate(int total) {{\n{}    return NULL;\n}}\n",
-            c_body(40)
-        );
-        let out = run(&source, Language::C).expect("a 41-line body is worth eliding");
-        assert!(
-            out.contains("omitted from accumulate"),
-            "the declarator chain must yield the name, not \"body\": {out}"
-        );
-        assert!(out.contains("/* [... "), "the marker is a C comment: {out}");
-        assert!(
-            out.contains("#include <stdlib.h>"),
-            "structure survives: {out}"
-        );
-        assert!(!out.contains("total += 39"), "{out}");
-    }
-
-    #[test]
-    fn a_cpp_method_name_resolves_through_a_qualified_identifier() {
-        let source = format!(
-            "#include <vector>\n\nvoid Widget::render(int total) {{\n{}}}\n",
-            c_body(40)
-        );
-        let out = run(&source, Language::Cpp).expect("a 41-line body is worth eliding");
-        assert!(out.contains("omitted from Widget::render"), "{out}");
-    }
-
-    #[test]
-    fn a_file_that_already_fails_to_parse_keeps_its_clean_functions_elided() {
-        // a line no C grammar can read, followed by a function that is fine
-        let source = format!(
-            "@@@ not c at all @@@\n\nint clean(int total) {{\n{}    return total;\n}}\n",
-            c_body(40)
-        );
-        assert!(
-            probe_error_count(&source, Language::C) > 0,
-            "the fixture must actually defeat the grammar"
-        );
-        let out = run(&source, Language::C)
-            .expect("pre-existing damage must not veto a provably clean subtree");
-        assert!(out.contains("omitted from clean"), "{out}");
-        assert!(
-            out.contains("@@@ not c at all @@@"),
-            "the bad line is untouched: {out}"
-        );
-    }
-
-    #[test]
-    fn an_edit_that_would_add_a_parse_error_is_refused() {
-        // A body whose braces the grammar cannot balance is skipped rather than
-        // replaced, so the payload either comes back clean or not at all.
-        let source = format!(
-            "int broken(int total) {{\n{}    if (total) {{ /* unclosed\n}}\n",
-            c_body(40)
-        );
-        if let Some(out) = run(&source, Language::C) {
-            assert!(
-                probe_error_count(&out, Language::C) <= probe_error_count(&source, Language::C),
-                "an accepted edit never adds a parse error: {out}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_brace_language_elides_its_own_function_shape() {
-        let cases: [(Language, String); 4] = [
-            (
-                Language::Go,
-                format!(
-                    "package main\n\nfunc Accumulate(total int) int {{\n{}\treturn total\n}}\n",
-                    (0..40)
-                        .map(|i| format!("\ttotal += {i}\n"))
-                        .collect::<String>()
-                ),
-            ),
-            (
-                Language::Rust,
-                format!(
-                    "pub fn accumulate(mut total: i64) -> i64 {{\n{}    total\n}}\n",
-                    (0..40)
-                        .map(|i| format!("    total += {i};\n"))
-                        .collect::<String>()
-                ),
-            ),
-            (
-                Language::Java,
-                format!(
-                    "class A {{\n  int accumulate(int total) {{\n{}    return total;\n  }}\n}}\n",
-                    (0..40)
-                        .map(|i| format!("    total += {i};\n"))
-                        .collect::<String>()
-                ),
-            ),
-            (
-                Language::JavaScript,
-                format!(
-                    "function accumulate(total) {{\n{}  return total;\n}}\n",
-                    (0..40)
-                        .map(|i| format!("  total += {i};\n"))
-                        .collect::<String>()
-                ),
-            ),
-        ];
-        for (language, source) in cases {
-            let out = run(&source, language)
-                .unwrap_or_else(|| panic!("{} should elide", language.as_str()));
-            assert!(
-                out.contains("omitted from accumulate") || out.contains("omitted from Accumulate"),
-                "{}: {out}",
-                language.as_str()
-            );
-        }
-    }
-
-    #[test]
-    fn a_language_with_no_grammar_is_left_alone() {
-        let opts = options();
-        let mut refs = opts.collector();
-        let source = python_function("accumulate", 40);
-        assert!(crush_code(&source, &opts, &Context::default(), &mut refs, None).is_none());
-    }
-
-    #[test]
-    fn lossless_mode_declines_rather_than_dropping_a_body() {
-        let mut opts = options();
-        opts.mode = Mode::Lossless;
-        let mut refs = opts.collector();
-        let source = python_function("accumulate", 40);
-        assert!(
-            crush_code(
-                &source,
-                &opts,
-                &Context::default(),
-                &mut refs,
-                Some(Language::Python)
-            )
-            .is_none(),
-            "the one mode that promises to drop nothing must drop nothing"
-        );
-
-        // …and with the check switched off bodies are elided again, which is
-        // the behaviour the recorded vectors were captured with.
-        opts.strict_lossless = false;
-        let mut refs = opts.collector();
-        assert!(
-            crush_code(
-                &source,
-                &opts,
-                &Context::default(),
-                &mut refs,
-                Some(Language::Python)
-            )
-            .is_some()
-        );
-    }
-
-    #[test]
-    fn a_payload_over_the_byte_cap_is_declined() {
-        let mut opts = options();
-        opts.max_code_bytes = 64;
-        let mut refs = opts.collector();
-        let source = python_function("accumulate", 40);
-        assert!(
-            crush_code(
-                &source,
-                &opts,
-                &Context::default(),
-                &mut refs,
-                Some(Language::Python)
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn a_recoverable_run_mints_a_handle_and_an_aggressive_one_does_not() {
-        let source = python_function("accumulate", 40);
-        let out = run(&source, Language::Python).unwrap();
-        assert!(out.contains("; retrieve: ref:k_"), "{out}");
-
-        let mut opts = options();
-        opts.mode = Mode::Aggressive;
-        let mut refs = opts.collector();
-        let out = crush_code(
-            &source,
-            &opts,
-            &Context::default(),
-            &mut refs,
-            Some(Language::Python),
-        )
-        .unwrap();
-        assert!(
-            !out.contains("ref:"),
-            "a disabled collector mints nothing: {out}"
-        );
-        assert!(out.contains("body lines omitted from accumulate"), "{out}");
-    }
-
-    #[test]
-    fn the_output_is_never_longer_than_the_input() {
-        let c = format!("int f(int t) {{\n{}    return t;\n}}\n", c_body(40));
-        let payloads: [(Language, String); 4] = [
-            (Language::Python, python_function("accumulate", 40)),
-            (Language::Python, python_function("tiny", 1)),
-            (Language::C, c),
-            (Language::C, "int f(void) { return 0; }\n".to_string()),
-        ];
-        for (language, source) in payloads {
-            if let Some(out) = run(&source, language) {
-                assert!(
-                    chars_len(&out) < chars_len(&source),
-                    "{}: {} >= {}",
-                    language.as_str(),
-                    chars_len(&out),
-                    chars_len(&source)
-                );
-            }
-        }
-    }
-}
+#[path = "code_tests.rs"]
+mod tests;

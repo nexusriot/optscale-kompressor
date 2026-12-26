@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "OptScale Kompressor as a transparent LLM reverse proxy: compresses a completion on its way to the provider, offers the model a way back to what was elided, and executes that way back itself — on streamed responses as well as buffered ones."
 
+[lints]
+workspace = true
+
 [features]
 default = ["code-aware"]
 code-aware = ["kompressor-core/code-aware"]
@@ -32,14 +35,18 @@ tokio-rustls = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true }
+url = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+# `network::testing`: a SOCKS5 server for the `[network] socks5` tests.
+kompressor-core = { path = "../kompressor-core", default-features = false, features = ["test-support"] }
 # The ref store is only needed to stand a core up in tests; the proxy itself
 # reaches the store through `AppCore` and never names a backend.
 kompressor-store = { path = "../kompressor-store" }
