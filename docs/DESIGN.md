@@ -2571,7 +2571,22 @@ enabled = false                     # rewrite shell commands so their output is 
 only_when_approved = true           # only when the CLI would run the rewrite: unrestricted, or kompressor allow-listed
 skip = ["cd", "pwd", "echo", "export", "mkdir", "touch", "rm", "mv", "cp", "chmod", "which", "git add", "git commit", "git checkout", "git switch", "git push"]
 max_capture_bytes = 67108864        # larger captured output is printed uncompressed
+
+[network]                           # how outbound connections leave the machine (QUICKSTART §8)
+socks5 = ""                         # socks5h://host:port (the proxy resolves names) or socks5://; empty = direct
+socks5_username = ""                # RFC 1929 authentication; wins over one written into `socks5`
+socks5_password = ""                # redacted wherever the configuration is shown
+no_proxy = []                       # names (and their subdomains), addresses, CIDR blocks or "*", reached directly
 ```
+
+`[network]` is one route for everything the service dials on its own account:
+the upstream client every provider family shares, the websocket relay's
+upstream, the intercept listener's tunnels and the S3 client
+(`kompressor_core::network`). Loopback is never proxied, and a proxy that
+cannot be reached or refuses its credentials fails the request: nothing falls
+back to a direct connection, because on the networks this is for a direct
+connection goes nowhere and would only hide the cause. The Redis ref store and
+the MCP servers started as child processes are not routed.
 
 Durations are humantime strings (`2s`, `100ms`, `10m`); sizes are **plain byte
 counts**, not `"64MiB"` strings. `[proxy.providers.<name>]` tables are empty by

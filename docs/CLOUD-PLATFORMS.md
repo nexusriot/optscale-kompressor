@@ -84,6 +84,10 @@ base_url = "https://bedrock-runtime.us-west-2.amazonaws.com"
 aws_sigv4 = { region = "us-west-2", service = "bedrock" }
 ```
 
+On a network whose only way out is a SOCKS5 proxy, `[network] socks5` routes
+these upstreams through it like every other; see
+[QUICKSTART §8](QUICKSTART.md#behind-a-socks5-proxy).
+
 ## Pointing clients at it
 
 Claude Code on Bedrock, with the proxy signing:

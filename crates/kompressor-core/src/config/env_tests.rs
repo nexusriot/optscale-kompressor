@@ -578,3 +578,66 @@ fn what_each_environment_variable_did_is_on_record() {
     let text = toml::to_string(&config).expect("toml");
     assert!(!text.contains("KOMPRESSOR"), "the record is not a setting");
 }
+
+#[test]
+fn a_socks5_proxy_comes_from_a_file_or_the_environment_and_its_password_never_shows() {
+    let from_file: Config = toml::from_str(
+        "[network]\nsocks5 = \"socks5h://proxy:1080\"\nsocks5_username = \"u\"\nsocks5_password = \"filepass\"\nno_proxy = [\".internal\"]\n",
+    )
+    .expect("parses");
+    from_file.validate().expect("valid");
+    assert!(!from_file.redacted_toml().contains("filepass"));
+    assert!(!format!("{from_file:?}").contains("filepass"));
+
+    let mut config = Config::default();
+    assert!(config.network.outbound().unwrap().is_direct());
+    config.apply_env(&[
+        (
+            "KOMPRESSOR__NETWORK__SOCKS5".into(),
+            "socks5h://u:urlpass@proxy:1080".into(),
+        ),
+        (
+            "KOMPRESSOR__NETWORK__SOCKS5_PASSWORD".into(),
+            "hunter2".into(),
+        ),
+        (
+            "KOMPRESSOR__NETWORK__NO_PROXY".into(),
+            "minio.internal, 10.0.0.0/8,".into(),
+        ),
+    ]);
+    config.validate().expect("valid");
+    assert_eq!(config.network.no_proxy, ["minio.internal", "10.0.0.0/8"]);
+    let route = config.network.outbound().unwrap();
+    assert_eq!(route.describe().unwrap(), "socks5h://proxy:1080 as u");
+    assert!(!route.proxies("minio.internal"));
+    let shown = config.redacted_toml();
+    assert!(shown.contains("[network]"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(!shown.contains("urlpass"), "{shown}");
+    assert!(
+        shown.contains("socks5_password = \"<redacted>\""),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("socks5 = \"socks5h://u:<redacted>@proxy:1080\""),
+        "{shown}"
+    );
+
+    // A proxy address that is not one stops the service rather than
+    // leaving it to try a direct route.
+    config.network.socks5 = "http://proxy:3128".into();
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn the_log_settings_still_come_from_the_environment() {
+    let mut config = Config::default();
+    config.apply_env(&[
+        ("KOMPRESSOR__LOG__LEVEL".into(), "debug".into()),
+        ("KOMPRESSOR__LOG__FORMAT".into(), "json".into()),
+        ("KOMPRESSOR__LOG__PAYLOADS".into(), "true".into()),
+    ]);
+    assert_eq!(config.log.level, "debug");
+    assert_eq!(config.log.format, "json");
+    assert!(config.log.payloads);
+}

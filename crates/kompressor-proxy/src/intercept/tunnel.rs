@@ -16,6 +16,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use kompressor_core::network::Outbound;
+
 use super::connect::Target;
 
 /// How long resolving and connecting to an origin may take, all addresses
@@ -44,7 +46,13 @@ const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 ///
 /// The host is resolved as a `(host, port)` pair rather than a `host:port`
 /// string, so an IPv6 literal is not split at its last colon.
-pub(super) async fn dial(target: &Target) -> io::Result<TcpStream> {
+///
+/// With a SOCKS5 proxy in `outbound` the proxy does the dialling (and, for
+/// `socks5h`, the resolving), so the race does not apply.
+pub(super) async fn dial(target: &Target, outbound: &Outbound) -> io::Result<TcpStream> {
+    if let Some(through) = outbound.connect(&target.host, target.port).await {
+        return through;
+    }
     let attempt = async {
         let addresses: Vec<SocketAddr> =
             tokio::net::lookup_host((target.host.as_str(), target.port))

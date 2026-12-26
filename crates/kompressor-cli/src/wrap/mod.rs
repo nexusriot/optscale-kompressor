@@ -366,8 +366,18 @@ async fn obtain_proxy(
     }
 }
 
+/// The client that asks the local proxy whether it is up, and nothing else.
+/// `no_proxy`, so a shell with `ALL_PROXY=socks5h://…` set — a network whose
+/// way out is a SOCKS5 proxy — does not send a question about 127.0.0.1 to it.
+fn local_client() -> Result<reqwest::Client, CliError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| CliError::runtime("could not build the local client", e))
+}
+
 async fn run(args: WrapArgs, agent: Option<&'static Agent>, mut config: Config) -> CliResult {
-    let client = reqwest::Client::new();
+    let client = local_client()?;
     let paths = Paths::from_env();
     let preferred = resolve_port(&args, &config)?;
 

@@ -87,7 +87,14 @@ pub async fn relay(
 
     // Before the client is told anything; see `pump::dial`.
     let within = context.state.core.config().proxy.upstream_connect_timeout;
-    let upstream = match pump::dial(&url, headers, within).await {
+    // `validate` refuses a `[network]` this fails on, so only a core built
+    // around an unvalidated configuration gets the error: a refused dial,
+    // never a direct one.
+    let dialled = match context.state.core.config().network.outbound() {
+        Ok(outbound) => pump::dial(&url, headers, within, &outbound).await,
+        Err(error) => Err(DialError::Unreachable(error.to_string())),
+    };
+    let upstream = match dialled {
         Ok(upstream) => upstream,
         Err(error) => {
             let (status, retry_after, why) = match error {

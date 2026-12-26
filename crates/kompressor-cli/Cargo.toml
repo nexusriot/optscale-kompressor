@@ -293,6 +293,8 @@ tracing-subscriber = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+# `network::testing`: a SOCKS5 server for the `[network] socks5` tests.
+kompressor-core = { path = "../kompressor-core", default-features = false, features = ["test-support"] }
 assert_cmd = "2"
 rusqlite = { workspace = true }
 tower = { workspace = true }

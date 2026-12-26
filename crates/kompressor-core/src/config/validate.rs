@@ -44,11 +44,7 @@ impl Config {
                 "maintenance.backup_every must be at least one minute (or zero for none)".into(),
             ));
         }
-        if self.maintenance.s3.enabled
-            && let Some(problem) = self.maintenance.s3.problem()
-        {
-            return Err(ConfigError::Invalid(problem));
-        }
+        self.validate_egress()?;
         for server in &self.mcp.servers {
             for (key, value) in [
                 ("startup_timeout", server.startup_timeout),
@@ -210,6 +206,21 @@ impl Config {
                 .validate()
                 .map_err(|e| ConfigError::Invalid(format!("proxy.providers.{name}.engine: {e}")))?;
         }
+        Ok(())
+    }
+
+    /// The settings for what leaves the machine: the S3 copy of a backup, and
+    /// the SOCKS5 proxy everything outbound goes through.
+    fn validate_egress(&self) -> Result<(), ConfigError> {
+        if self.maintenance.s3.enabled
+            && let Some(problem) = self.maintenance.s3.problem()
+        {
+            return Err(ConfigError::Invalid(problem));
+        }
+        // Checked here so a typo in the proxy address stops the service at
+        // startup, rather than every connection quietly going direct on a
+        // network where direct goes nowhere.
+        self.network.outbound()?;
         Ok(())
     }
 }

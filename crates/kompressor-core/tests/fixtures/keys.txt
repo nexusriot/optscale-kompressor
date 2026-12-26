@@ -113,6 +113,11 @@ mcp.servers[].list_timeout
 mcp.servers[].name
 mcp.servers[].startup_timeout
 mcp.servers[].url
+network
+network.no_proxy
+network.socks5
+network.socks5_password
+network.socks5_username
 proxy
 proxy.allow_insecure_upstream
 proxy.cache_keep_warm

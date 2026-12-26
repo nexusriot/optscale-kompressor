@@ -704,3 +704,50 @@ fn a_hangup_nohup_ignored_is_left_alone() {
     // Unreadable counts as ignored: the default is kept, not guessed at.
     assert!(hangup_ignored_in("Name:\tkompressor\n"));
 }
+
+/// The client `serve` hands the proxy, in front of an upstream on a name only
+/// the SOCKS5 proxy resolves: an answer at all came through it.
+#[tokio::test]
+async fn the_upstream_client_goes_through_the_configured_socks5_proxy() {
+    use kompressor_core::network::testing::{SocksServer, http_origin};
+    let origin = http_origin("upstream via socks");
+    let socks = SocksServer::with_password("alice", "s3cret");
+    let mut config = test_config();
+    config.network.socks5 = socks.url();
+    config.network.socks5_username = "alice".into();
+    config.network.socks5_password = "s3cret".into();
+    config.proxy.allow_insecure_upstream = true;
+    config.proxy.upstreams = vec![kompressor_core::config::Upstream {
+        name: "provider".into(),
+        base_url: format!("http://provider.test:{origin}"),
+        api_family: "openai".into(),
+        forward_auth: true,
+        ..Default::default()
+    }];
+    let client = upstream_client(&config).expect("client");
+    let (core, _running) = build_core(config).expect("core builds");
+    let proxy = kompressor_proxy::ProxyState::new(core.clone(), client);
+    let surfaces = Surfaces {
+        api: false,
+        mcp: false,
+        proxy: true,
+    };
+    let app = compose(&core, surfaces, Some(&proxy));
+
+    let answered = status(app, "POST", "/v1/embeddings", r#"{"input":"hi"}"#).await;
+
+    assert_eq!(answered, StatusCode::OK);
+    assert_eq!(socks.connected(), [format!("provider.test:{origin}")]);
+    assert_eq!(
+        socks.seen()[0].credentials,
+        Some(("alice".to_string(), "s3cret".to_string()))
+    );
+}
+
+#[test]
+fn an_invalid_socks5_setting_stops_the_upstream_client_from_being_built() {
+    let mut config = Config::default();
+    config.network.socks5 = "http://proxy:3128".into();
+    let error = upstream_client(&config).err().expect("refused").to_string();
+    assert!(error.contains("network.socks5"), "{error}");
+}

@@ -155,6 +155,11 @@ Leave this running and use another terminal for the remaining steps. If an
 existing Kompressor service already listens on 8817, use that instance instead
 of launching a second one.
 
+If this machine reaches the internet only through a SOCKS5 proxy, set
+`[network] socks5` as well: the intercepted requests and every tunnelled host
+then leave through it. See
+[QUICKSTART §8](QUICKSTART.md#behind-a-socks5-proxy).
+
 ## 2. Trust the certificate authority
 
 Kompressor creates its own CA the first time the intercept listener starts, in

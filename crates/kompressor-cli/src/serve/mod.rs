@@ -179,18 +179,25 @@ fn compose(
 /// The client upstream requests go through, rebuilt — and so reconnected —
 /// when the provider's edge refuses a stale connection and every
 /// `proxy.upstream_reconnect_interval`. See [`kompressor_proxy::client`].
+///
+/// Every provider's requests leave through it, so the `[network]` SOCKS5
+/// proxy is set here once, and a rebuilt client goes through it too.
 fn upstream_client(config: &Config) -> Result<UpstreamClient, CliError> {
     let connect_timeout = config.proxy.upstream_connect_timeout;
     let read_timeout = config.proxy.upstream_read_timeout;
+    let outbound = config
+        .network
+        .outbound()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
     let build = move || {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout)
             // The proxy re-reads bodies it may need to resend for a retrieval
             // round, so redirects are followed by us rather than silently by
             // the client.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+            .redirect(reqwest::redirect::Policy::none());
+        outbound.apply(builder)?.build()
     };
     UpstreamClient::rebuilding(build, Some(config.proxy.upstream_reconnect_interval))
         .map_err(|e| CliError::Runtime(format!("could not build the upstream client: {e}")))
@@ -267,7 +274,13 @@ async fn bind_intercept(
                 intercept.leaf_cache_entries,
             )
             .await
-            .map_err(|e| CliError::Runtime(e.to_string()))?,
+            .map_err(|e| CliError::Runtime(e.to_string()))?
+            .with_outbound(
+                config
+                    .network
+                    .outbound()
+                    .map_err(|e| CliError::Runtime(e.to_string()))?,
+            ),
         ),
         None => None,
     })
@@ -363,6 +376,14 @@ pub(crate) async fn run(
     let listen = listen.unwrap_or_else(|| config.server.listen.clone());
     let grace = config.server.shutdown_grace;
     let client = upstream_client(&config)?;
+    if let Some(route) = config
+        .network
+        .outbound()
+        .ok()
+        .and_then(|outbound| outbound.describe())
+    {
+        tracing::info!(%route, "outbound connections go through a SOCKS5 proxy");
+    }
     let (core, running) = build_core(config)?;
     let groups = listener_groups(core.config(), surfaces, &listen);
     if groups.is_empty() {

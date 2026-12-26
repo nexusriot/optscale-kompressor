@@ -353,6 +353,22 @@ export OPENAI_BASE_URL=http://127.0.0.1:8817/v1     # OpenAI Chat Completions or
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8817     # Anthropic Messages: the root, no /v1
 ```
 
+### Behind a SOCKS5 proxy
+
+On a network with no direct route to the internet, an optional `[network]`
+section sends every provider request (OpenAI, Anthropic, Gemini, Vertex AI,
+Bedrock), the websocket relay, the intercept tunnels and S3 backups through a
+SOCKS5 proxy, with a username and password if it asks for them:
+
+```toml
+[network]
+socks5 = "socks5h://proxy.internal:1080"
+socks5_username = "kompressor"
+socks5_password = "change-me"   # or KOMPRESSOR__NETWORK__SOCKS5_PASSWORD
+```
+
+[QUICKSTART §8](docs/QUICKSTART.md#behind-a-socks5-proxy) has the details.
+
 ### One file, with an explanation
 
 ```bash

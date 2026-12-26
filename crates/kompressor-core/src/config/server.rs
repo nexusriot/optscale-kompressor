@@ -132,6 +132,20 @@ pub struct LogConfig {
     pub payloads: bool,
 }
 
+impl LogConfig {
+    /// One `KOMPRESSOR__LOG__<FIELD>` variable.
+    pub(super) fn apply_env(&mut self, field: &str, value: &str) {
+        match field {
+            "level" => self.level = value.to_string(),
+            "format" => self.format = value.to_string(),
+            "payloads" => {
+                self.payloads = super::env::parse_bool_setting("log.payloads", value, self.payloads)
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Default for LogConfig {
     fn default() -> Self {
         LogConfig {

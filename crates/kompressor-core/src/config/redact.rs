@@ -23,6 +23,10 @@ impl Config {
             let user = auth.split_once(':').map_or("", |(user, _)| user);
             copy.refs.redis_url = format!("{scheme}://{user}:<redacted>@{host}");
         }
+        if !copy.network.socks5_password.is_empty() {
+            copy.network.socks5_password = "<redacted>".to_string();
+        }
+        copy.network.socks5 = crate::network::redact_url_password(&copy.network.socks5);
         for upstream in &mut copy.proxy.upstreams {
             for value in upstream.headers.values_mut() {
                 *value = "<redacted>".to_string();

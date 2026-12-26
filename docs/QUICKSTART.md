@@ -706,6 +706,87 @@ directory *called* `$HOME` under whatever the working directory happens to be.
 Write absolute paths, or let a service template substitute them at install time
 (below).
 
+### Behind a SOCKS5 proxy
+
+On a network with no direct route to the internet, name the SOCKS5 proxy once
+and every connection kompressor opens to a provider goes through it. The
+section is optional: without it nothing changes and connections are direct.
+
+```toml
+[network]
+socks5 = "socks5h://proxy.internal:1080"
+socks5_username = "kompressor"
+socks5_password = "change-me"           # or KOMPRESSOR__NETWORK__SOCKS5_PASSWORD
+no_proxy = ["minio.internal", "10.0.0.0/8"]   # reached directly
+```
+
+What goes through it:
+
+| Traffic | Covers |
+|---|---|
+| Provider requests | Every upstream, whatever the family: OpenAI (Chat, Responses) and the ChatGPT subscription route, Anthropic Messages, Gemini and Vertex AI, Bedrock (InvokeModel and Converse), OpenCode Zen, and any `[[proxy.upstreams]]` of your own. They share one client. |
+| The websocket relay | The upstream side of a Responses websocket session (Codex). |
+| Intercept tunnels | Hosts the intercept listener does not decrypt, tunnelled for Claude Code and Claude Desktop. |
+| S3 backups | Uploads, the bucket listing and the Maintenance page's connection test. |
+
+Not routed: the Redis ref store (`refs.redis_url`) and the MCP servers
+that run as child processes of Kompressor. They connect as they did before.
+
+* `socks5h://` has the proxy resolve host names, which is what a network
+  without DNS of its own needs, and keeps the names out of local DNS.
+  `socks5://` resolves them here and sends the proxy an address. The port
+  defaults to 1080.
+* The username and password are RFC 1929 authentication, and both are
+  optional: leave them out for a proxy that asks for none. They can be written
+  into the URL instead (`socks5h://user:pass@host:1080`, percent-encoded); the
+  two settings win over the URL. The password is shown as `<redacted>` by
+  `check-config`, `/v1/config` and the Maintenance page.
+* Loopback (`localhost`, `127.0.0.0/8`, `::1`) is always reached directly, so
+  a local model server keeps working. `no_proxy` adds names (which cover their
+  subdomains), addresses, CIDR blocks, or `*`.
+* With `socks5` set, kompressor ignores `HTTPS_PROXY` and `ALL_PROXY` for the
+  connections above: the file says where traffic goes.
+* An address that is not `socks5://` or `socks5h://`, or a username or
+  password with no `socks5`, stops the service at startup. A wrong password or
+  an unreachable proxy does not: each request then answers 502, and nothing
+  falls back to a direct connection. The log says why, in the `cause` of
+  `upstream request failed` for a provider request and as
+  `the SOCKS5 proxy rejected the username and password` for a tunnel.
+
+Every setting has an environment form, so a wrapped session can be pointed at
+the proxy without a file (`KOMPRESSOR__NETWORK__NO_PROXY` is comma-separated):
+
+```bash
+KOMPRESSOR__NETWORK__SOCKS5=socks5h://proxy.internal:1080 \
+KOMPRESSOR__NETWORK__SOCKS5_USERNAME=kompressor \
+KOMPRESSOR__NETWORK__SOCKS5_PASSWORD=change-me \
+  kompressor wrap claude
+```
+
+That covers the agent's model requests, which go to kompressor on `127.0.0.1`
+and leave through the proxy. (A proxy that `wrap` adopts because it is already
+serving keeps the settings it was started with.) An agent's other traffic,
+such as sign-in, token refresh and updates, does not pass through kompressor,
+and Claude Code speaks HTTP proxies, not SOCKS5. To route it, turn on the
+intercept listener with no intercepted hosts. That makes it a plain HTTP
+`CONNECT` proxy which decrypts nothing, so no certificate has to be trusted,
+and its tunnels go out through `[network]`:
+
+```toml
+[proxy.intercept]
+listen = "127.0.0.1:8840"
+intercept_hosts = []
+```
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:8840 NO_PROXY=127.0.0.1,localhost kompressor wrap claude
+```
+
+Claude Desktop already reaches the internet through that listener (see
+[CLAUDE-DESKTOP.md](CLAUDE-DESKTOP.md)). With `[network]` set, both the
+intercepted `api.anthropic.com` and everything it tunnels leave through the
+SOCKS5 proxy.
+
 ---
 
 ## 9. Running it as a service

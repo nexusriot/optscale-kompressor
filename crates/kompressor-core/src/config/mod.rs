@@ -44,6 +44,8 @@ pub use server::{ApiKey, AuthConfig, AuthMode, LogConfig, ServerConfig};
 pub use storage::{RefsBackend, RefsConfig, RetrieveConfig, StatsFileConfig};
 pub use upstream::{AwsSigV4, SubscriptionUpstream, Upstream};
 
+pub use crate::network::NetworkConfig;
+
 fn default_listen() -> String {
     "127.0.0.1:8817".to_string()
 }
@@ -64,6 +66,9 @@ pub struct Config {
     /// Hook mode: agents that call this binary from their own hook points
     /// instead of sending traffic through the proxy. Cursor is the one.
     pub hooks: HooksConfig,
+    /// How outbound connections leave the machine: directly, or through a
+    /// SOCKS5 proxy. See [`crate::network`].
+    pub network: NetworkConfig,
     /// Environment overrides that named a value this build does not know, for
     /// the settings where carrying on regardless is not safe. Reported by
     /// [`Config::validate`]; never read from or written to a file.

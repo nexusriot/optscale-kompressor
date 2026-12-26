@@ -22,7 +22,7 @@ async fn copies_both_directions_without_looking() {
         port: addr.port(),
     };
     let relayed = tokio::spawn(async move {
-        let mut upstream = dial(&target).await.unwrap();
+        let mut upstream = dial(&target, &Outbound::direct()).await.unwrap();
         relay(&mut proxy_side, &mut upstream).await
     });
 
@@ -113,7 +113,7 @@ async fn a_refused_origin_is_an_error_not_a_hang() {
         host: "127.0.0.1".to_string(),
         port: 1,
     };
-    assert!(dial(&target).await.is_err());
+    assert!(dial(&target, &Outbound::direct()).await.is_err());
 }
 
 fn v4(last: u8) -> SocketAddr {
@@ -186,4 +186,60 @@ async fn no_address_is_an_error_not_a_hang() {
     .await
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+fn through(socks5: String, username: &str, password: &str) -> Outbound {
+    kompressor_core::config::NetworkConfig {
+        socks5,
+        socks5_username: username.into(),
+        socks5_password: password.into(),
+        no_proxy: vec![],
+    }
+    .outbound()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_tunnel_is_dialled_through_the_socks5_proxy() {
+    use kompressor_core::network::testing::{SocksServer, http_origin};
+    let origin = http_origin("tunnelled through socks");
+    let server = SocksServer::with_password("alice", "s3cret");
+    let outbound = through(server.url(), "alice", "s3cret");
+    // Only the proxy can resolve `origin.test`.
+    let target = Target {
+        host: "origin.test".to_string(),
+        port: origin,
+    };
+    let mut upstream = dial(&target, &outbound).await.unwrap();
+    upstream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut reply = String::new();
+    upstream.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.ends_with("tunnelled through socks"), "{reply}");
+    assert_eq!(server.connected(), [format!("origin.test:{origin}")]);
+}
+
+#[tokio::test]
+async fn a_dead_socks5_proxy_fails_the_dial_instead_of_going_direct() {
+    use kompressor_core::network::testing::closed_port;
+    let outbound = through(format!("socks5h://127.0.0.1:{}", closed_port()), "", "");
+    let target = Target {
+        host: "example.test".to_string(),
+        port: 443,
+    };
+    let error = dial(&target, &outbound).await.unwrap_err();
+    assert!(error.to_string().contains("SOCKS5 proxy"), "{error}");
+}
+
+#[tokio::test]
+async fn a_loopback_tunnel_skips_the_socks5_proxy() {
+    use kompressor_core::network::testing::{SocksServer, http_origin};
+    let origin = http_origin("direct");
+    let server = SocksServer::open();
+    let outbound = through(server.url(), "", "");
+    let target = Target {
+        host: "127.0.0.1".to_string(),
+        port: origin,
+    };
+    dial(&target, &outbound).await.unwrap();
+    assert!(server.seen().is_empty());
 }

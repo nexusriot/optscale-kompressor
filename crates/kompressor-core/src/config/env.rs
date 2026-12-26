@@ -332,14 +332,8 @@ impl Config {
                 }
                 _ => {}
             },
-            "log" => match field {
-                "level" => self.log.level = value.to_string(),
-                "format" => self.log.format = value.to_string(),
-                "payloads" => {
-                    self.log.payloads = parse_bool_setting("log.payloads", value, self.log.payloads)
-                }
-                _ => {}
-            },
+            "log" => self.log.apply_env(field, value),
+            "network" => self.network.apply_env(field, value),
             "engine" => self.apply_engine_field(field, value),
             "proxy" => self.apply_proxy_field(field, value),
             "hooks" => self.apply_hooks_field(field, value),
@@ -826,7 +820,7 @@ impl Config {
 /// over a malformed override would turn a typo into an outage, which is the
 /// opposite trade from the one the proxy makes everywhere else. The fix is that
 /// it is now audible.
-fn parse_bool_setting(key: &str, value: &str, current: bool) -> bool {
+pub(super) fn parse_bool_setting(key: &str, value: &str, current: bool) -> bool {
     match parse_bool(value) {
         Some(parsed) => parsed,
         None => {
