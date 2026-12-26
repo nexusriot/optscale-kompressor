@@ -210,6 +210,10 @@ fn upgrading_does_not_mark_rows_the_old_rollup_never_counted() {
                      ALTER TABLE proxy_requests DROP COLUMN prefix_json;
                      DROP TABLE backups;
                      DROP TABLE maintenance_events;
+                     DROP TABLE process_starts;
+                     DROP TABLE retrieve_round_usage;
+                     DROP TABLE elisions;
+                     ALTER TABLE proxy_requests DROP COLUMN output_shaping;
                      PRAGMA user_version = 5;",
             )
             .unwrap();
@@ -266,6 +270,10 @@ fn upgrading_existing_manual_rollups_prevents_retention_double_counting() {
                      ALTER TABLE proxy_requests DROP COLUMN prefix_json;
                      DROP TABLE backups;
                      DROP TABLE maintenance_events;
+                     DROP TABLE process_starts;
+                     DROP TABLE retrieve_round_usage;
+                     DROP TABLE elisions;
+                     ALTER TABLE proxy_requests DROP COLUMN output_shaping;
                      PRAGMA user_version = 5;",
             )
             .unwrap();

@@ -52,6 +52,9 @@ pub(crate) struct Outbound {
     /// so a refusal of either can be answered by sending without it. See
     /// [`crate::retention`].
     retention: Option<retention::Guard>,
+    /// Signs every send for the body it carries, when the upstream is
+    /// configured for AWS SigV4. See [`crate::sigv4`].
+    signer: Option<crate::sigv4::Signer>,
 }
 
 impl Outbound {
@@ -85,6 +88,7 @@ impl Outbound {
             timing: Arc::new(Mutex::new(ProxyTiming::default())),
             started: Instant::now(),
             retention: None,
+            signer: None,
         }
     }
 
@@ -99,6 +103,12 @@ impl Outbound {
     /// The body carries a `prompt_cache_retention` the proxy added.
     pub(crate) fn with_retention(mut self, guard: Option<retention::Guard>) -> Outbound {
         self.retention = guard;
+        self
+    }
+
+    /// Sign each send with AWS SigV4.
+    pub(crate) fn with_signer(mut self, signer: crate::sigv4::Signer) -> Outbound {
+        self.signer = Some(signer);
         self
     }
 
@@ -218,16 +228,22 @@ impl Outbound {
     }
 
     async fn send_body(&self, lease: &Lease, body: Bytes) -> reqwest::Result<reqwest::Response> {
+        let mut headers = self.headers.clone();
+        if let Some(signer) = &self.signer {
+            signer.sign(self.method.as_str(), &self.url, &mut headers, &body);
+        }
         let mut request = lease
             .client
             .request(self.method.clone(), &self.url)
-            .headers(self.headers.clone())
+            .headers(headers)
             .body(body);
         if let Some(timeout) = self.timeout {
             request = request.timeout(timeout);
         }
         let began = Instant::now();
-        let result = request.send().await;
+        // Errors reach tracing and persistent stats, including retry failures.
+        // The request URL can carry a provider key in its query.
+        let result = request.send().await.map_err(reqwest::Error::without_url);
         if let Ok(response) = &result {
             // Which address answered, so a connection on a route the network
             // has left can be seen for what it is.
@@ -298,7 +314,7 @@ impl std::fmt::Display for BodyError {
 
 impl From<reqwest::Error> for BodyError {
     fn from(error: reqwest::Error) -> Self {
-        BodyError::Transport(error)
+        BodyError::Transport(error.without_url())
     }
 }
 
@@ -396,7 +412,11 @@ async fn sniff(response: reqwest::Response) -> reqwest::Result<Sniffed> {
     };
     let mut response = response;
     let mut read = bytes::BytesMut::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if chunk.len() > REFUSAL_SNIFF_LIMIT - read.len() {
             use futures_util::StreamExt;
             // Relay the crossing chunk directly. It can be much larger than

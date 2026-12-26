@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::outcome::{CompressStats, decline_reason};
 use super::read::{READ_AGAIN_MAX_TOKENS, ReadLedger, read_key};
-use super::{Message, MessageContent, PrefixCache, Protection, RequestOptions};
+use super::{Message, MessageContent, PrefixCache, Protection, RETRIEVE_TOOL, RequestOptions};
 use crate::crossturn::SeenText;
 use crate::markers::{stale_read_marker, superseded_read_marker};
 use crate::options::EngineOptions;
@@ -50,6 +50,25 @@ fn protection_for(
         // far more than compression saves. System and developer turns carry the
         // instructions.
         return Some(format!("role:{}", message.role.trim().to_ascii_lowercase()));
+    }
+    // What a retrieve call handed back is the original the model asked for by
+    // name. Compressing it again would elide the very bytes it fetched, under a
+    // new handle, and invite the same fetch on the next turn.
+    if message
+        .meta
+        .tool_name
+        .as_deref()
+        .is_some_and(|name| name.ends_with(RETRIEVE_TOOL))
+    {
+        return Some("retrieve_result".to_string());
+    }
+    // A short failure is the message the agent is about to act on, so no size
+    // gate below gets to decide it is worth compressing.
+    if message.meta.tool_error
+        && opts.protect_tool_error_chars > 0
+        && message.content.text_len() <= opts.protect_tool_error_chars
+    {
+        return Some("tool_error".to_string());
     }
     None
 }
@@ -101,6 +120,8 @@ struct Pass<'a> {
     ledger: Option<ReadLedger<'a>>,
     // Taken before anything is rewritten: a key names the message as it arrived.
     read_keys: Vec<u64>,
+    // The net-cost gate's pins are found by the same key. Empty without a gate.
+    gate_keys: Vec<u64>,
     decisions: BTreeMap<usize, ReadDecision>,
     read_states: BTreeMap<usize, ReadState>,
     preceding_user_text: String,
@@ -152,6 +173,17 @@ impl<'a> Pass<'a> {
                 .collect()
         } else {
             Vec::new()
+        };
+        // The net-cost gate's pins are found by the same key, taken at the same
+        // moment: before anything is rewritten.
+        let gate_keys: Vec<u64> = match (&opts.elision_gate, ledger.is_some()) {
+            (None, _) => Vec::new(),
+            (Some(_), true) => read_keys.clone(),
+            (Some(_), false) => messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| read_key(index, message))
+                .collect(),
         };
         let mut decisions: BTreeMap<usize, ReadDecision> = BTreeMap::new();
         if let Some(ledger) = ledger {
@@ -213,6 +245,7 @@ impl<'a> Pass<'a> {
             elided_before: BTreeSet::new(),
             ledger,
             read_keys,
+            gate_keys,
             decisions,
             read_states,
             preceding_user_text: req.context.to_string(),
@@ -250,8 +283,15 @@ impl<'a> Pass<'a> {
         let mut work = self.begin(index, message);
         self.replace_stale_read(index, message, &mut work);
         let opts_here = self.options_for(&work);
+        let (opts_here, gate_pin) = self.gated_options(index, opts_here);
+        let consulted_before = self.refs.gate_consulted();
         if !work.compressed_here {
             self.compress_content(index, message, &opts_here, &mut work);
+        }
+        if let Some(pin) = gate_pin
+            && self.refs.gate_consulted() != consulted_before
+        {
+            self.stats.gate_pins.push(pin);
         }
         self.fold_against_earlier(message, &mut work);
         // A compression that would re-elide something already fetched back is
@@ -430,6 +470,38 @@ impl<'a> Pass<'a> {
         }
     }
 
+    /// The options with the net-cost gate's inputs as this message was first
+    /// decided against them, and the pin to report when it is seen for the
+    /// first time.
+    fn gated_options(
+        &self,
+        index: usize,
+        opts_here: Cow<'a, EngineOptions>,
+    ) -> (Cow<'a, EngineOptions>, Option<(u64, crate::gate::GatePin)>) {
+        // Under the net-cost gate a message is decided against the inputs it
+        // was first decided against, whatever the conversation has grown to
+        // since: that is what keeps its bytes the same on every later turn.
+        // One seen for the first time is decided against today's, and they
+        // are reported for the caller to pin if the gate was consulted.
+        let (Some(gate), Some(key)) = (&opts_here.elision_gate, self.gate_keys.get(index)) else {
+            return (opts_here, None);
+        };
+        let pinned = gate.pinned.get(key).copied();
+        let pin = pinned.unwrap_or(gate.current);
+        let gate_pin = pinned.is_none().then_some((*key, pin));
+        if pin == gate.current {
+            return (opts_here, gate_pin);
+        }
+        let gated = EngineOptions {
+            elision_gate: Some(crate::gate::ElisionGate {
+                current: pin,
+                ..gate.clone()
+            }),
+            ..opts_here.as_ref().clone()
+        };
+        (Cow::Owned(gated), gate_pin)
+    }
+
     /// Hand each text of the message to the compressors.
     fn compress_content(
         &mut self,
@@ -545,6 +617,7 @@ impl<'a> Pass<'a> {
         if self.opts.enable_cross_turn_dedup
             && !self.seen.is_empty()
             && let Some(text) = foldable
+            && !self.opts.above_max_bytes(text)
             && let Some(folded) = self.seen.fold(text, self.opts)
         {
             *text = folded;

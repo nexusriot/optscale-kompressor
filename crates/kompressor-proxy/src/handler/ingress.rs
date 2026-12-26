@@ -309,7 +309,7 @@ pub(super) async fn relay_websocket(
             // a 401 with no visible cause.
             tracing::info!(
                 request_id = %request_id,
-                upstream = %route.origin(),
+                upstream = %kompressor_core::config::diagnostic_url(route.origin()),
                 auth_mode = auth_mode.as_str(),
                 "relaying a websocket; requests are compressed, usage is not reported"
             );

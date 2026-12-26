@@ -1,8 +1,8 @@
 //! Folding lines that say the same thing.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -13,6 +13,7 @@ use crate::markers::{fold_suffix, has_marker};
 use crate::options::EngineOptions;
 use crate::refs::RefCollector;
 use crate::text::{chars_len, is_blank, join_lines};
+use crate::traces::test_lines_to_keep;
 
 /// The placeholders, applied in the order they are declared below.
 ///
@@ -249,7 +250,7 @@ pub(super) fn fold_templates(
     let (body, tail) = lines.split_at(split);
 
     let adjacent = matches!(identity, Identity::AdjacentValues | Identity::AdjacentExact);
-    let groups = group_by_template(body, identity, adjacent, opts.is_lossless());
+    let groups = group_by_template(body, identity, adjacent, opts);
 
     if !groups.counts.iter().any(|&count| count > 1) {
         // Nothing folded. Rebuilding the body here would still read as a win to
@@ -326,8 +327,9 @@ fn group_by_template<'a>(
     body: &[&'a str],
     identity: Identity,
     adjacent: bool,
-    lossless: bool,
+    opts: &EngineOptions,
 ) -> Groups<'a> {
+    let lossless = opts.is_lossless();
     let mut out: Vec<&'a str> = Vec::new();
     let mut counts: Vec<usize> = Vec::new();
     let mut members: Vec<Vec<&'a str>> = Vec::new();
@@ -337,7 +339,15 @@ fn group_by_template<'a>(
     // does not continue its run starts a new one, and nothing earlier can be
     // joined again.
     let mut previous: Option<String> = None;
-    for &line in body {
+    // A test run's totals and first assertion stand on their own, the way a
+    // marker does: folding them into a sibling would leave the count the agent
+    // acts on behind a handle.
+    let test_lines: HashSet<usize> = if opts.keep_test_totals {
+        test_lines_to_keep(body).into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    for (at, &line) in body.iter().enumerate() {
         if SECTION.is_match(line) {
             // A separator starts a new document: fold within one, never across.
             // Folding keeps the *first* occurrence globally, so a line repeated
@@ -355,7 +365,7 @@ fn group_by_template<'a>(
             members.push(Vec::new());
             continue;
         }
-        if has_marker(line) {
+        if has_marker(line) || test_lines.contains(&at) {
             // A marker is the only path back to the fragment it names, so a
             // line carrying one has to survive verbatim. Folding would keep the
             // *first* such line and hide the rest inside a fragment, leaving

@@ -25,9 +25,9 @@ use super::PrefixTracker;
 pub(super) struct Fetched {
     /// The request the first fetch happened in. A fetch from any *other*
     /// request is the second data point, and the one that proves a loop.
-    first_request: String,
+    pub(super) first_request: String,
     /// Whether the engine should now keep this fragment's content inline.
-    promoted: bool,
+    pub(super) promoted: bool,
     /// How many *distinct requests* have fetched this handle.
     ///
     /// The engine prices a promotion against the prefix it rewrites, and that
@@ -40,7 +40,7 @@ pub(super) struct Fetched {
     /// Counted per request and not per retrieval, for the same reason
     /// `promoted` is: a model narrowing twice inside one request is one
     /// demand, not two.
-    fetches: u32,
+    pub(super) fetches: u32,
     /// Whether the engine has already shipped this fragment's message whole.
     ///
     /// Once it has, the decision is not re-taken. The bar it was weighed
@@ -50,18 +50,18 @@ pub(super) struct Fetched {
     /// has cached whole and losing the prefix a second time. Measured
     /// 2026-10-08: promoted while the running rate read 82%, demoted at 94%,
     /// 8,192 tokens. The rewrite is paid once, so the decision is taken once.
-    inlined: bool,
+    pub(super) inlined: bool,
     /// The conversation turns that fetched this handle, most recent last and
     /// at most `DEMAND_WINDOW` of them. What [`PrefixTracker::demand`]
     /// counts.
-    recent: Vec<u64>,
+    pub(super) recent: Vec<u64>,
 }
 
 /// Most handles one conversation may hold inline. A conversation that has
 /// fetched back this many fragments is not being helped by compression.
-pub(super) const RETRIEVED_PER_CONVERSATION: usize = 64;
+pub const RETRIEVED_PER_CONVERSATION: usize = 64;
 /// Most conversations the retrieved map tracks at once.
-pub(super) const RETRIEVED_CONVERSATIONS: usize = 1024;
+pub const RETRIEVED_CONVERSATIONS: usize = 1024;
 /// How many of a conversation's latest requests count as current demand.
 ///
 /// Replayed over every promotion decision in two Harbor runs (93 decisions,
@@ -69,7 +69,7 @@ pub(super) const RETRIEVED_CONVERSATIONS: usize = 1024;
 /// fragment's last fetch was ever followed by another fetch (0 of 45), against
 /// 11 of 37 taken right after one. Windows of three to six requests decided
 /// all 18 groups identically; four is the middle of that range.
-const DEMAND_WINDOW: u32 = 4;
+pub(super) const DEMAND_WINDOW: u32 = 4;
 
 impl PrefixTracker {
     /// Record that `ids` were fetched back in `conversation`.

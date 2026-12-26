@@ -193,6 +193,10 @@ pub struct RefCollector {
     /// everything the payload stashed, so nothing else is left to say why it
     /// went out uncompressed.
     gated: usize,
+    /// Payloads the net-cost gate was asked about, admitted or not. Sticky
+    /// like `gated`; what tells `compress_messages` a message's decision
+    /// depended on the gate's inputs, and so must be pinned.
+    gate_consulted: usize,
 }
 
 /// A point to roll a collector back to.
@@ -237,6 +241,7 @@ impl RefCollector {
             oversized_attempts: 0,
             oversized_refusals: 0,
             gated: 0,
+            gate_consulted: 0,
         }
     }
 
@@ -254,6 +259,7 @@ impl RefCollector {
             oversized_attempts: 0,
             oversized_refusals: 0,
             gated: 0,
+            gate_consulted: 0,
         }
     }
 
@@ -291,6 +297,14 @@ impl RefCollector {
         if fragment.len() > self.max_ref_bytes {
             self.oversized_attempts += 1;
             self.oversized_refusals += 1;
+            return None;
+        }
+        if crate::markers::is_bare_marker(fragment) {
+            // Never an original: see `is_bare_marker`. Counted as an attempt
+            // the store could not honour, like an oversized one, so a
+            // recoverable payload that would ship it behind a marker ships
+            // whole instead. Not a *size* refusal, so not reported as one.
+            self.oversized_attempts += 1;
             return None;
         }
         let id = ref_for(fragment);
@@ -344,6 +358,15 @@ impl RefCollector {
 
     pub(crate) fn note_gated(&mut self) {
         self.gated += 1;
+    }
+
+    /// Payloads the net-cost gate has been asked about so far.
+    pub fn gate_consulted(&self) -> usize {
+        self.gate_consulted
+    }
+
+    pub(crate) fn note_gate_consulted(&mut self) {
+        self.gate_consulted += 1;
     }
 
     pub fn forgive_oversized(&mut self) {
@@ -425,6 +448,7 @@ impl RefCollector {
             oversized_attempts: 0,
             oversized_refusals: 0,
             gated: 0,
+            gate_consulted: 0,
         }
     }
 

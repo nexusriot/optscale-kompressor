@@ -6,7 +6,7 @@ use kompressor_engine::Mode;
 use kompressor_engine::messages::{Message, PrefixCache};
 use kompressor_engine::options::EngineOptionsPatch;
 use kompressor_engine::types::Kind;
-use kompressor_stats::events::Surface;
+use kompressor_stats::events::{Event, Surface};
 use kompressor_store::memory::MemoryRefStore;
 use kompressor_store::types::Lookup;
 use kompressor_store::types::Tenant;
@@ -271,11 +271,24 @@ fn a_computed_compression_is_inert_until_it_is_published() {
         store.stats().expect("store stats").live_refs > 0,
         "publication retains what was elided"
     );
+    let filed = captured.drain();
     assert_eq!(
-        captured.drain().len(),
+        filed
+            .iter()
+            .filter(|event| matches!(event, Event::Optimization(_)))
+            .count(),
         1,
-        "publication files exactly one event"
+        "publication files exactly one compression"
     );
+    assert_eq!(
+        filed
+            .iter()
+            .filter(|event| matches!(event, Event::Elisions(_)))
+            .count(),
+        1,
+        "and the handles it shipped"
+    );
+    assert_eq!(filed.len(), 2);
 }
 
 #[test]
@@ -504,4 +517,45 @@ fn a_ranged_retrieval_returns_less_than_the_whole_fragment() {
         window.content.unwrap().len() < whole.content.unwrap().len(),
         "a range is what keeps a retrieval from costing more than it saved"
     );
+}
+
+/// Every shipped handle is filed with its kind and size, which is what
+/// a fetch probability is divided by.
+#[test]
+fn retained_fragments_are_filed_as_elisions_with_their_kind_and_size() {
+    let (sink, captured) = kompressor_stats::writer::capturing_sink(16);
+    let core = AppCore::new(Config::default(), Arc::new(MemoryRefStore::new()), sink);
+    let identity = Identity::anonymous();
+    let options = core.options_for(&identity, None);
+    let mut refs = options.collector();
+    refs.set_kind(Kind::Json);
+    let json = refs.stash("{\"a\": 1}").unwrap();
+    refs.set_kind(Kind::SourceCode);
+    let code = refs.stash("fn main() {}").unwrap();
+
+    assert!(core.retain_fragments(&identity, &refs, "req-7", &options));
+
+    let filed: Vec<_> = captured
+        .drain()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Elisions(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].request_id, "req-7");
+    let shipped: Vec<(String, String, u64)> = filed[0]
+        .refs
+        .iter()
+        .map(|e| (e.reference.clone(), e.kind.clone(), e.bytes))
+        .collect();
+    assert_eq!(
+        shipped,
+        [
+            (json.to_string(), "json".to_string(), 8),
+            (code.to_string(), "source_code".to_string(), 12),
+        ]
+    );
+    assert!(shipped[0].0.starts_with("k_"), "as retrievals name it");
 }

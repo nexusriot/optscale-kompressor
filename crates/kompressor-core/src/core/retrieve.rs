@@ -4,7 +4,7 @@ use kompressor_engine::messages::CompressStats;
 use kompressor_engine::refs::RefId;
 use kompressor_engine::types::Kind;
 use kompressor_engine::{EngineOptions, RefCollector};
-use kompressor_stats::events::Surface;
+use kompressor_stats::events::{Event, Surface};
 use kompressor_store::types::{Lookup, PutMeta, Tenant};
 
 use super::{AppCore, RequestInfo, now_ms};
@@ -166,7 +166,34 @@ impl AppCore {
                 }
             }
         }
+        self.record_elisions(identity, refs, request_id);
         true
+    }
+
+    /// File the handles about to be shipped, with their kind and size: the
+    /// denominator of a fetch probability, which `retrieval_events` alone
+    /// cannot give (it holds only the handles that were asked for). The
+    /// writer keeps the first request to ship each handle.
+    fn record_elisions(&self, identity: &Identity, refs: &RefCollector, request_id: &str) {
+        if !self.stats.is_enabled() {
+            return;
+        }
+        let elided = refs
+            .pairs()
+            .iter()
+            .map(|(id, fragment)| kompressor_stats::events::Elided {
+                reference: id.to_string(),
+                kind: refs.kind_of(id).as_str().to_string(),
+                bytes: fragment.len() as u64,
+            })
+            .collect();
+        self.stats
+            .send(Event::Elisions(kompressor_stats::events::ElisionsEvent {
+                time_ms: now_ms(),
+                tenant: identity.tenant.as_str().to_string(),
+                request_id: request_id.to_string(),
+                refs: elided,
+            }));
     }
 
     /// Push out the retention window of handles sitting in content we declined

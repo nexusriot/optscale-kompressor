@@ -389,3 +389,11 @@ fn a_conversation_without_background_tasks_has_none_running() {
     assert!(!background_task_running(&body));
     assert!(!background_task_running(&json!({})));
 }
+
+#[test]
+fn only_a_wake_due_at_a_known_time_is_no_dead_end() {
+    assert!(Wait::Task.may_be_a_dead_end());
+    assert!(Wait::Watch(Some(Duration::from_secs(600))).may_be_a_dead_end());
+    assert!(Wait::Wake(None).may_be_a_dead_end());
+    assert!(!Wait::Wake(Some(Duration::from_secs(600))).may_be_a_dead_end());
+}

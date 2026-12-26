@@ -103,6 +103,9 @@ pub struct CompressStats {
     ///   two maps reconcile against `skipped_messages` without double counting.
     /// * `below_min_chars` — shorter than `min_compress_chars`; the engine
     ///   never looked at it.
+    /// * `above_max_bytes` — longer than `max_compress_bytes`; the engine
+    ///   never looked at it either, so no one payload can spend the request's
+    ///   compress deadline.
     /// * `declined:<type>` — the compressors ran on content detected as
     ///   `<type>` and none of them shrank it. This is the key that answers the
     ///   diff question.
@@ -170,6 +173,12 @@ pub struct CompressStats {
     /// [`read_key`]: super::read_key
     #[serde(skip_serializing)]
     pub read_decisions: Vec<(u64, ReadDecision)>,
+    /// Messages the net-cost gate decided for the first time on this run, by
+    /// [`read_key`](super::read_key), with the inputs it decided them against. The caller pins
+    /// them and hands them back on every later run — see [`crate::gate`].
+    /// Empty without a gate.
+    #[serde(skip_serializing)]
+    pub gate_pins: Vec<(u64, crate::gate::GatePin)>,
     pub protected_ref_reasons: BTreeSet<String>,
     pub protected_ref_messages: u32,
     pub router_version: &'static str,
@@ -206,6 +215,11 @@ pub(super) fn decline_reason(content: &MessageContent, role: &str, opts: &Engine
     };
     if chars_len(text) < opts.min_compress_chars {
         return "below_min_chars".to_string();
+    }
+    // Before detection, which would read the whole of a payload the bound
+    // exists to leave unread.
+    if opts.above_max_bytes(text) {
+        return "above_max_bytes".to_string();
     }
     format!(
         "declined:{}",

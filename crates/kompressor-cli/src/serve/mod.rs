@@ -24,7 +24,9 @@ use kompressor_server::ServerState;
 use crate::error::{CliError, CliResult};
 
 use self::logging::{init_logging, init_logging_to};
-use self::schedule::{maintenance, scheduled_backups, scheduled_optimize};
+use self::schedule::{
+    maintenance, save_proxy_state, scheduled_backups, scheduled_optimize, scheduled_state_saves,
+};
 use self::shutdown::shutdown_signal;
 
 pub(crate) use shutdown::{STOP_LINE, Supervision};
@@ -141,7 +143,14 @@ fn surfaces_for_intercept(core: &Arc<AppCore>) -> Surfaces {
 /// Order matters, and only in one place: the proxy claims everything no other
 /// surface named, because it has to forward paths this binary has never heard of
 /// to an upstream that has. Merging it first would let it swallow `/v1/compress`.
-fn compose(core: &Arc<AppCore>, surfaces: Surfaces, client: UpstreamClient) -> Router {
+/// `proxy` is the one proxy state every listener that serves the proxy shares,
+/// so a conversation is one conversation whichever listener it arrives on and
+/// there is one set of memories to save. `None` serves no proxy.
+fn compose(
+    core: &Arc<AppCore>,
+    surfaces: Surfaces,
+    proxy: Option<&kompressor_proxy::ProxyState>,
+) -> Router {
     // The probes go on every listener, whatever it serves. With per-surface
     // addresses a proxy-only listener would otherwise have no `/healthz` at
     // all — and because the proxy is a catch-all, the probe would not 404, it
@@ -158,8 +167,11 @@ fn compose(core: &Arc<AppCore>, surfaces: Surfaces, client: UpstreamClient) -> R
     if surfaces.mcp {
         app = app.merge(kompressor_mcp::mcp_router(core.clone()));
     }
-    if surfaces.proxy && core.config().proxy.enabled {
-        app = app.merge(kompressor_proxy::proxy_router(core.clone(), client));
+    if surfaces.proxy
+        && core.config().proxy.enabled
+        && let Some(proxy) = proxy
+    {
+        app = app.merge(proxy.clone().into_router());
     }
     app
 }
@@ -167,18 +179,25 @@ fn compose(core: &Arc<AppCore>, surfaces: Surfaces, client: UpstreamClient) -> R
 /// The client upstream requests go through, rebuilt — and so reconnected —
 /// when the provider's edge refuses a stale connection and every
 /// `proxy.upstream_reconnect_interval`. See [`kompressor_proxy::client`].
+///
+/// Every provider's requests leave through it, so the `[network]` SOCKS5
+/// proxy is set here once, and a rebuilt client goes through it too.
 fn upstream_client(config: &Config) -> Result<UpstreamClient, CliError> {
     let connect_timeout = config.proxy.upstream_connect_timeout;
     let read_timeout = config.proxy.upstream_read_timeout;
+    let outbound = config
+        .network
+        .outbound()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
     let build = move || {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout)
             // The proxy re-reads bodies it may need to resend for a retrieval
             // round, so redirects are followed by us rather than silently by
             // the client.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+            .redirect(reqwest::redirect::Policy::none());
+        outbound.apply(builder)?.build()
     };
     UpstreamClient::rebuilding(build, Some(config.proxy.upstream_reconnect_interval))
         .map_err(|e| CliError::Runtime(format!("could not build the upstream client: {e}")))
@@ -255,7 +274,13 @@ async fn bind_intercept(
                 intercept.leaf_cache_entries,
             )
             .await
-            .map_err(|e| CliError::Runtime(e.to_string()))?,
+            .map_err(|e| CliError::Runtime(e.to_string()))?
+            .with_outbound(
+                config
+                    .network
+                    .outbound()
+                    .map_err(|e| CliError::Runtime(e.to_string()))?,
+            ),
         ),
         None => None,
     })
@@ -266,7 +291,7 @@ fn announce_surfaces(
     core: &Arc<AppCore>,
     addr: SocketAddr,
     selected: Surfaces,
-    client: &UpstreamClient,
+    proxy: Option<&kompressor_proxy::ProxyState>,
 ) -> Router {
     let mut enabled = Vec::new();
     if selected.api {
@@ -280,7 +305,7 @@ fn announce_surfaces(
     }
     tracing::info!(address = %addr, surfaces = %enabled.join(","), mode = %core.config().engine.mode, "listening");
     core.runtime().listening(addr.to_string(), &enabled);
-    compose(core, selected, client.clone())
+    compose(core, selected, proxy)
 }
 
 /// Serve `app` on `listener` until told to stop.
@@ -309,7 +334,7 @@ fn serve_intercept(
     servers: &mut Servers,
     bound: kompressor_proxy::intercept::Intercept,
     core: &Arc<AppCore>,
-    client: &UpstreamClient,
+    proxy: Option<&kompressor_proxy::ProxyState>,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) {
     let intercept = &core.config().proxy.intercept;
@@ -322,7 +347,7 @@ fn serve_intercept(
     );
     core.runtime()
         .listening(bound.address().to_string(), &["interception"]);
-    let app = compose(core, surfaces_for_intercept(core), client.clone());
+    let app = compose(core, surfaces_for_intercept(core), proxy);
     let mut rx = shutdown.clone();
     servers.spawn(async move {
         bound
@@ -351,6 +376,14 @@ pub(crate) async fn run(
     let listen = listen.unwrap_or_else(|| config.server.listen.clone());
     let grace = config.server.shutdown_grace;
     let client = upstream_client(&config)?;
+    if let Some(route) = config
+        .network
+        .outbound()
+        .ok()
+        .and_then(|outbound| outbound.describe())
+    {
+        tracing::info!(%route, "outbound connections go through a SOCKS5 proxy");
+    }
     let (core, running) = build_core(config)?;
     let groups = listener_groups(core.config(), surfaces, &listen);
     if groups.is_empty() {
@@ -377,8 +410,16 @@ pub(crate) async fn run(
     // crash-looping agent whose health check passed for a moment on every
     // restart.
     let intercept_listener = bind_intercept(core.config()).await?;
+    record_start(&core, bound.iter().map(|(_, _, selected)| *selected));
+    // One proxy state for every listener that serves the proxy, built only
+    // when one does: building it reads the state file, and a process that
+    // serves no proxy must not write that file over the one that does.
+    let serves_proxy = core.config().proxy.enabled
+        && (bound.iter().any(|(_, _, selected)| selected.proxy) || intercept_listener.is_some());
+    let proxy =
+        serves_proxy.then(|| kompressor_proxy::ProxyState::new(core.clone(), client.clone()));
     for (addr, listener, selected) in bound {
-        let app = announce_surfaces(&core, addr, selected, &client);
+        let app = announce_surfaces(&core, addr, selected, proxy.as_ref());
         serve_listener(&mut servers, listener, app, &shutdown_rx);
     }
     if let Some((addr, listener)) = stats_listener {
@@ -392,11 +433,12 @@ pub(crate) async fn run(
     // listeners do -- it only differs in how a connection reaches it -- and it
     // joins the same JoinSet, so `shutdown_grace` already covers it.
     if let Some(bound) = intercept_listener {
-        serve_intercept(&mut servers, bound, &core, &client, &shutdown_rx);
+        serve_intercept(&mut servers, bound, &core, proxy.as_ref(), &shutdown_rx);
     }
 
     let backups = scheduled_backups(core.clone(), shutdown_rx.clone());
     let optimizes = scheduled_optimize(core.clone(), shutdown_rx.clone());
+    let state_saves = scheduled_state_saves(&core, proxy.as_ref(), shutdown_rx.clone());
     let upkeep = maintenance(core.clone(), shutdown_rx);
     let mut serve_error = None;
     tokio::select! {
@@ -417,6 +459,14 @@ pub(crate) async fn run(
     }
 
     let _ = upkeep.await;
+    // After the listeners have drained, so what the last requests decided is
+    // in it, and after the timer has stopped, so the two never race.
+    if let Some(state_saves) = state_saves {
+        let _ = state_saves.await;
+    }
+    if let Some(proxy) = &proxy {
+        save_proxy_state(proxy).await;
+    }
     // A backup under way when the stop came is finished, not cut short: the
     // task checks for shutdown between backups, never inside one.
     if let Some(backups) = backups {
@@ -439,6 +489,38 @@ pub(crate) async fn run(
         return Err(CliError::Runtime(error));
     }
     Ok(())
+}
+
+/// File this start in `process_starts`, once everything is bound: what a
+/// restart is set against the conversations open across it from
+/// (`/v1/stats/restarts`). A restart forgets every conversation's frozen
+/// prefix, keep-warm timer and recompaction, and nothing else records when one
+/// happened.
+fn record_start(core: &AppCore, bound: impl Iterator<Item = Surfaces>) {
+    let mut serving = Surfaces::default();
+    for selected in bound {
+        serving.api |= selected.api;
+        serving.mcp |= selected.mcp;
+        serving.proxy |= selected.proxy;
+    }
+    let surfaces: Vec<&str> = [
+        ("api", serving.api),
+        ("mcp", serving.mcp),
+        ("proxy", serving.proxy),
+    ]
+    .into_iter()
+    .filter_map(|(name, on)| on.then_some(name))
+    .collect();
+    core.stats().send(kompressor_stats::Event::ProcessStart(
+        kompressor_stats::ProcessStartEvent {
+            time_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: Some(std::process::id()),
+            surfaces: surfaces.join(","),
+        },
+    ));
 }
 
 /// Bind `server.stats_listen`, when it names an address.

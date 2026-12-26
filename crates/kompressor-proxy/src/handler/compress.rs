@@ -236,6 +236,9 @@ pub(super) async fn compress_with_ledger(
             // against a bar that will have moved, is how a promoted fragment
             // gets re-elided and loses the prefix a second time.
             prefixes.record_inlined(conversation, &outcome.stats.kept_inline_refs);
+            // Likewise the net-cost gate's first decisions: replayed on every
+            // later turn, so the message's bytes never follow the prompt.
+            prefixes.record_gate_pins(conversation, &outcome.stats.gate_pins);
             let saved = outcome
                 .stats
                 .tokens_in

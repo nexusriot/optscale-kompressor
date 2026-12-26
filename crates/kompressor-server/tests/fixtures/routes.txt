@@ -22,7 +22,9 @@ main  GET    /v1/stats/cache
 main  GET    /v1/stats/cache-loss
 main  GET    /v1/stats/cohorts
 main  GET    /v1/stats/context-growth
+main  GET    /v1/stats/cursor
 main  GET    /v1/stats/engine
+main  GET    /v1/stats/fetch-probability
 main  GET    /v1/stats/health
 main  GET    /v1/stats/histogram
 main  GET    /v1/stats/keepwarm
@@ -32,7 +34,9 @@ main  GET    /v1/stats/models
 main  GET    /v1/stats/prefix
 main  GET    /v1/stats/quality
 main  GET    /v1/stats/requests
+main  GET    /v1/stats/restarts
 main  GET    /v1/stats/retrievals
+main  GET    /v1/stats/retrieve-rounds
 main  GET    /v1/stats/store
 main  GET    /v1/stats/store-health
 main  GET    /v1/stats/summary
@@ -61,7 +65,9 @@ main  GET    /v2/stats/cache
 main  GET    /v2/stats/cache-loss
 main  GET    /v2/stats/cohorts
 main  GET    /v2/stats/context-growth
+main  GET    /v2/stats/cursor
 main  GET    /v2/stats/engine
+main  GET    /v2/stats/fetch-probability
 main  GET    /v2/stats/health
 main  GET    /v2/stats/histogram
 main  GET    /v2/stats/keepwarm
@@ -71,7 +77,9 @@ main  GET    /v2/stats/models
 main  GET    /v2/stats/prefix
 main  GET    /v2/stats/quality
 main  GET    /v2/stats/requests
+main  GET    /v2/stats/restarts
 main  GET    /v2/stats/retrievals
+main  GET    /v2/stats/retrieve-rounds
 main  GET    /v2/stats/store
 main  GET    /v2/stats/store-health
 main  GET    /v2/stats/summary
@@ -119,6 +127,7 @@ stats GET    /cache
 stats GET    /cache-loss
 stats GET    /cohorts
 stats GET    /context-growth
+stats GET    /cursor
 stats GET    /engine
 stats GET    /health
 stats GET    /healthz
@@ -155,6 +164,7 @@ stats GET    /v1/stats/cache
 stats GET    /v1/stats/cache-loss
 stats GET    /v1/stats/cohorts
 stats GET    /v1/stats/context-growth
+stats GET    /v1/stats/cursor
 stats GET    /v1/stats/engine
 stats GET    /v1/stats/health
 stats GET    /v1/stats/keepwarm
@@ -188,6 +198,7 @@ stats GET    /v2/stats/cache
 stats GET    /v2/stats/cache-loss
 stats GET    /v2/stats/cohorts
 stats GET    /v2/stats/context-growth
+stats GET    /v2/stats/cursor
 stats GET    /v2/stats/engine
 stats GET    /v2/stats/health
 stats GET    /v2/stats/keepwarm

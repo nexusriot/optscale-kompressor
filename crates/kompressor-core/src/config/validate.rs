@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::Config;
 use super::providers::PROVIDERS;
 use super::server::AuthMode;
+use super::storage::RefsBackend;
 use crate::error::ConfigError;
 
 impl Config {
@@ -22,6 +23,15 @@ impl Config {
                     .into(),
             ));
         }
+        if self.hooks.cursor.deadline.is_zero()
+            || self.hooks.cursor.deadline >= Duration::from_secs(5)
+        {
+            return Err(ConfigError::Invalid(
+                "hooks.cursor.deadline must be greater than zero and below the 5 s timeout \
+                 `hook install cursor` writes into hooks.json"
+                    .into(),
+            ));
+        }
         if self.refs.purge_interval.is_zero() {
             return Err(ConfigError::Invalid(
                 "refs.purge_interval must be greater than zero".into(),
@@ -34,11 +44,7 @@ impl Config {
                 "maintenance.backup_every must be at least one minute (or zero for none)".into(),
             ));
         }
-        if self.maintenance.s3.enabled
-            && let Some(problem) = self.maintenance.s3.problem()
-        {
-            return Err(ConfigError::Invalid(problem));
-        }
+        self.validate_egress()?;
         for server in &self.mcp.servers {
             for (key, value) in [
                 ("startup_timeout", server.startup_timeout),
@@ -106,6 +112,14 @@ impl Config {
                     self.proxy.allow_insecure_upstream,
                 )?;
             }
+            if let Some(sigv4) = &upstream.aws_sigv4
+                && (sigv4.region.trim().is_empty() || sigv4.service.trim().is_empty())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "upstream {:?}: aws_sigv4 needs a region and a service",
+                    upstream.name
+                )));
+            }
             if !matches!(
                 upstream.api_family.to_ascii_lowercase().as_str(),
                 "auto" | "openai" | "anthropic" | "passthrough"
@@ -116,6 +130,23 @@ impl Config {
                 )));
             }
         }
+        if self.refs.backend == RefsBackend::Redis {
+            kompressor_store::redis::parse_url(&self.refs.redis_url)
+                .map_err(|e| ConfigError::Invalid(format!("refs.redis_url: {e}")))?;
+            if self.refs.redis_prefix.is_empty() || self.refs.redis_timeout.is_zero() {
+                return Err(ConfigError::Invalid(
+                    "refs.redis_prefix must not be empty and refs.redis_timeout must be above zero"
+                        .into(),
+                ));
+            }
+        }
+        // A deferral needs at least one tool left in the prompt beside the
+        // search tool, and one deferred: below two there is nothing to choose.
+        if self.proxy.tools_defer_min_tools < 2 {
+            return Err(ConfigError::Invalid(
+                "proxy.tools_defer_min_tools must be at least 2".into(),
+            ));
+        }
         // Checked whether or not the feature is on, so turning it on for one
         // provider later cannot meet an interval nobody looked at.
         if self.proxy.cache_keep_warm_interval.is_zero()
@@ -125,6 +156,37 @@ impl Config {
                 "proxy.cache_keep_warm_interval must be above zero and below the provider's \
                  five-minute cache TTL, or the entry lapses between pings"
                     .into(),
+            ));
+        }
+        if self.proxy.cache_keep_warm_one_hour_delay.is_zero()
+            || self.proxy.cache_keep_warm_one_hour_delay >= Duration::from_secs(3_600)
+        {
+            return Err(ConfigError::Invalid(
+                "proxy.cache_keep_warm_one_hour_delay must be above zero and below the \
+                 one-hour cache TTL, or the entry has lapsed before the ping reads it"
+                    .into(),
+            ));
+        }
+
+        self.proxy
+            .net_cost_gate
+            .validate()
+            .map_err(|e| ConfigError::Invalid(format!("proxy.net_cost_gate: {e}")))?;
+        // Checked whether or not the experiment is on, for the reason the
+        // keep-warm interval is: turning it on later must not meet a value
+        // nobody looked at.
+        if !(30..=100).contains(&self.proxy.output_shaping_holdout_pct) {
+            return Err(ConfigError::Invalid(
+                "proxy.output_shaping_holdout_pct must be between 30 and 100: an \
+                 experiment that holds out fewer conversations cannot measure itself"
+                    .into(),
+            ));
+        }
+        if self.proxy.output_shaping_text.trim().is_empty()
+            || self.proxy.output_shaping_text.chars().count() > 2_000
+        {
+            return Err(ConfigError::Invalid(
+                "proxy.output_shaping_text must be non-empty and at most 2,000 characters".into(),
             ));
         }
         if self.retrieve.max_retrieve_chars == 0 {
@@ -146,13 +208,26 @@ impl Config {
         }
         Ok(())
     }
+
+    /// The settings for what leaves the machine: the S3 copy of a backup, and
+    /// the SOCKS5 proxy everything outbound goes through.
+    fn validate_egress(&self) -> Result<(), ConfigError> {
+        if self.maintenance.s3.enabled
+            && let Some(problem) = self.maintenance.s3.problem()
+        {
+            return Err(ConfigError::Invalid(problem));
+        }
+        // Checked here so a typo in the proxy address stops the service at
+        // startup, rather than every connection quietly going direct on a
+        // network where direct goes nowhere.
+        self.network.outbound()?;
+        Ok(())
+    }
 }
 
 fn validate_upstream_url(value: &str, name: &str, allow_insecure: bool) -> Result<(), ConfigError> {
     let url = url::Url::parse(value).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "upstream {name:?} has invalid base_url {value:?}: {error}"
-        ))
+        ConfigError::Invalid(format!("upstream {name:?} has invalid base_url: {error}"))
     })?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
@@ -164,10 +239,10 @@ fn validate_upstream_url(value: &str, name: &str, allow_insecure: bool) -> Resul
         "https" => Ok(()),
         "http" if allow_insecure || loopback => Ok(()),
         "http" => Err(ConfigError::Invalid(format!(
-            "upstream {name:?} is plaintext ({value}); set proxy.allow_insecure_upstream if that is deliberate"
+            "upstream {name:?} is plaintext; set proxy.allow_insecure_upstream if that is deliberate"
         ))),
         _ => Err(ConfigError::Invalid(format!(
-            "upstream {name:?} must use http or https: {value}"
+            "upstream {name:?} must use http or https"
         ))),
     }
 }

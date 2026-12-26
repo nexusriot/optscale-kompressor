@@ -35,6 +35,7 @@ use crate::options::EngineOptions;
 use crate::preamble::split_harness_preamble;
 use crate::refs::RefCollector;
 use crate::text::{chars_len, is_line_boundary, join_lines, split_lines};
+use crate::traces::collapse_runtime_frames;
 use crate::types::Context;
 
 use self::fold::{fold, fold_templates};
@@ -220,6 +221,27 @@ fn crush_framed(
 /// 4,084 characters). Both orders are cheap at these sizes, so compute both and
 /// keep the smaller, rolling the loser's refs back.
 fn crush_body(
+    content: &str,
+    opts: &EngineOptions,
+    refs: &mut RefCollector,
+    identity: Identity,
+) -> Option<String> {
+    // Runtime frames go first, so the fold and the scorer see a trace that is
+    // already its own code: a collapsed run is one marker line, which both of
+    // them keep verbatim. Lossless has no marker that would give them back.
+    if !opts.enable_runtime_frame_collapse || opts.is_lossless() {
+        return fold_body(content, opts, refs, identity);
+    }
+    let lines = split_lines(content);
+    let Some(collapsed) = collapse_runtime_frames(&lines, refs) else {
+        return fold_body(content, opts, refs, identity);
+    };
+    let collapsed = join_lines(&collapsed);
+    fold_body(&collapsed, opts, refs, identity).or(Some(collapsed))
+}
+
+/// Fold a body whose runtime frames, if any, are already collapsed.
+fn fold_body(
     content: &str,
     opts: &EngineOptions,
     refs: &mut RefCollector,

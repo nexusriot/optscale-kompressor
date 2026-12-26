@@ -60,6 +60,10 @@ pub(super) fn restore_targets(
                 RefsBackend::Memory => {
                     Err("the ref store is in memory (refs.backend = \"memory\")")
                 }
+                RefsBackend::Redis => Err(
+                    "the ref store is in Redis (refs.backend = \"redis\"); back it up with \
+                     the server's own RDB/AOF",
+                ),
             },
             kompressor_store::sqlite::latest_version(),
         ),

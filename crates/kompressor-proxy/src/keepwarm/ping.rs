@@ -79,6 +79,9 @@ pub(crate) struct Ping {
     /// Messages in the request this pings, as the client counts them, which a
     /// later request must reach to be this conversation coming back.
     pub(crate) messages: usize,
+    /// Every cache marker in the request asks for an hour. Such a ping is
+    /// armed only under `proxy.cache_keep_warm_one_hour`, and goes out once.
+    pub(crate) one_hour: bool,
 }
 
 impl Ping {
@@ -125,9 +128,13 @@ impl Ping {
             request_id: context.request_id.to_string(),
             tenant: context.tenant.to_string(),
             model,
-            upstream: context.upstream.to_string(),
+            upstream: kompressor_core::config::diagnostic_url(context.upstream),
             conversation,
             messages,
+            // Read from the body as it goes upstream, so it covers markers
+            // the client wrote as well as those `cache_ttl` upgraded.
+            one_hour: crate::cachettl::marks_cache(sent)
+                && !crate::cachettl::marks_five_minutes(sent),
         })
     }
 

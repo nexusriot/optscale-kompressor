@@ -1,0 +1,8 @@
+Answer one Cursor hook event: JSON on stdin, one JSON reply on stdout. Always exits 0; any failure is the empty reply
+
+Usage: kompressor hook cursor [OPTIONS]
+
+Options:
+      --config <PATH>  Configuration file. Installs and `wrap` pass an absolute one, so every hook process opens the same store
+      --shadow         Measure only, whatever the configuration says
+  -h, --help           Print help

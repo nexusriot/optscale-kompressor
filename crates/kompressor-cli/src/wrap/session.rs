@@ -314,9 +314,8 @@ pub(super) async fn manual(
     say!();
     say!("  If that holds, in {title}:");
     say!("      {where_}");
-    for (name, value) in env {
-        say!("      Base URL:  {value}");
-        let _ = name;
+    for (label, value) in env {
+        say!("      {label}:  {value}");
     }
     say!();
     say!("kompressor: holding the proxy. Ctrl-C releases it.");

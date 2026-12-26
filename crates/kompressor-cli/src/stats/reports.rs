@@ -126,6 +126,62 @@ pub(super) fn by_type(query: Query<'_>) -> CliResult {
     Ok(())
 }
 
+/// `stats by-tool`: hook-mode results per agent tool (docs/CURSOR.md).
+pub(super) fn by_tool(query: Query<'_>) -> CliResult {
+    let Query {
+        source,
+        from,
+        to,
+        json,
+        ..
+    } = query;
+    let rows = source
+        .only_local("by-tool")?
+        .by_tool(from, to)
+        .map_err(|e| CliError::runtime("reading hook-mode results", e))?;
+    if json {
+        print_json(&rows)?;
+    } else if rows.is_empty() {
+        println!(
+            "no hook-mode results in this window. Cursor's hooks write here once \
+             installed: `kompressor hook install cursor`"
+        );
+    } else {
+        println!(
+            "{:<24}  {:>8}  {:>10}  {:>12}  {:>10}  {:>12}  {:>11}  {:>7}",
+            "tool",
+            "results",
+            "compressed",
+            "tokens in",
+            "removed",
+            "shadow would",
+            "kept inline",
+            "spilled"
+        );
+        for row in &rows {
+            println!(
+                "{:<24}  {:>8}  {:>10}  {:>12}  {:>10}  {:>12}  {:>11}  {:>7}",
+                row.tool,
+                row.results,
+                row.compressed_results,
+                row.tokens_in,
+                row.tokens_removed,
+                row.shadow_would_remove,
+                row.kept_inline,
+                row.spilled
+            );
+        }
+        println!(
+            "\nEstimated tokens removed at entry, not a bill: a removed token is paid \
+             for once per later turn at a price Cursor sets. Only what would have been \
+             inline without compression is counted: Cursor writes a result over 40 KB \
+             to a file, so those claim no tokens and are counted under `kept inline` \
+             instead — results the model read directly rather than opening a file."
+        );
+    }
+    Ok(())
+}
+
 /// `stats by-provider`: requests and savings per upstream mount.
 pub(super) fn by_provider(query: Query<'_>) -> CliResult {
     let Query {

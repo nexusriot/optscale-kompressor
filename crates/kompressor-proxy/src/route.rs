@@ -222,8 +222,34 @@ pub fn route_for<'a>(
         .trim_end_matches('/');
     let mut url = format!("{base}{forwarded}");
     if let Some(query) = query.filter(|q| !q.is_empty()) {
-        url.push('?');
-        url.push_str(query);
+        // Google accepts API keys in the query, including percent-encoded
+        // names. Preserve the wire spelling and order of all other fields.
+        if upstream.forward_auth {
+            url.push('?');
+            url.push_str(query);
+        } else {
+            let mut separator = '?';
+            for field in query.split('&').filter(|field| !field.is_empty()) {
+                if url::form_urlencoded::parse(field.as_bytes()).any(|(name, _)| {
+                    [
+                        "key",
+                        "api_key",
+                        "api-key",
+                        "access_token",
+                        "x-amz-security-token",
+                        "x-amz-credential",
+                        "x-amz-signature",
+                    ]
+                    .iter()
+                    .any(|key| name.eq_ignore_ascii_case(key))
+                }) {
+                    continue;
+                }
+                url.push(separator);
+                url.push_str(field);
+                separator = '&';
+            }
+        }
     }
     Route {
         upstream,

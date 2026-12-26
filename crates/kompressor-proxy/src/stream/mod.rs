@@ -65,6 +65,9 @@ pub(crate) struct StreamOutcome {
     pub(crate) rounds: u32,
     pub(crate) injected_tokens: u32,
     pub(crate) usage: Option<Value>,
+    /// Each round's own usage, round 0 first, for the rounds that finished:
+    /// what `retrieve_round_usage` is filed from.
+    pub(crate) round_usage: Vec<Value>,
     /// Why the model stopped, as the provider said in the round the client
     /// was given. Anthropic only; what decides whether to keep the
     /// conversation's cache warm.

@@ -30,6 +30,8 @@ pub(crate) enum Report {
     },
     ByType,
     ByProvider,
+    /// Hook mode, per agent tool: docs/CURSOR.md.
+    ByTool,
     Retrievals,
     Request {
         id: String,
@@ -140,6 +142,7 @@ pub(crate) fn stats(args: StatsArgs) -> CliResult {
         Report::Summary => reports::summary(query),
         Report::Histogram { bucket } => reports::histogram(query, bucket),
         Report::ByType => reports::by_type(query),
+        Report::ByTool => reports::by_tool(query),
         Report::ByProvider => reports::by_provider(query),
         Report::Retrievals => reports::retrievals(query),
         Report::Request { id } => reports::request(query, &id),

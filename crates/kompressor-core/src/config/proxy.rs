@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::policy::{
-    CacheTtl, ColdRecompact, FrozenPrefix, InterceptConfig, PromptCacheKey, PromptCacheRetention,
-    RetrieveExecution, RetrieveTool, ToolsOrder,
+    CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, GuardMode, InterceptConfig, PromptCacheKey,
+    PromptCacheRetention, RetrieveExecution, RetrieveTool, ToolsOrder,
 };
 use super::providers::ProviderOverrides;
 use super::upstream::Upstream;
@@ -41,6 +41,28 @@ pub struct ProxyConfig {
     #[serde(with = "humantime_serde")]
     pub compress_timeout: Duration,
     pub max_body_bytes: usize,
+    /// Check that every Anthropic `thinking` and `redacted_thinking` block,
+    /// and every Responses `reasoning` item carrying `encrypted_content`, goes
+    /// upstream byte-identical and in order to what the client sent. See
+    /// [`GuardMode`]; **observe** by default.
+    ///
+    /// The provider verifies a thinking block's `signature` against its bytes
+    /// and refuses the whole request with a 400 when they differ. The walker
+    /// never offers those blocks to the engine, so no rewrite is meant to
+    /// touch them; this is the assertion that none did, re-serialisation
+    /// included. Headroom forwards a mutated body only behind the same
+    /// fingerprint.
+    pub guard_thinking: GuardMode,
+    /// Check the Anthropic Messages body going upstream for three faults the
+    /// provider answers with a 400: more than four `cache_control`
+    /// breakpoints across tools, system and messages; a one-hour breakpoint
+    /// after a five-minute one in that order; a `tool_result` whose
+    /// `tool_use_id` names no `tool_use` in the assistant message before it.
+    /// See [`GuardMode`]; **observe** by default.
+    ///
+    /// Only a fault the rewrite introduced trips it. Headroom hit the
+    /// five-breakpoint 400 twice from its own rewrites.
+    pub guard_upstream_body: GuardMode,
     #[serde(with = "humantime_serde")]
     pub upstream_connect_timeout: Duration,
     #[serde(with = "humantime_serde")]
@@ -110,6 +132,49 @@ pub struct ProxyConfig {
     /// 2% of the tool block; it exists for clients whose tools come from a
     /// schema generator.
     pub tools_compact: bool,
+    /// Mark the tools a conversation does not use every turn `defer_loading`
+    /// and add Anthropic's tool-search tool, so their schemas are not
+    /// rendered into the prompt until the model searches for one. **Off by
+    /// default.**
+    ///
+    /// Anthropic Messages to the first-party API only (gateways, Bedrock and
+    /// Vertex refuse or gate the shape). Decided on a conversation's first
+    /// request and held for its life, like [`Self::tools_compact`]; never
+    /// applied when the client already defers, or to fewer than
+    /// [`Self::tools_defer_min_tools`] tools. The tools named in
+    /// [`Self::tools_defer_keep`] stay in the prompt. It changes what the
+    /// model sees: a deferred tool takes one search before its first use.
+    pub tools_defer: bool,
+    /// The fewest tools a request must carry for `tools_defer` to act.
+    pub tools_defer_min_tools: usize,
+    /// Tools `tools_defer` never defers, compared lower-cased with leading
+    /// underscores dropped: the ones an agent calls every turn, which would
+    /// otherwise cost a search round each.
+    pub tools_defer_keep: Vec<String>,
+    /// Append [`Self::output_shaping_text`] to the instructions ahead of the
+    /// conversation, as an experiment. **Off by default.** Anthropic Messages:
+    /// the last `system` block. OpenAI Responses: the tail of `instructions`.
+    /// OpenAI Chat: the leading `system`/`developer` message, or a `system`
+    /// message put in front when there is none. Not applied on the websocket
+    /// relay.
+    ///
+    /// The only setting that changes what the model is asked rather than how
+    /// the request is carried. It goes after every `system` block, with no
+    /// breakpoint of its own, so no cached byte before it moves; decided on a
+    /// conversation's first request and held for its life (a conversation
+    /// first seen part-way through is never treated), and
+    /// [`Self::output_shaping_holdout_pct`] of conversations are held out so
+    /// the statistics can compare the two arms. `max_tokens`, thinking and
+    /// effort are left alone.
+    pub output_shaping: bool,
+    /// The share of conversations, in percent, that `output_shaping` holds
+    /// out as the control arm. 30 to 100; 100 runs the experiment with nobody
+    /// treated.
+    pub output_shaping_holdout_pct: u8,
+    /// The instruction `output_shaping` appends. Fixed per conversation from
+    /// its first request, so changing it affects only conversations that
+    /// start afterwards.
+    pub output_shaping_text: String,
     /// Keep sending the `anthropic-beta` tokens a conversation has already
     /// sent. **Off by default.**
     ///
@@ -289,6 +354,42 @@ pub struct ProxyConfig {
     /// Returns are counted for 32 pings into a wait; past that no ping is
     /// sent while this is on.
     pub cache_keep_warm_learned_stop: bool,
+    /// Stop pinging a background wait in a conversation whose earlier
+    /// background waits did not come back. Off by default.
+    ///
+    /// Each background wait the proxy arms (or would have armed, had this
+    /// held it back) is scored at the conversation's next request: it came
+    /// back if that request arrived before its pings ran out or within one
+    /// interval of the last, and did not otherwise. A later background wait
+    /// gets no pings when at least two have been scored and the
+    /// Laplace-smoothed share that came back, `(back + 1) / (scored + 2)`, is
+    /// under a third;
+    /// the first background wait of a conversation is always pinged as
+    /// before. The rule and its constants are in `keepwarm::Prior`.
+    ///
+    /// Replayed over 20 days of interactive Claude Code traffic
+    /// (`scripts/harbor/keepwarm-replay.py`, 2026-11-05 to 11-24) it changed
+    /// nothing: no conversation had a second background wait after one that
+    /// did not come back, and 1,254 of the 1,274 trailing pings the current
+    /// rule sends follow a `tool_use`, which this does not touch. It is here
+    /// for agent runs, where a dead-end background wait is the common case.
+    pub cache_keep_warm_background_prior: bool,
+    /// Send one ping [`Self::cache_keep_warm_one_hour_delay`] after a request
+    /// whose every cache marker asks for an hour and that stopped on
+    /// `tool_use`. Off by default.
+    ///
+    /// Such a request is otherwise not pinged at all: its entry outlives any
+    /// pause eleven pings would cover. One read just before the hour is out
+    /// keeps it for another, for the price of one read, against a rewrite at
+    /// 2x if the client comes back after the hour. Replayed over the same 20
+    /// days it would have sent two pings and bridged nothing: no `tool_use`
+    /// wait on one-hour entries lasted past 55 minutes and came back.
+    pub cache_keep_warm_one_hour: bool,
+    /// When the [`Self::cache_keep_warm_one_hour`] ping goes out, counted from
+    /// the start of the request it repeats. Must be above zero and below the
+    /// hour, or the entry has lapsed before the ping reads it.
+    #[serde(with = "humantime_serde")]
+    pub cache_keep_warm_one_hour_delay: Duration,
     /// The most conversations kept warm at one moment, and `0` for no limit.
     ///
     /// Each one holds the request it re-sends — the whole prompt as this proxy
@@ -314,6 +415,36 @@ pub struct ProxyConfig {
     /// reads as a bug to everyone who meets it for the first time.
     pub retrieve_max_rounds: u32,
     pub retrieve_max_tokens_per_request: u32,
+    /// Answer a retrieve call with the other handles of the same tool output
+    /// too, within `retrieve_max_tokens_per_request`. **Off by default.**
+    ///
+    /// A model that has just asked for one handle has said what it is working
+    /// on, and the other elisions of the same output are the obvious next
+    /// asks. On the 89-task run of 2026-10-12, 71 of 181 retrieve rounds were
+    /// second-or-later, and a multi-round request billed 102,011 prompt tokens
+    /// against 56,577 for a single-round one (DESIGN §20 item 13). Attaching
+    /// only ever extends a round the proxy builds itself, after the model's
+    /// call, so no byte the provider has cached moves. Whether the rule would
+    /// have attached what the next round asked for is what
+    /// `scripts/bench/sibling-rounds.py` measures on a capture.
+    pub retrieve_attach_siblings: bool,
+    /// Which gate decides whether a handle-bearing compression ships:
+    /// `fixed` (`engine.min_elision_saving_chars`, the default) or `net_cost`
+    /// ([`Self::net_cost_gate`]). Only `recoverable` mode mints handles, so
+    /// only it is gated.
+    ///
+    /// The fixed 4,000 characters was fitted at $0.03 a retrieve round, and a
+    /// round re-reads the whole prompt: at 300K tokens it costs about $0.06
+    /// before output. The net-cost gate loosens on a short conversation and
+    /// tightens on a long one. It decides each message once, against the
+    /// prompt size the provider last billed for the conversation, and replays
+    /// that decision on every later turn so the message's bytes never move.
+    /// The pins live in memory: a restart re-decides what it forgot.
+    pub elision_gate: ElisionGate,
+    /// The net-cost gate's configuration; see `kompressor_engine::gate`.
+    /// Cache read and write prices come from the provider's price list for
+    /// the request's model, not from here.
+    pub net_cost_gate: kompressor_engine::gate::NetCostModel,
     /// Ceiling on everything kept inline for one request, as a percent of the
     /// tokens the engine looked at. 0 disables the ceiling.
     ///
@@ -504,6 +635,35 @@ pub struct ProxyConfig {
     /// this *below* whichever applies, never above.
     #[serde(with = "humantime_serde")]
     pub prefix_cache_ttl: Duration,
+    /// Where the proxy saves what it remembers about each conversation, so a
+    /// restart does not forget it. **Empty — off — and that is the shipped
+    /// default.**
+    ///
+    /// The prefix tracker's freeze watermark, cache evidence, learned
+    /// conversation identities and fetch history, the cold-turn read ledger,
+    /// the pinned tool order and beta tokens, and the tool-compaction
+    /// decision: every per-conversation decision that changes the bytes sent
+    /// upstream. Without them, every conversation open across a restart is
+    /// new to the next process, which freezes it to the client's marker and
+    /// sends bytes the provider holds in compressed form: one lost prefix per
+    /// open conversation. Hashes, counts, flags and fragment handles only —
+    /// never message text (DESIGN §12.10).
+    ///
+    /// Written atomically on graceful shutdown and every
+    /// [`Self::state_save_interval`], read once at start. A file that is
+    /// missing, unreadable, or written by another format version is ignored
+    /// with a log line and the proxy starts with nothing remembered. One
+    /// path per process: two proxies writing one file overwrite each other.
+    pub state_path: String,
+    /// How often the state file is rewritten while serving, so a crash loses
+    /// at most this much. `0s` writes only on graceful shutdown.
+    #[serde(with = "humantime_serde")]
+    pub state_save_interval: Duration,
+    /// Whether the state file is read at start. On by default; it does
+    /// nothing unless [`Self::state_path`] is set. The rollback: `false`
+    /// starts every process with nothing remembered, as before the file
+    /// existed, and ignores what the file holds. The file is still written.
+    pub state_load: bool,
     pub upstreams: Vec<Upstream>,
     pub default_upstream: String,
     pub allow_insecure_upstream: bool,
@@ -516,6 +676,37 @@ pub struct ProxyConfig {
     pub providers: BTreeMap<String, ProviderOverrides>,
 }
 
+/// The tools `proxy.tools_defer` keeps in the prompt unless configured
+/// otherwise: the file, shell and planning tools coding agents call every
+/// turn, as Claude Code, opencode and Codex spell them, and Claude Code's own
+/// `ToolSearch`, which loads tools nothing else can reach.
+pub const DEFAULT_TOOLS_DEFER_KEEP: [&str; 16] = [
+    "bash",
+    "read",
+    "write",
+    "edit",
+    "multiedit",
+    "apply_patch",
+    "glob",
+    "grep",
+    "ls",
+    "task",
+    "todowrite",
+    "todoread",
+    "webfetch",
+    "notebookedit",
+    "skill",
+    "toolsearch",
+];
+
+/// What `proxy.output_shaping` asks for unless configured otherwise: shorter
+/// prose, and nothing taken from the work itself. It names what to leave out
+/// rather than a length, so code, commands and tool calls are not squeezed.
+pub const DEFAULT_OUTPUT_SHAPING_TEXT: &str = "Keep answers concise. Do not restate the \
+     question, repeat what a tool returned, or summarise work already shown; \
+     state the result and anything the user must act on. Code, commands and \
+     tool calls are as long as they need to be.";
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         ProxyConfig {
@@ -524,6 +715,8 @@ impl Default for ProxyConfig {
             min_tokens: 512,
             compress_timeout: Duration::from_secs(2),
             max_body_bytes: 64 * 1024 * 1024,
+            guard_thinking: GuardMode::Observe,
+            guard_upstream_body: GuardMode::Observe,
             upstream_connect_timeout: Duration::from_secs(10),
             upstream_read_timeout: Duration::from_secs(600),
             upstream_reconnect_interval: Duration::from_secs(300),
@@ -537,6 +730,15 @@ impl Default for ProxyConfig {
             retrieve_replay: false,
             reasoning_elide_models: Vec::new(),
             tools_compact: false,
+            tools_defer: false,
+            tools_defer_min_tools: 12,
+            tools_defer_keep: DEFAULT_TOOLS_DEFER_KEEP
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            output_shaping: false,
+            output_shaping_holdout_pct: 50,
+            output_shaping_text: DEFAULT_OUTPUT_SHAPING_TEXT.to_string(),
             cold_recompact: ColdRecompact::Off,
             cold_recompact_margin: Duration::from_secs(60),
             superseded_reads: false,
@@ -550,10 +752,16 @@ impl Default for ProxyConfig {
             cache_keep_warm_max_pings: 11,
             cache_keep_warm_background_pings: 4,
             cache_keep_warm_learned_stop: true,
+            cache_keep_warm_background_prior: false,
+            cache_keep_warm_one_hour: false,
+            cache_keep_warm_one_hour_delay: Duration::from_secs(55 * 60),
             cache_keep_warm_max_conversations: 1_024,
             retrieve_execution: RetrieveExecution::Server,
             retrieve_max_rounds: 3,
             retrieve_max_tokens_per_request: 16_384,
+            retrieve_attach_siblings: false,
+            elision_gate: ElisionGate::Fixed,
+            net_cost_gate: kompressor_engine::gate::NetCostModel::default(),
             keep_inline_max_percent: 40,
             stream_buffer_bytes: 256 * 1024,
             stream_buffer_timeout: Duration::ZERO,
@@ -568,6 +776,10 @@ impl Default for ProxyConfig {
             // Off: an age rule is a guess, and guessing cold is the expensive
             // mistake. The observed-zero-cache-read signal needs no config.
             prefix_cache_ttl: Duration::ZERO,
+            // Off: a file on disk is a deployment's decision to make.
+            state_path: String::new(),
+            state_save_interval: Duration::from_secs(60),
+            state_load: true,
             upstreams: Vec::new(),
             default_upstream: String::new(),
             allow_insecure_upstream: false,

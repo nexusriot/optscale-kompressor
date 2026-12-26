@@ -40,6 +40,9 @@ pub struct KeepWarm {
     /// how many messages it carried. What [`Self::arm`] checks a timer
     /// against; see [`Self::overtaken`].
     latest: Mutex<HashMap<u64, (Instant, usize)>>,
+    /// How each conversation's background waits have ended, for
+    /// `proxy.cache_keep_warm_background_prior`. Empty while that is off.
+    pub(super) priors: Mutex<super::prior::Priors>,
 }
 
 /// How many conversations' latest requests are remembered, and for how long.
@@ -88,6 +91,18 @@ pub(crate) struct Schedule {
     pub(crate) odds: Option<Odds>,
 }
 
+impl Schedule {
+    /// When a wait that started at `cached_at` has outlasted this schedule:
+    /// one interval after its last ping, when another would have been due.
+    /// A client back by then found its cache alive. See `Prior`.
+    pub(crate) fn covers_until(&self, cached_at: Instant) -> Instant {
+        cached_at
+            + self
+                .interval
+                .saturating_mul(self.max_pings.saturating_add(1))
+    }
+}
+
 impl KeepWarm {
     /// Stop pinging `conversation`. Called as the client's next request in it
     /// arrives, before that request is sent, with that request's message count
@@ -108,6 +123,7 @@ impl KeepWarm {
             return;
         };
         let now = Instant::now();
+        self.score_pending(conversation, messages, now);
         self.returned(conversation, messages, now);
         self.arrived(conversation, messages, now);
         if armed

@@ -79,6 +79,7 @@ pub(super) async fn buffered_response(
             .ok()
             .and_then(|body| body.get("stop_reason")?.as_str().map(str::to_string));
     }
+    recorder.round_usage = relayed.round_usage;
     recorder.finish(
         Some(relayed.status.as_u16()),
         relayed.rounds,
@@ -126,7 +127,10 @@ pub(super) async fn stream_response(
     // A family we do not walk has no turn to intercept, so its stream skips the
     // machine entirely and is piped through. Buffering it to look for a tool
     // call we could not have injected would hold every token back until the
-    // provider finished the answer.
+    // provider finished the answer. Bedrock's event-stream frames take the
+    // same road: the retrieve tool is never offered on them, and usage is in
+    // binary frames this proxy does not decode.
+    let family = family.filter(|_| !is_aws_event_stream(upstream.headers()));
     let Some(family) = family else {
         // Piped as it was sent, so the length it was sent with still holds,
         // and a client that sizes a download or keeps the connection by it
@@ -167,6 +171,7 @@ pub(super) async fn stream_response(
         let mut outcome = relay.run(upstream, tx).await;
         recorder.stop_reason = outcome.stop_reason.clone();
         recorder.exchange = outcome.exchange.take();
+        recorder.round_usage = std::mem::take(&mut outcome.round_usage);
         // A stream the client walked out on still gets a row, and the row says
         // so. Without the note it is a healthy 200 carrying usage for tokens
         // that reached nobody, which is worse than no row at all: it is a row
@@ -225,6 +230,15 @@ pub(super) fn is_event_stream(headers: &HeaderMap, asked_for_stream: bool) -> bo
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")),
         None => asked_for_stream,
     }
+}
+
+/// Whether the response is AWS's binary event-stream framing
+/// (`application/vnd.amazon.eventstream`), as Bedrock's streaming actions send.
+pub(super) fn is_aws_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("vnd.amazon.eventstream"))
 }
 
 /// Say when the provider refused a request, at a level the default log keeps.

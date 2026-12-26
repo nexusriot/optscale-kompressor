@@ -391,6 +391,35 @@ fn dense_grep_windows_cover_the_fragment_once() {
 }
 
 #[test]
+fn dense_json_grep_windows_cover_each_element_once() {
+    let items = vec!["match"; 100_000];
+    let fragment = serde_json::to_string(&items).unwrap();
+    let range = RetrieveRange::Grep {
+        pattern: "match".into(),
+        context: usize::MAX,
+    };
+    let got = slice(&fragment, Some(&range), fragment.len());
+    assert_eq!(
+        got.content.unwrap(),
+        vec![r#""match""#; items.len()].join("\n")
+    );
+
+    let range = RetrieveRange::Grep {
+        pattern: "hit".into(),
+        context: 1,
+    };
+    let got = slice(
+        r#"[0,1,"hit",3,"hit",5,6,7,8,"hit",10]"#,
+        Some(&range),
+        1000,
+    );
+    assert_eq!(
+        got.content.unwrap(),
+        "1\n\"hit\"\n3\n\"hit\"\n5\n8\n\"hit\"\n10"
+    );
+}
+
+#[test]
 fn overlapping_matches_are_not_duplicated() {
     let got = slice(
         FRAGMENT,

@@ -12,7 +12,7 @@ use kompressor_engine::{EngineOptions, Mode};
 use kompressor_stats::events::Surface;
 
 use super::record::{discard_compression_stats, note_oversized_refusals};
-use super::{AppCore, CompressOutcome, Computed, RequestInfo, Retained, now_ms};
+use super::{AppCore, Attribution, CompressOutcome, Computed, RequestInfo, Retained, now_ms};
 use crate::auth::Identity;
 
 impl AppCore {
@@ -242,6 +242,31 @@ impl AppCore {
         options: &EngineOptions,
         surface: Surface,
     ) -> (String, CompressOutcome) {
+        self.compress_raw_attributed(
+            identity,
+            content,
+            forced,
+            request,
+            options,
+            surface,
+            &Attribution::default(),
+        )
+    }
+
+    /// [`compress_raw`](Self::compress_raw), with the row attributed to an
+    /// agent tool and conversation, or — with `attribution.shadow` — a dry
+    /// run that retains nothing and returns the input unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compress_raw_attributed(
+        &self,
+        identity: &Identity,
+        content: &str,
+        forced: Option<ForcedType>,
+        request: &RequestInfo<'_>,
+        options: &EngineOptions,
+        surface: Surface,
+        attribution: &Attribution<'_>,
+    ) -> (String, CompressOutcome) {
         let started = Instant::now();
         let time_ms = now_ms();
         let mut refs = options.collector();
@@ -289,12 +314,46 @@ impl AppCore {
             }
         }
 
+        if let Some(limit) = attribution.inline_limit_bytes
+            && content.len() > limit
+        {
+            stats.tokens_in = stats.tokens_out;
+            stats.ratio = 1.0;
+        }
         note_oversized_refusals(&mut stats, &refs, request.request_id);
+        if attribution.shadow {
+            // Nothing is retained, so nothing is published: the row says what
+            // the engine would have removed, and the caller gets its input.
+            self.record_compression_attributed(
+                identity,
+                &stats,
+                request,
+                surface,
+                time_ms,
+                engine_ms,
+                attribution,
+            );
+            return (
+                content.to_string(),
+                CompressOutcome {
+                    stats,
+                    mode: options.mode,
+                },
+            );
+        }
         let retained = self.retain_fragments(identity, &refs, request.request_id, options);
         if !retained && options.mode == Mode::Recoverable {
             discard_compression_stats(&mut stats);
         }
-        self.record_compression(identity, &stats, request, surface, time_ms, engine_ms);
+        self.record_compression_attributed(
+            identity,
+            &stats,
+            request,
+            surface,
+            time_ms,
+            engine_ms,
+            attribution,
+        );
 
         let out = if !retained && options.mode == Mode::Recoverable {
             content.to_string()

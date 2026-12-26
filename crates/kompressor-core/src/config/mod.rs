@@ -11,6 +11,7 @@
 //! environment keeps working unchanged.
 
 mod env;
+mod hooks;
 mod load;
 mod maintenance;
 mod mcp;
@@ -18,6 +19,7 @@ mod policy;
 mod providers;
 mod proxy;
 mod redact;
+pub use redact::diagnostic_url;
 mod server;
 mod storage;
 mod upstream;
@@ -29,18 +31,21 @@ use kompressor_engine::EngineOptions;
 use serde::{Deserialize, Serialize};
 
 pub use env::{EnvEffect, EnvOverride};
+pub use hooks::{CursorHooksConfig, CursorMcpHooksConfig, CursorShellHooksConfig, HooksConfig};
 pub use load::{merge_toml, overlay_dir, overlay_files};
 pub use maintenance::{MaintenanceConfig, S3Config};
 pub use mcp::{McpConfig, McpServerConfig};
 pub use policy::{
-    CacheTtl, ColdRecompact, FrozenPrefix, InterceptConfig, PromptCacheKey, PromptCacheRetention,
-    RetrieveExecution, RetrieveTool, ToolsOrder,
+    CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, GuardMode, InterceptConfig, PromptCacheKey,
+    PromptCacheRetention, RetrieveExecution, RetrieveTool, ToolsOrder,
 };
 pub use providers::{PROVIDERS, ProviderOverrides};
-pub use proxy::ProxyConfig;
+pub use proxy::{DEFAULT_OUTPUT_SHAPING_TEXT, DEFAULT_TOOLS_DEFER_KEEP, ProxyConfig};
 pub use server::{ApiKey, AuthConfig, AuthMode, LogConfig, ServerConfig};
 pub use storage::{RefsBackend, RefsConfig, RetrieveConfig, StatsFileConfig};
-pub use upstream::{SubscriptionUpstream, Upstream};
+pub use upstream::{AwsSigV4, SubscriptionUpstream, Upstream};
+
+pub use crate::network::NetworkConfig;
 
 fn default_listen() -> String {
     "127.0.0.1:8817".to_string()
@@ -59,6 +64,12 @@ pub struct Config {
     pub proxy: ProxyConfig,
     pub log: LogConfig,
     pub maintenance: MaintenanceConfig,
+    /// Hook mode: agents that call this binary from their own hook points
+    /// instead of sending traffic through the proxy. Cursor is the one.
+    pub hooks: HooksConfig,
+    /// How outbound connections leave the machine: directly, or through a
+    /// SOCKS5 proxy. See [`crate::network`].
+    pub network: NetworkConfig,
     /// Environment overrides that named a value this build does not know, for
     /// the settings where carrying on regardless is not safe. Reported by
     /// [`Config::validate`]; never read from or written to a file.

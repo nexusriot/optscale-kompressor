@@ -6,7 +6,7 @@ use kompressor_stats::events::{
     Event, OptimizationEvent, ProtectedRefEvent, RetrievalEvent, Surface,
 };
 
-use super::{AppCore, RequestInfo, now_ms};
+use super::{AppCore, Attribution, RequestInfo, now_ms};
 use crate::auth::Identity;
 use crate::retrieve::Retrieved;
 
@@ -19,6 +19,28 @@ impl AppCore {
         surface: Surface,
         time_ms: i64,
         engine_ms: f64,
+    ) {
+        self.record_compression_attributed(
+            identity,
+            stats,
+            request,
+            surface,
+            time_ms,
+            engine_ms,
+            &Attribution::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_compression_attributed(
+        &self,
+        identity: &Identity,
+        stats: &CompressStats,
+        request: &RequestInfo<'_>,
+        surface: Surface,
+        time_ms: i64,
+        engine_ms: f64,
+        attribution: &Attribution<'_>,
     ) {
         if !self.stats.is_enabled() {
             return;
@@ -60,6 +82,9 @@ impl AppCore {
             );
         }
         event.outcome = Some(outcome.as_str().to_string());
+        event.tool = attribution.tool.map(str::to_string);
+        event.conversation = attribution.conversation.map(str::to_string);
+        event.shadow = attribution.shadow;
         self.stats.send(Event::Optimization(event));
 
         if !stats.protected_refs.is_empty() {

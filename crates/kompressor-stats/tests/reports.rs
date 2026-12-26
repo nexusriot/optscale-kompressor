@@ -259,6 +259,7 @@ fn request(time_ms: i64, id: &str, route: &Route) -> ProxyRequestEvent {
         total_ms: None,
         error: None,
         keep_warm: false,
+        output_shaping: None,
     }
 }
 
@@ -499,6 +500,8 @@ fn observation(step: &Step, here: &Turn<'_>, idle: i64) -> PrefixObservation {
         stale_read_bytes: if lapsed { text / 8 } else { 0 },
         superseded_read_bytes: if lapsed { text / 12 } else { 0 },
         quiet_read_bytes: if lapsed { text / 10 } else { 0 },
+        tools_proxy_deferred: 0,
+        tools_proxy_deferred_bytes: 0,
     }
 }
 

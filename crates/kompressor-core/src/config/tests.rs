@@ -193,11 +193,11 @@ fn an_unreadable_provider_override_changes_nothing() {
             "1".into(),
         ),
         (
-            "KOMPRESSOR__PROXY__PROVIDERS__GEMINI__CACHE_TTL".into(),
+            "KOMPRESSOR__PROXY__PROVIDERS__MISTRAL__CACHE_TTL".into(),
             "1h".into(),
         ),
     ]);
-    assert!(!config.proxy.providers.contains_key("gemini"));
+    assert!(!config.proxy.providers.contains_key("mistral"));
     let anthropic = config
         .for_provider("anthropic")
         .unwrap_or_else(|| config.clone());
@@ -540,6 +540,7 @@ fn an_unreadable_refs_backend_in_the_environment_stops_the_server() {
     assert_eq!(env("memory").refs.backend, RefsBackend::Memory);
     assert_eq!(env("Memory").refs.backend, RefsBackend::Memory);
     assert_eq!(env("sqlite").refs.backend, RefsBackend::Sqlite);
+    assert_eq!(env("redis").refs.backend, RefsBackend::Redis);
     assert!(env("sqlite").validate().is_ok());
     let error = env("ephemeral").validate().unwrap_err().to_string();
     assert!(
@@ -919,4 +920,281 @@ fn a_typo_in_an_overlay_is_refused_and_names_the_overlay() {
     .unwrap();
     let error = Config::load(Some(&base)).unwrap_err().to_string();
     assert!(error.contains("50-setup.toml"), "{error}");
+}
+
+#[test]
+fn the_stability_guards_observe_by_default_and_are_set_from_the_environment() {
+    let mut config = Config::default();
+    assert_eq!(config.proxy.guard_thinking, GuardMode::Observe);
+    assert_eq!(config.proxy.guard_upstream_body, GuardMode::Observe);
+    assert_eq!(config.engine.max_compress_bytes, 0, "no payload bound");
+    config.apply_env(&[
+        ("KOMPRESSOR__PROXY__GUARD_THINKING".into(), "enforce".into()),
+        (
+            "KOMPRESSOR__PROXY__GUARD_UPSTREAM_BODY".into(),
+            "OFF".into(),
+        ),
+        (
+            "KOMPRESSOR__ENGINE__MAX_COMPRESS_BYTES".into(),
+            "1048576".into(),
+        ),
+    ]);
+    assert_eq!(config.proxy.guard_thinking, GuardMode::Enforce);
+    assert_eq!(config.proxy.guard_upstream_body, GuardMode::Off);
+    assert_eq!(config.engine.max_compress_bytes, 1_048_576);
+    // A typo leaves the guard as it was.
+    config.apply_env(&[("KOMPRESSOR__PROXY__GUARD_THINKING".into(), "strict".into())]);
+    assert_eq!(config.proxy.guard_thinking, GuardMode::Enforce);
+
+    let parsed: Config = toml::from_str(
+        "[proxy]\nguard_thinking = \"enforce\"\nguard_upstream_body = \"off\"\n\
+         [engine]\nmax_compress_bytes = 2048\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.proxy.guard_thinking, GuardMode::Enforce);
+    assert_eq!(parsed.proxy.guard_upstream_body, GuardMode::Off);
+    assert_eq!(parsed.engine.max_compress_bytes, 2048);
+    assert!(toml::from_str::<Config>("[proxy]\nguard_thinking = \"strict\"\n").is_err());
+}
+
+#[test]
+fn output_shaping_is_off_by_default_and_its_holdout_cannot_fall_below_thirty() {
+    let mut config = Config::default();
+    assert!(!config.proxy.output_shaping);
+    assert_eq!(config.proxy.output_shaping_holdout_pct, 50);
+    assert_eq!(
+        config.proxy.output_shaping_text,
+        DEFAULT_OUTPUT_SHAPING_TEXT
+    );
+    config.validate().expect("the defaults are valid");
+    config.apply_env(&[
+        ("KOMPRESSOR__PROXY__OUTPUT_SHAPING".into(), "true".into()),
+        (
+            "KOMPRESSOR__PROXY__OUTPUT_SHAPING_HOLDOUT_PCT".into(),
+            "35".into(),
+        ),
+        (
+            "KOMPRESSOR__PROXY__OUTPUT_SHAPING_TEXT".into(),
+            "Be brief.".into(),
+        ),
+    ]);
+    assert!(config.proxy.output_shaping);
+    assert_eq!(config.proxy.output_shaping_holdout_pct, 35);
+    assert_eq!(config.proxy.output_shaping_text, "Be brief.");
+    config.validate().expect("35% is enough");
+    for pct in [0u8, 10, 29, 101, 255] {
+        config.proxy.output_shaping_holdout_pct = pct;
+        assert!(config.validate().is_err(), "{pct}");
+    }
+    config.proxy.output_shaping_holdout_pct = 30;
+    config.validate().expect("30% is the floor");
+    config.proxy.output_shaping_text = "  ".into();
+    assert!(config.validate().is_err(), "an empty instruction");
+    let parsed: Config = toml::from_str(
+        "[proxy]\noutput_shaping = true\noutput_shaping_holdout_pct = 40\n\
+         output_shaping_text = \"Short answers.\"\n",
+    )
+    .expect("parses");
+    assert!(parsed.proxy.output_shaping);
+    assert_eq!(parsed.proxy.output_shaping_holdout_pct, 40);
+    assert_eq!(parsed.proxy.output_shaping_text, "Short answers.");
+}
+
+#[test]
+fn engine_borrows_from_headroom_are_reachable_from_the_environment() {
+    let mut config = Config::default();
+    assert!(config.engine.enable_runtime_frame_collapse);
+    assert!(config.engine.keep_test_totals);
+    assert!(!config.engine.enable_json_csv);
+    assert_eq!(config.engine.protect_tool_error_chars, 2_000);
+    config.apply_env(&[
+        (
+            "KOMPRESSOR__ENGINE__ENABLE_RUNTIME_FRAME_COLLAPSE".into(),
+            "false".into(),
+        ),
+        (
+            "KOMPRESSOR__ENGINE__KEEP_TEST_TOTALS".into(),
+            "false".into(),
+        ),
+        ("KOMPRESSOR__ENGINE__ENABLE_JSON_CSV".into(), "true".into()),
+        (
+            "KOMPRESSOR__ENGINE__PROTECT_TOOL_ERROR_CHARS".into(),
+            "0".into(),
+        ),
+    ]);
+    assert!(!config.engine.enable_runtime_frame_collapse);
+    assert!(!config.engine.keep_test_totals);
+    assert!(config.engine.enable_json_csv);
+    assert_eq!(config.engine.protect_tool_error_chars, 0);
+}
+
+#[test]
+fn the_retrieval_economics_settings_default_off_and_are_reachable() {
+    let mut config = Config::default();
+    assert!(!config.proxy.retrieve_attach_siblings);
+    assert_eq!(config.proxy.elision_gate, ElisionGate::Fixed);
+    assert_eq!(config.proxy.net_cost_gate.fetch_probability, 0.30);
+    config.apply_env(&[
+        (
+            "KOMPRESSOR__PROXY__RETRIEVE_ATTACH_SIBLINGS".into(),
+            "true".into(),
+        ),
+        ("KOMPRESSOR__PROXY__ELISION_GATE".into(), "net_cost".into()),
+        (
+            "KOMPRESSOR__PROXY__NET_COST_GATE__EXPECTED_READS".into(),
+            "25".into(),
+        ),
+        (
+            "KOMPRESSOR__PROXY__NET_COST_GATE__FETCH_PROBABILITY".into(),
+            "0.2".into(),
+        ),
+    ]);
+    assert!(config.proxy.retrieve_attach_siblings);
+    assert_eq!(config.proxy.elision_gate, ElisionGate::NetCost);
+    assert_eq!(config.proxy.net_cost_gate.expected_reads, 25.0);
+    assert_eq!(config.proxy.net_cost_gate.fetch_probability, 0.2);
+    // A typo leaves the gate as it was.
+    config.apply_env(&[("KOMPRESSOR__PROXY__ELISION_GATE".into(), "netcost".into())]);
+    assert_eq!(config.proxy.elision_gate, ElisionGate::NetCost);
+
+    let parsed: Config = toml::from_str(
+        "[proxy]\nelision_gate = \"net_cost\"\n\
+         [proxy.net_cost_gate]\nexpected_reads = 4\n\
+         [[proxy.net_cost_gate.fetch_table]]\nkind = \"log\"\nbelow_saved_chars = 4000\np = 0.3\n\
+         [proxy.providers.openai]\nelision_gate = \"fixed\"\n",
+    )
+    .expect("parses");
+    assert_eq!(parsed.proxy.elision_gate, ElisionGate::NetCost);
+    assert_eq!(parsed.proxy.net_cost_gate.expected_reads, 4.0);
+    assert_eq!(parsed.proxy.net_cost_gate.fetch_table[0].kind, "log");
+    let openai = parsed.for_provider("openai").expect("scoped");
+    assert_eq!(openai.proxy.elision_gate, ElisionGate::Fixed);
+    assert!(parsed.validate().is_ok());
+
+    let mut broken = parsed.clone();
+    broken.proxy.net_cost_gate.fetch_probability = 2.0;
+    assert!(
+        broken.validate().is_err(),
+        "a probability above one is refused"
+    );
+}
+
+#[test]
+fn the_background_prior_and_the_hour_ping_are_off_and_reachable_from_the_environment() {
+    let mut config = Config::default();
+    assert!(!config.proxy.cache_keep_warm_background_prior);
+    assert!(!config.proxy.cache_keep_warm_one_hour);
+    assert_eq!(
+        config.proxy.cache_keep_warm_one_hour_delay,
+        Duration::from_secs(3_300)
+    );
+    config.apply_env(&[
+        (
+            "KOMPRESSOR__PROXY__CACHE_KEEP_WARM_BACKGROUND_PRIOR".into(),
+            "true".into(),
+        ),
+        (
+            "KOMPRESSOR__PROXY__CACHE_KEEP_WARM_ONE_HOUR".into(),
+            "true".into(),
+        ),
+        (
+            "KOMPRESSOR__PROXY__CACHE_KEEP_WARM_ONE_HOUR_DELAY".into(),
+            "50m".into(),
+        ),
+    ]);
+    assert!(config.proxy.cache_keep_warm_background_prior);
+    assert!(config.proxy.cache_keep_warm_one_hour);
+    assert_eq!(
+        config.proxy.cache_keep_warm_one_hour_delay,
+        Duration::from_secs(3_000)
+    );
+    config.apply_env(&[(
+        "KOMPRESSOR__PROXY__CACHE_KEEP_WARM_ONE_HOUR_DELAY".into(),
+        "soon".into(),
+    )]);
+    assert_eq!(
+        config.proxy.cache_keep_warm_one_hour_delay,
+        Duration::from_secs(3_000),
+        "an unreadable delay leaves the last one standing"
+    );
+    let parsed: Config = toml::from_str(
+        "[proxy]\ncache_keep_warm_one_hour = true\ncache_keep_warm_one_hour_delay = \"58m\"\n",
+    )
+    .expect("parses");
+    assert!(parsed.proxy.cache_keep_warm_one_hour);
+    assert_eq!(
+        parsed.proxy.cache_keep_warm_one_hour_delay,
+        Duration::from_secs(58 * 60)
+    );
+}
+
+#[test]
+fn a_one_hour_ping_delay_the_entry_would_not_survive_is_rejected() {
+    for delay in [Duration::ZERO, Duration::from_secs(3_600)] {
+        let mut config = Config::default();
+        config.proxy.cache_keep_warm_one_hour_delay = delay;
+        assert!(config.validate().is_err(), "{delay:?}");
+    }
+    let mut config = Config::default();
+    config.proxy.cache_keep_warm_one_hour_delay = Duration::from_secs(3_599);
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn password_only_redis_credentials_are_redacted() {
+    let mut config = Config::default();
+    config.refs.redis_url = "redis://secret-password@cache/0".into();
+    assert!(!config.redacted_toml().contains("secret-password"));
+}
+
+#[test]
+fn a_redis_store_is_validated_at_load_and_its_password_redacted() {
+    let ok: Config = toml::from_str(
+        "[refs]\nbackend = \"redis\"\nredis_url = \"redis://app:s3cret@cache:6380/2\"\n",
+    )
+    .unwrap();
+    ok.validate().expect("a redis:// url is accepted");
+    let rendered = ok.redacted_toml();
+    assert!(!rendered.contains("s3cret"), "{rendered}");
+    assert!(rendered.contains("redis://app:<redacted>@cache:6380/2"));
+
+    for url in ["rediss://cache:6380", "http://cache", "redis://cache/x"] {
+        let mut bad = ok.clone();
+        bad.refs.redis_url = url.into();
+        let error = bad.validate().unwrap_err().to_string();
+        assert!(error.contains("refs.redis_url"), "{url}: {error}");
+    }
+    // Not read unless the backend is redis.
+    let mut sqlite = ok.clone();
+    sqlite.refs.backend = RefsBackend::Sqlite;
+    sqlite.refs.redis_url = "nonsense".into();
+    sqlite.validate().expect("ignored for sqlite");
+}
+
+#[test]
+fn endpoint_credentials_stay_out_of_config_and_validation_errors() {
+    let mut config = Config::default();
+    let endpoint = "https://secret-user:secret-password@example.org/path?token=secret-key";
+    config.maintenance.s3.endpoint = endpoint.into();
+    config.proxy.upstreams.push(Upstream {
+        name: "example".into(),
+        base_url: endpoint.into(),
+        subscription: Some(SubscriptionUpstream {
+            base_url: endpoint.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let rendered = config.redacted_toml();
+    assert!(!rendered.contains("secret-"));
+    assert_eq!(rendered.matches("https://example.org/path").count(), 3);
+    assert_eq!(config.proxy.upstreams[0].base_url, endpoint);
+    config.proxy.upstreams[0].base_url = "http://secret-user@example.org".into();
+    assert!(
+        !config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("secret-user")
+    );
 }

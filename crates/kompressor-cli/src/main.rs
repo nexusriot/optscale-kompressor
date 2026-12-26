@@ -16,10 +16,12 @@ mod backup;
 mod bench;
 mod compress;
 mod db;
+mod doctor;
 mod error;
 mod explain;
 mod fdlimit;
 mod highlight;
+mod hook;
 mod input;
 mod report;
 mod restore;
@@ -33,7 +35,8 @@ use clap::Parser;
 use kompressor_core::Config;
 
 use crate::args::{
-    BenchAction, ClaudeModeArg, Cli, Command, DbCmd, McpCmd, SetupAction, SetupCmd, StatsReport,
+    BenchAction, BenchCmd, ClaudeModeArg, Cli, Command, DbCmd, HookCmd, HookInstallAgent,
+    HookScopeAgent, HookStatusAgent, McpCmd, SetupAction, SetupCmd, StatsReport,
 };
 use crate::error::{CliError, CliResult};
 
@@ -41,7 +44,7 @@ fn main() {
     let cli = Cli::parse();
     if let Err(error) = run(cli) {
         // The agent's own failure is not ours to announce.
-        if !matches!(error, CliError::AgentExit(_)) {
+        if !matches!(error, CliError::AgentExit(_) | CliError::Quiet(_)) {
             eprintln!("kompressor: {error}");
         }
         std::process::exit(error.code());
@@ -84,6 +87,7 @@ fn run(cli: Cli) -> CliResult {
                     StatsReport::Summary => stats::Report::Summary,
                     StatsReport::Histogram { bucket } => stats::Report::Histogram { bucket },
                     StatsReport::ByType => stats::Report::ByType,
+                    StatsReport::ByTool => stats::Report::ByTool,
                     StatsReport::ByProvider => stats::Report::ByProvider,
                     StatsReport::Retrievals => stats::Report::Retrievals,
                     StatsReport::Request { id } => stats::Report::Request { id },
@@ -109,42 +113,9 @@ fn run(cli: Cli) -> CliResult {
                 json,
             })
         }
-        Command::Bench(args) => match args.action {
-            BenchAction::Replay {
-                corpus,
-                mode,
-                save,
-                compare,
-                check_determinism,
-                json,
-                config,
-            } => bench::replay_corpus(bench::ReplayArgs {
-                corpus,
-                mode,
-                config,
-                save,
-                compare,
-                check_determinism,
-                json,
-            }),
-            BenchAction::Extract {
-                from,
-                out,
-                min_bytes,
-                exclude,
-                task,
-                max_control_ratio,
-                json,
-            } => bench::extract_corpus(bench::ExtractArgs {
-                from,
-                out,
-                min_bytes,
-                exclude,
-                task,
-                max_control_ratio,
-                json,
-            }),
-        },
+        Command::Bench(args) => run_bench(args),
+        Command::Hook(command) => run_hook(command),
+        Command::Doctor(args) => doctor::run(args.config.as_deref(), args.json),
         Command::Wrap(args) => wrap::wrap(wrap::WrapArgs {
             agent: args.agent,
             args: args.args,
@@ -246,6 +217,93 @@ fn run(cli: Cli) -> CliResult {
             );
             Ok(())
         }
+    }
+}
+
+/// `kompressor bench`: one arm per action, no logic of its own.
+fn run_bench(args: BenchCmd) -> CliResult {
+    match args.action {
+        BenchAction::Replay {
+            corpus,
+            mode,
+            save,
+            compare,
+            check_determinism,
+            json,
+            config,
+        } => bench::replay_corpus(bench::ReplayArgs {
+            corpus,
+            mode,
+            config,
+            save,
+            compare,
+            check_determinism,
+            json,
+        }),
+        BenchAction::Extract {
+            from,
+            out,
+            min_bytes,
+            exclude,
+            task,
+            max_control_ratio,
+            json,
+        } => bench::extract_corpus(bench::ExtractArgs {
+            from,
+            out,
+            min_bytes,
+            exclude,
+            task,
+            max_control_ratio,
+            json,
+        }),
+        BenchAction::Price {
+            conversations,
+            config,
+            fixed_chars,
+            outside_tokens,
+            json,
+        } => bench::price_corpus(bench::PriceArgs {
+            conversations,
+            config,
+            fixed_chars,
+            outside_tokens,
+            json,
+        }),
+    }
+}
+
+/// `kompressor hook`: one arm per action, no logic of its own.
+fn run_hook(command: HookCmd) -> CliResult {
+    match command {
+        HookCmd::Cursor(args) => hook::run_cursor(hook::CursorArgs {
+            config: args.config,
+            shadow: args.shadow,
+        }),
+        HookCmd::Emit(args) => hook::run_emit(hook::EmitArgs {
+            file: args.file,
+            status: args.status,
+            config: args.config,
+            request: args.request,
+            conversation: args.conversation,
+            model: args.model,
+        }),
+        HookCmd::Install {
+            agent: HookInstallAgent::Cursor(args),
+        } => hook::install::install(hook::install::InstallArgs {
+            project: args.project,
+            print: args.print,
+            shadow: args.shadow,
+            force: args.force,
+            allow_list: args.allow_list,
+            config: args.config,
+        }),
+        HookCmd::Uninstall {
+            agent: HookScopeAgent::Cursor { project },
+        } => hook::install::uninstall(project),
+        HookCmd::Status {
+            agent: HookStatusAgent::Cursor { project, config },
+        } => hook::install::status(project, config.as_deref()),
     }
 }
 

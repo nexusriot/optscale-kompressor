@@ -993,3 +993,20 @@ fn a_conversation_still_in_use_keeps_its_identity_when_the_table_turns_over() {
         "the first of the others was evicted long ago"
     );
 }
+
+#[test]
+fn a_compressed_turn_is_remembered_for_the_rest_of_the_conversation() {
+    let tracker = PrefixTracker::new(Duration::ZERO);
+    // Nothing filed yet: nothing to mark.
+    tracker.record_compressed(1);
+    assert!(!tracker.was_compressed(1));
+    tracker.record(1, Some(0), None, 0);
+    assert!(!tracker.was_compressed(1));
+    tracker.record_compressed(1);
+    assert!(tracker.was_compressed(1));
+    // Later turns, with usage and without, keep it.
+    tracker.record(1, Some(9_000), None, 0);
+    tracker.record(1, None, None, 0);
+    assert!(tracker.was_compressed(1));
+    assert!(!tracker.was_compressed(2));
+}

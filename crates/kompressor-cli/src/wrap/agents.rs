@@ -142,6 +142,12 @@ pub(crate) enum Wiring {
     /// configured by hand, so the wrap prints what to paste and holds the proxy
     /// up until Ctrl-C. `where_` names the settings page, because an
     /// instruction that does not say where to type it is not an instruction.
+    ///
+    /// No entry uses it since the Cursor editor moved to hook mode — its
+    /// base-URL override is called from Cursor's servers and never reaches a
+    /// local proxy. Cline and Continue, which do call a local URL, use it.
+    /// For a manual entry the names in [`Agent::env`] are labels printed
+    /// beside each URL, never variables that are set.
     Manual { where_: &'static str },
     /// This proxy cannot compress the tool, and an entry that says so is worth
     /// more than no entry at all.
@@ -151,6 +157,11 @@ pub(crate) enum Wiring {
     /// a variable that either does nothing or breaks it — the silent failure
     /// this catalogue exists to avoid, reached by the helpful road.
     Unsupported { why: &'static str },
+    /// The tool is not pointed at the proxy at all: it is handed hooks that
+    /// call this binary, and no proxy is started. `flag` is how one session is
+    /// handed them — Cursor's `--plugin-dir` — so nothing the user owns is
+    /// written. See [`hooks`](super::hooks) and docs/design/CURSOR.md.
+    Hooks { flag: &'static str },
 }
 
 /// How an agent is offered the retrieval tools for the length of a session.
@@ -216,57 +227,50 @@ pub(crate) struct Agent {
 pub(crate) const AGENTS: &[Agent] = &[
     Agent {
         name: "cursor-agent",
+        // Also found as `agent`: the installer puts both on PATH and the
+        // build names itself `agent`.
         binary: "cursor-agent",
-        about: "Cursor Agent CLI — cannot be compressed (see below)",
+        about: "Cursor Agent CLI — hook mode: tool output compressed by Cursor's own hooks, no proxy",
         env: &[],
         providers: &[],
         fixed_env: &[],
         config: None,
         mcp: None,
-        // Measured against 2026.09.23-86fc751 by pointing `--endpoint` at a
-        // recording server: every call is Connect RPC carrying protobuf —
-        // `content-type: application/proto`, `connect-protocol-version: 1`,
-        // paths like `/aiserver.v1.ServerConfigService/GetServerConfig`. There
-        // is no JSON message array for a wire walker to find and no OpenAI or
-        // Anthropic shape to route, so the engine has nothing to read. Pointed
-        // at the proxy for real, every path 404s and the agent stops with
-        // `Error: [unimplemented]`.
-        wiring: Wiring::Unsupported {
-            why: "cursor-agent talks to Cursor's own API over Connect RPC with protobuf \
-                  bodies, not the OpenAI or Anthropic JSON this proxy understands. There \
-                  is nothing in those requests the engine can read, so wrapping it would \
-                  route traffic through a proxy that cannot compress a byte of it — and \
-                  in fact cannot answer it at all: the paths 404 and the agent stops with \
-                  `[unimplemented]`. Cursor's *editor* can be pointed at this proxy when \
-                  it is using your own API key: `kompressor wrap cursor`.",
+        // The wire is Connect RPC with protobuf bodies to Cursor's own
+        // backend, and the prompt is assembled server-side: measured against
+        // 2026.09.23-86fc751, every path 404s at a proxy. What Cursor does
+        // offer is hooks, run with each tool result before the model sees it,
+        // and `--plugin-dir` to hand them to one session. Measured against
+        // 2026.09.26-dd393fe: docs/design/CURSOR.md, "Test results".
+        wiring: Wiring::Hooks {
+            flag: "--plugin-dir",
         },
-        note: None,
+        note: Some(
+            "No proxy runs: the session is started with --plugin-dir naming a directory of \
+             hooks that call kompressor, removed when it exits. MCP tool results are \
+             compressed; shell output only with [hooks.cursor.shell] enabled; built-in Read, \
+             Grep and Fetch output cannot be. For the editor: `kompressor hook install cursor`.",
+        ),
     },
     Agent {
         name: "cursor",
-        // Never executed: `Wiring::Manual` short-circuits before any launch.
-        // Named rather than left empty so `--list` and the error paths have
-        // something truthful to print.
+        // Never executed: `Unsupported` short-circuits before any launch.
         binary: "cursor",
-        about: "Cursor (GUI editor; base URL set by hand in Settings)",
-        // Rendered into the instructions, not exported: Cursor is not a child
-        // process of this command and never sees its environment.
-        env: &[("OPENAI_BASE_URL", Endpoint::V1)],
-        providers: &[Provider::OpenAi],
+        about: "Cursor (editor) — use `kompressor hook install cursor`; a base-URL override cannot reach a local proxy",
+        env: &[],
+        providers: &[],
         fixed_env: &[],
         config: None,
         mcp: None,
-        wiring: Wiring::Manual {
-            where_: "Settings \u{2192} Models \u{2192} OpenAI API Key \u{2192} Override OpenAI Base URL",
+        wiring: Wiring::Unsupported {
+            why: "Cursor's editor is compressed through its hooks, not this proxy: run \
+                  `kompressor hook install cursor`, then `kompressor hook status cursor`. \
+                  The OpenAI base-URL override in Settings is called from Cursor's servers, \
+                  not from the editor, so an address on this machine is never reached — which \
+                  is why no request ever arrived here that way. Exposing the proxy on a public \
+                  tunnel would put it, and your key, on the internet.",
         },
-        note: Some(
-            "REQUIRES your own OpenAI API key in Settings \u{2192} Models \u{2192} API Keys. \
-             On a Cursor subscription every request goes to Cursor's own servers over \
-             their protobuf API, which this proxy never sees and could not read if it \
-             did — verified 2026-09-25 against a live editor: with the key field empty \
-             and the override toggle off, no request reaches the proxy at all. Cursor \
-             also cannot send custom headers, so a session is attributed to no project.",
-        ),
+        note: None,
     },
     Agent {
         name: "claude",
@@ -346,6 +350,93 @@ pub(crate) const AGENTS: &[Agent] = &[
              global opencode.json and reloads the service; `kompressor unwrap opencode` \
              restores a file left behind. A provider whose baseURL you set yourself is left \
              alone and not compressed.",
+        ),
+    },
+    Agent {
+        name: "copilot",
+        binary: "copilot",
+        about: "GitHub Copilot CLI with your own provider key (BYOK: Anthropic by default)",
+        // Copilot CLI's bring-your-own-key mode reads a provider type, a base
+        // URL and a key. Anthropic takes the bare host; a user on an OpenAI key
+        // sets COPILOT_PROVIDER_TYPE=openai and wraps with
+        // `--env COPILOT_PROVIDER_BASE_URL=v1`, which the note says.
+        env: &[("COPILOT_PROVIDER_BASE_URL", Endpoint::Root)],
+        providers: &[Provider::Anthropic, Provider::OpenAi],
+        fixed_env: &[("COPILOT_PROVIDER_TYPE", "anthropic")],
+        config: None,
+        mcp: None,
+        wiring: Wiring::Launch,
+        note: Some(
+            "Only Copilot CLI's bring-your-own-key mode is reached: set \
+             COPILOT_PROVIDER_API_KEY (or ANTHROPIC_API_KEY). A session signed in with a \
+             Copilot subscription talks to GitHub's own API and is not compressed. For an \
+             OpenAI key: COPILOT_PROVIDER_TYPE=openai kompressor wrap copilot \
+             --env COPILOT_PROVIDER_BASE_URL=v1.",
+        ),
+    },
+    Agent {
+        name: "goose",
+        binary: "goose",
+        about: "Block's goose (Anthropic or OpenAI provider)",
+        // goose reads a host per provider and appends its own path:
+        // `OPENAI_BASE_PATH` defaults to `v1/chat/completions`, Anthropic's
+        // client appends `/v1/messages`. Both want the bare origin.
+        env: &[
+            ("ANTHROPIC_HOST", Endpoint::Root),
+            ("OPENAI_HOST", Endpoint::Root),
+        ],
+        providers: &[Provider::Anthropic, Provider::OpenAi],
+        fixed_env: &[],
+        config: None,
+        mcp: None,
+        wiring: Wiring::Launch,
+        note: Some(
+            "goose reads the provider from its own config (`goose configure`); the anthropic \
+             and openai providers are reached. A custom OPENAI_BASE_PATH must still end in \
+             v1/chat/completions or v1/responses for the request to be compressed.",
+        ),
+    },
+    Agent {
+        name: "cline",
+        binary: "cline",
+        about: "Cline (VS Code extension) — prints the base URLs to paste and holds the proxy up",
+        // Labels, not variables: a manual entry sets nothing.
+        env: &[
+            ("Anthropic Base URL", Endpoint::Root),
+            ("OpenAI Compatible Base URL", Endpoint::V1),
+        ],
+        providers: &[Provider::Anthropic, Provider::OpenAi],
+        fixed_env: &[],
+        config: None,
+        mcp: None,
+        wiring: Wiring::Manual {
+            where_: "Cline › settings (gear) › API Provider › “Use custom base URL”",
+        },
+        note: Some(
+            "Cline calls the provider from the VS Code extension host on this machine, so a \
+             local base URL is reached. Pick the Anthropic provider, or OpenAI Compatible, \
+             and paste the matching URL below.",
+        ),
+    },
+    Agent {
+        name: "continue",
+        binary: "cn",
+        about: "Continue (VS Code / JetBrains) — prints the apiBase to put in config.yaml",
+        env: &[
+            ("apiBase for provider: anthropic", Endpoint::Root),
+            ("apiBase for provider: openai", Endpoint::V1),
+        ],
+        providers: &[Provider::Anthropic, Provider::OpenAi],
+        fixed_env: &[],
+        config: None,
+        mcp: None,
+        wiring: Wiring::Manual {
+            where_: "~/.continue/config.yaml › models › each model › apiBase",
+        },
+        note: Some(
+            "Continue reads a per-model apiBase from ~/.continue/config.yaml; the file is not \
+             edited here. Add apiBase to each anthropic or openai model, reload the window, \
+             and remove it when you are done.",
         ),
     },
     Agent {

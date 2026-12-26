@@ -55,6 +55,8 @@ pub(crate) mod agents;
 
 pub(crate) mod configfile;
 
+pub(crate) mod hooks;
+
 pub(crate) mod mcp;
 
 pub(crate) mod opencode;
@@ -224,6 +226,22 @@ pub(crate) fn wrap(args: WrapArgs) -> CliResult {
             .map_err(|_| CliError::Usage(format!("unknown mode {mode:?}")))?;
     }
 
+    // An agent handed hooks needs no proxy, no port and no upstream: the
+    // branch leaves before any of them is resolved.
+    if let Some(agent) = agent
+        && let agents::Wiring::Hooks { flag } = agent.wiring
+    {
+        if args.attach || args.print || args.no_proxy || args.port.is_some() || !args.env.is_empty()
+        {
+            return Err(CliError::Usage(format!(
+                "{} runs no proxy, so --attach, --print, --no-proxy, --port and --env do not \
+                 apply. For the Cursor editor, use `kompressor hook install cursor`.",
+                agent.name
+            )));
+        }
+        return hooks::run(agent, flag, &args.args, config);
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -255,6 +273,14 @@ fn opencode_overlay(
 
 /// `--print`: the environment as `export` lines, for `eval $(...)`.
 fn print_env(agent: Option<&'static Agent>, env: &[(String, String)], lead: &[String]) {
+    // A manual entry's names are labels for a settings page, not
+    // variables: printing them as `export` lines would be a shell error.
+    if matches!(agent.map(|a| a.wiring), Some(agents::Wiring::Manual { .. })) {
+        for (label, value) in env {
+            println!("{label}: {value}");
+        }
+        return;
+    }
     for (name, value) in env {
         println!("export {name}={}", shell_quote(value));
     }
@@ -340,8 +366,18 @@ async fn obtain_proxy(
     }
 }
 
+/// The client that asks the local proxy whether it is up, and nothing else.
+/// `no_proxy`, so a shell with `ALL_PROXY=socks5h://…` set — a network whose
+/// way out is a SOCKS5 proxy — does not send a question about 127.0.0.1 to it.
+fn local_client() -> Result<reqwest::Client, CliError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| CliError::runtime("could not build the local client", e))
+}
+
 async fn run(args: WrapArgs, agent: Option<&'static Agent>, mut config: Config) -> CliResult {
-    let client = reqwest::Client::new();
+    let client = local_client()?;
     let paths = Paths::from_env();
     let preferred = resolve_port(&args, &config)?;
 

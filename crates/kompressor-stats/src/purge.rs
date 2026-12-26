@@ -212,8 +212,13 @@ pub fn purge(
                 "optimization_events",
                 "retrieval_events",
                 "protected_ref_events",
+                "retrieve_round_usage",
+                "elisions",
                 "request_context",
             ] {
+                if !crate::schema::has_table(&tx, table)? {
+                    continue;
+                }
                 let (filter, values) = filter(&scope, table);
                 let delete = || {
                     Ok(tx.execute(

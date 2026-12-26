@@ -11,13 +11,13 @@ use super::{PrefixTracker, REMEMBER};
 /// boilerplate two conversations may share before they are told apart. A
 /// conversation is recognised by what it OPENED with, so this never needs to
 /// reach the end of a long history.
-const IDENTITY_DEPTH: usize = 64;
+pub(super) const IDENTITY_DEPTH: usize = 64;
 
 /// What a conversation's opening prefix maps to.
 #[derive(Clone, Copy, Debug)]
-struct Identity {
-    id: u64,
-    at: Instant,
+pub(super) struct Identity {
+    pub(super) id: u64,
+    pub(super) at: Instant,
 }
 
 /// Conversation identities, learned rather than derived.
@@ -28,8 +28,8 @@ struct Identity {
 /// depth.
 #[derive(Debug, Default)]
 pub(super) struct Identities {
-    by_prefix: HashMap<(usize, u64), Identity>,
-    lengths: BTreeMap<usize, usize>,
+    pub(super) by_prefix: HashMap<(usize, u64), Identity>,
+    pub(super) lengths: BTreeMap<usize, usize>,
     /// The longest history each conversation has sent, as its identity
     /// chain. What [`PrefixTracker::identify`] checks a match against: a
     /// request that departs from it is another conversation that opened the
@@ -38,7 +38,7 @@ pub(super) struct Identities {
     /// How many conversations have been told apart by [`Self::reopening`];
     /// mixed into the identity each one gets, since its opening hash is
     /// already the identity of the conversation it opened like.
-    reopened: u64,
+    pub(super) reopened: u64,
 }
 
 /// How far from the end of a conversation's history a request may differ and

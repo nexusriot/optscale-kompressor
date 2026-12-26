@@ -121,3 +121,15 @@ fn the_table_of_latest_requests_is_bounded() {
     }
     assert!(keepwarm.latest.lock().unwrap().len() <= LATEST_KEPT);
 }
+
+#[test]
+fn a_background_schedule_covers_one_interval_past_its_last_ping() {
+    let t0 = Instant::now();
+    let schedule = Schedule {
+        interval: Duration::from_secs(270),
+        max_pings: 4,
+        kind: Some(WaitKind::Background),
+        odds: None,
+    };
+    assert_eq!(schedule.covers_until(t0), t0 + Duration::from_secs(1_350));
+}

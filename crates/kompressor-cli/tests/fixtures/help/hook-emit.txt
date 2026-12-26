@@ -1,0 +1,14 @@
+Print a captured command output compressed, delete it, exit with --status. The tail of a rewritten shell command
+
+Usage: kompressor hook emit [OPTIONS] --status <STATUS> <FILE>
+
+Arguments:
+  <FILE>  The captured output
+
+Options:
+      --status <STATUS>              The exit status of the command that produced it; this command exits with it on every path
+      --config <PATH>                
+      --request <REQUEST>            The agent's generation id, for the statistics row
+      --conversation <CONVERSATION>  The agent's conversation id, for the statistics row
+      --model <MODEL>                
+  -h, --help                         Print help

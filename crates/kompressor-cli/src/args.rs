@@ -34,6 +34,9 @@ pub(crate) enum Command {
     Bench(BenchCmd),
     /// Load a configuration, validate it, and print it with secrets removed.
     CheckConfig(CheckConfigCmd),
+    /// Check this setup: config, proxy listener, stores, agents, base-URL
+    /// variables. Exit 0 healthy, 1 warnings, 2 failures.
+    Doctor(DoctorCmd),
     /// Write every database to one .tar.gz, without stopping the service.
     Backup(BackupCmd),
     /// Put the databases in a backup back. The service must be stopped.
@@ -50,6 +53,9 @@ pub(crate) enum Command {
     Wrap(WrapCmd),
     /// Undo a `wrap --attach`, restoring the agent's settings file.
     Unwrap(UnwrapCmd),
+    /// Hook mode: compress an agent's tool output from the agent's own hooks.
+    #[command(subcommand)]
+    Hook(HookCmd),
     /// Configure the service and every installed agent to use it, durably.
     Setup(SetupCmd),
     /// Print the version and the compiled-in features.
@@ -176,6 +182,114 @@ pub(crate) struct SetupApply {
 pub(crate) enum ClaudeModeArg {
     Intercept,
     BaseUrl,
+}
+
+/// `kompressor hook`: the commands an agent's hooks run, and the ones that
+/// register them. See docs/CURSOR.md.
+#[derive(Subcommand)]
+pub(crate) enum HookCmd {
+    /// Answer one Cursor hook event: JSON on stdin, one JSON reply on stdout.
+    /// Always exits 0; any failure is the empty reply.
+    Cursor(HookCursorCmd),
+    /// Print a captured command output compressed, delete it, exit with
+    /// --status. The tail of a rewritten shell command.
+    Emit(HookEmitCmd),
+    /// Register the hooks and the retrieval server with an agent.
+    Install {
+        #[command(subcommand)]
+        agent: HookInstallAgent,
+    },
+    /// Remove exactly what `hook install` wrote.
+    Uninstall {
+        #[command(subcommand)]
+        agent: HookScopeAgent,
+    },
+    /// What is installed, what else answers the same events, whether the
+    /// store is reachable, and when a hook last ran.
+    Status {
+        #[command(subcommand)]
+        agent: HookStatusAgent,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct HookCursorCmd {
+    /// Configuration file. Installs and `wrap` pass an absolute one, so every
+    /// hook process opens the same store.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) config: Option<PathBuf>,
+    /// Measure only, whatever the configuration says.
+    #[arg(long)]
+    pub(crate) shadow: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct HookEmitCmd {
+    /// The captured output.
+    pub(crate) file: PathBuf,
+    /// The exit status of the command that produced it; this command exits
+    /// with it on every path.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) status: i32,
+    #[arg(long, value_name = "PATH")]
+    pub(crate) config: Option<PathBuf>,
+    // Cursor supplies these values. A leading dash must not turn one
+    // into a flag and prevent emit from printing the captured output.
+    /// The agent's generation id, for the statistics row.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) request: Option<String>,
+    /// The agent's conversation id, for the statistics row.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) conversation: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum HookInstallAgent {
+    /// Cursor, desktop and CLI: ~/.cursor/hooks.json and ~/.cursor/mcp.json.
+    Cursor(HookInstallCursorCmd),
+}
+
+#[derive(Args)]
+pub(crate) struct HookInstallCursorCmd {
+    /// Install into the current workspace's .cursor directory instead of ~/.cursor.
+    #[arg(long)]
+    pub(crate) project: bool,
+    /// Print the entries as JSON and write nothing (for the enterprise path).
+    #[arg(long)]
+    pub(crate) print: bool,
+    /// Measure only: record what would be removed, change nothing.
+    #[arg(long)]
+    pub(crate) shadow: bool,
+    /// Install beside another tool's preToolUse hook on Shell.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// Add Shell(kompressor) to the Cursor CLI's allow-list.
+    #[arg(long)]
+    pub(crate) allow_list: bool,
+    /// Configuration the hooks run under.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) config: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum HookScopeAgent {
+    Cursor {
+        /// The install in the current workspace's .cursor directory.
+        #[arg(long)]
+        project: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum HookStatusAgent {
+    Cursor {
+        #[arg(long)]
+        project: bool,
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -349,6 +463,8 @@ pub(crate) enum StatsReport {
     },
     /// Messages per detected content type.
     ByType,
+    /// Hook mode (Cursor): results per agent tool, removed and shadow-measured.
+    ByTool,
     /// Requests and savings per upstream mount, and the hosts it sent to.
     ByProvider,
     /// The retrieval side: hits, expiries, tokens put back.
@@ -447,6 +563,26 @@ pub(crate) enum BenchAction {
         #[arg(long)]
         json: bool,
     },
+    /// Price a conversation corpus under the fixed elision gate and the
+    /// net-cost one: removal value minus expected fetch cost, per provider.
+    Price {
+        /// Conversation corpus (`scripts/bench/extract-conversations.py`).
+        #[arg(long)]
+        conversations: PathBuf,
+        /// Configuration whose `[engine]` and `[proxy.net_cost_gate]` the
+        /// replay runs under.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// The fixed arm's `min_elision_saving_chars`.
+        #[arg(long, default_value_t = 4000)]
+        fixed_chars: usize,
+        /// Tokens billed outside the messages (system prompt, tool schemas),
+        /// which a corpus does not record and every fetch re-reads.
+        #[arg(long, default_value_t = 0)]
+        outside_tokens: u32,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -517,6 +653,18 @@ pub(crate) struct CheckConfigCmd {
     /// which is a working single-tenant deployment.
     #[arg(long)]
     pub(crate) config: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct DoctorCmd {
+    /// Configuration file, found the way every other command finds it when
+    /// omitted.
+    #[arg(long)]
+    pub(crate) config: Option<PathBuf>,
+    /// One JSON object: `{version, exit_code, checks: [{check, status,
+    /// detail, remedy}]}`.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// `--mode`, with the error naming what was accepted.

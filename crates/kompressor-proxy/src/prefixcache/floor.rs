@@ -70,6 +70,7 @@ impl PrefixTracker {
                 most_messages: 0,
                 rewritten: false,
                 opened_with: None,
+                compressed: false,
             },
         );
         observed

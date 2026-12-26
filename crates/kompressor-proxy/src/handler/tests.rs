@@ -284,6 +284,7 @@ fn identical_openings_do_not_share_prefix_state_across_tenants_or_models() {
             &body(model),
             provider,
             &HeaderMap::new(),
+            None,
         )
         .map(|found| found.fingerprint)
     };

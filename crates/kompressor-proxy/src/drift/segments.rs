@@ -249,6 +249,7 @@ impl Segments {
         // The conversation, and the instructions some families carry in it.
         let conversation_key = match family {
             ApiFamily::OpenAiResponses => "input",
+            ApiFamily::GeminiGenerateContent => "contents",
             _ => "messages",
         };
         let empty = Vec::new();
@@ -258,7 +259,12 @@ impl Segments {
             .unwrap_or(&empty);
 
         let mut system = Fnv::new();
-        for key in ["system", "instructions"] {
+        for key in [
+            "system",
+            "instructions",
+            "systemInstruction",
+            "system_instruction",
+        ] {
             if let Some(value) = body.get(key) {
                 hash_value(&mut system, value, false);
                 segments.system_bytes += size_of(value);
@@ -345,13 +351,19 @@ impl Segments {
     /// request, it was most of what observing one cost.
     pub(crate) fn scan_volatile(&mut self, body: &Value, family: ApiFamily) {
         let mut strings: Vec<&str> = Vec::new();
-        for key in ["system", "instructions"] {
+        for key in [
+            "system",
+            "instructions",
+            "systemInstruction",
+            "system_instruction",
+        ] {
             if let Some(value) = body.get(key) {
                 collect_strings(value, &mut strings);
             }
         }
         let conversation_key = match family {
             ApiFamily::OpenAiResponses => "input",
+            ApiFamily::GeminiGenerateContent => "contents",
             _ => "messages",
         };
         if let Some(items) = body.get(conversation_key).and_then(Value::as_array) {

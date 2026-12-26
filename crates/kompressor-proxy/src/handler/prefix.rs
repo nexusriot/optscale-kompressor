@@ -124,6 +124,7 @@ pub(super) fn prefix_identity(
     body: &Bytes,
     provider: &str,
     request_headers: &HeaderMap,
+    path_model: Option<&str>,
 ) -> Option<Identified> {
     // Identified with compression off too. The control arm of a comparison has
     // to be observed the way the treated arm is: without a conversation its
@@ -136,12 +137,8 @@ pub(super) fn prefix_identity(
     let walk = walker_for(family).walk(&value)?;
     let opening = conversation_opening(&walk.messages);
     let refs: Vec<&str> = opening.iter().map(String::as_str).collect();
-    let scope = [
-        identity.tenant.as_str(),
-        provider,
-        family.as_str(),
-        walk.model.as_deref().unwrap_or(""),
-    ];
+    let model = path_model.or(walk.model.as_deref()).unwrap_or("");
+    let scope = [identity.tenant.as_str(), provider, family.as_str(), model];
     let chain = prefixcache::identity_chain_in_scope(&refs, &scope);
     // Everything up to and including the first user message: enough to tell
     // conversations apart where their first ask differs, and — because a
@@ -165,10 +162,22 @@ pub(super) fn prefix_identity(
                 .collect()
         })
         .unwrap_or_default();
-    let messages = value
-        .get("messages")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    let mut incoming = crate::drift::Segments::sized(
+        &value,
+        body.len() as u64,
+        family,
+        request_headers,
+        state.drift.previous_messages(fingerprint),
+    );
+    // Drift already counts Responses input (including the string form)
+    // and Gemini contents. Anthropic replay uses raw message indices.
+    let messages = match family {
+        ApiFamily::OpenAiResponses | ApiFamily::GeminiGenerateContent => incoming.messages,
+        _ => value
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    };
     // Read before anything below touches the conversation's entry, and with
     // the message count `cold_turn` will ask `predicted_cold` about.
     let idle = state
@@ -180,13 +189,6 @@ pub(super) fn prefix_identity(
             continues,
             opened_with: state.prefixes.opened_with(fingerprint),
         });
-    let mut incoming = crate::drift::Segments::sized(
-        &value,
-        body.len() as u64,
-        family,
-        request_headers,
-        state.drift.previous_messages(fingerprint),
-    );
     // Only where it will be reported: the scan reads every byte of the
     // instructions and tool descriptions.
     if state.drift.opening_is_news(fingerprint, &incoming) {
@@ -213,12 +215,9 @@ pub(super) fn prefix_identity(
     // Recorded whatever the setting says, so that turning `frozen_prefix` on
     // mid-session finds a watermark describing what the client established
     // rather than whatever this turn happens to mark.
-    state.prefixes.floor_for(
-        fingerprint,
-        walk.frozen_message_count,
-        lineage,
-        walk.model.as_deref().unwrap_or(""),
-    );
+    state
+        .prefixes
+        .floor_for(fingerprint, walk.frozen_message_count, lineage, model);
     // Asked of the client's own messages: the anchors are in its numbering,
     // and its bytes are what the next turn will carry again.
     let replaying = replays(proxy, family);
@@ -322,6 +321,8 @@ pub(super) fn observe_prefix(
     observation.quiet_read_bytes = clamp(identified.reads.matured);
     observation.tools_compacted_bytes =
         u32::try_from(prepared.tools_compacted_bytes).unwrap_or(u32::MAX);
+    observation.tools_proxy_deferred = prepared.tools_deferred.tools;
+    observation.tools_proxy_deferred_bytes = prepared.tools_deferred.bytes;
     if let Some((kind, held)) = prepared.recompacted {
         observation.recompacted = Some(kind.as_str().to_string());
         observation.ledger_reads = u32::try_from(held).unwrap_or(u32::MAX);

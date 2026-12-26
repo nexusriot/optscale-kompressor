@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use super::Config;
 use super::policy::{
-    CacheTtl, ColdRecompact, FrozenPrefix, PromptCacheKey, PromptCacheRetention, RetrieveExecution,
-    RetrieveTool, ToolsOrder,
+    CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, GuardMode, PromptCacheKey,
+    PromptCacheRetention, RetrieveExecution, RetrieveTool, ToolsOrder,
 };
 use super::providers::PROVIDERS;
 use super::server::AuthMode;
@@ -110,6 +110,58 @@ impl Config {
                     apply(self, name, &|config| config.apply_structured(rest, value));
                 }
             }
+        }
+    }
+
+    /// `KOMPRESSOR__HOOKS__CURSOR__*`.
+    fn apply_hooks_field(&mut self, field: &str, value: &str) {
+        let Some(field) = field.strip_prefix("cursor__") else {
+            return;
+        };
+        let cursor = &mut self.hooks.cursor;
+        let list = |value: &str| -> Vec<String> {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        match field {
+            "enabled" => {
+                cursor.enabled = parse_bool_setting("hooks.cursor.enabled", value, cursor.enabled)
+            }
+            "shadow" => {
+                cursor.shadow = parse_bool_setting("hooks.cursor.shadow", value, cursor.shadow)
+            }
+            "deadline" => {
+                if let Some(d) = parse_duration(value) {
+                    cursor.deadline = d;
+                }
+            }
+            "mcp__enabled" => {
+                cursor.mcp.enabled =
+                    parse_bool_setting("hooks.cursor.mcp.enabled", value, cursor.mcp.enabled)
+            }
+            "mcp__skip_tools" => cursor.mcp.skip_tools = list(value),
+            "shell__enabled" => {
+                cursor.shell.enabled =
+                    parse_bool_setting("hooks.cursor.shell.enabled", value, cursor.shell.enabled)
+            }
+            "shell__only_when_approved" => {
+                cursor.shell.only_when_approved = parse_bool_setting(
+                    "hooks.cursor.shell.only_when_approved",
+                    value,
+                    cursor.shell.only_when_approved,
+                )
+            }
+            "shell__skip" => cursor.shell.skip = list(value),
+            "shell__max_capture_bytes" => {
+                if let Ok(bytes) = value.parse() {
+                    cursor.shell.max_capture_bytes = bytes;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -234,10 +286,24 @@ impl Config {
                 "backend" => match value.to_ascii_lowercase().as_str() {
                     "memory" => self.refs.backend = RefsBackend::Memory,
                     "sqlite" => self.refs.backend = RefsBackend::Sqlite,
+                    "redis" => self.refs.backend = RefsBackend::Redis,
                     _ => self.refused_env.push(format!(
-                        "refs.backend cannot be {value:?}: expected sqlite or memory"
+                        "refs.backend cannot be {value:?}: expected sqlite, memory or redis"
                     )),
                 },
+                "redis_url" => self.refs.redis_url = value.to_string(),
+                "redis_prefix" => self.refs.redis_prefix = value.to_string(),
+                "redis_timeout" => match parse_duration(value) {
+                    Some(timeout) => self.refs.redis_timeout = timeout,
+                    None => self.refused_env.push(format!(
+                        "refs.redis_timeout cannot be {value:?}: not a duration"
+                    )),
+                },
+                "redis_pool" => {
+                    if let Ok(pool) = value.parse() {
+                        self.refs.redis_pool = pool;
+                    }
+                }
                 "browse" => {
                     self.refs.browse = parse_bool_setting("refs.browse", value, self.refs.browse)
                 }
@@ -266,16 +332,11 @@ impl Config {
                 }
                 _ => {}
             },
-            "log" => match field {
-                "level" => self.log.level = value.to_string(),
-                "format" => self.log.format = value.to_string(),
-                "payloads" => {
-                    self.log.payloads = parse_bool_setting("log.payloads", value, self.log.payloads)
-                }
-                _ => {}
-            },
+            "log" => self.log.apply_env(field, value),
+            "network" => self.network.apply_env(field, value),
             "engine" => self.apply_engine_field(field, value),
             "proxy" => self.apply_proxy_field(field, value),
+            "hooks" => self.apply_hooks_field(field, value),
             _ => {}
         }
     }
@@ -349,6 +410,7 @@ impl Config {
             "ref_ttl_seconds" => num!(e.ref_ttl_seconds),
             "ref_max_lifetime_multiplier" => num!(e.ref_max_lifetime_multiplier),
             "max_ref_bytes" => num!(e.max_ref_bytes),
+            "max_compress_bytes" => num!(e.max_compress_bytes),
             "min_elision_saving_chars" => num!(e.min_elision_saving_chars),
             "search_max_files" => num!(e.search_max_files),
             "diff_max_files" => num!(e.diff_max_files),
@@ -368,6 +430,10 @@ impl Config {
             "enable_nested_routing" => flag!(e.enable_nested_routing),
             "enable_redraw_fold" => flag!(e.enable_redraw_fold),
             "enable_build_templates" => flag!(e.enable_build_templates),
+            "enable_runtime_frame_collapse" => flag!(e.enable_runtime_frame_collapse),
+            "keep_test_totals" => flag!(e.keep_test_totals),
+            "enable_json_csv" => flag!(e.enable_json_csv),
+            "protect_tool_error_chars" => num!(e.protect_tool_error_chars),
             "enable_gutter_aware_detection" => flag!(e.enable_gutter_aware_detection),
             "enable_lossy_key_factoring" => flag!(e.enable_lossy_key_factoring),
             "enable_stale_read" => flag!(e.enable_stale_read),
@@ -436,6 +502,15 @@ impl Config {
                 if let Ok(v) = value.parse() {
                     self.proxy.min_tokens = v;
                 }
+            }
+            // A typo leaves the guard as it was rather than turning it off.
+            "guard_thinking" => {
+                self.proxy.guard_thinking =
+                    GuardMode::parse(value).unwrap_or(self.proxy.guard_thinking);
+            }
+            "guard_upstream_body" => {
+                self.proxy.guard_upstream_body =
+                    GuardMode::parse(value).unwrap_or(self.proxy.guard_upstream_body);
             }
             "retrieve_max_rounds" => {
                 if let Ok(v) = value.parse() {
@@ -555,6 +630,33 @@ impl Config {
                 self.proxy.tools_compact =
                     parse_bool_setting("proxy.tools_compact", value, self.proxy.tools_compact);
             }
+            "tools_defer" => {
+                self.proxy.tools_defer =
+                    parse_bool_setting("proxy.tools_defer", value, self.proxy.tools_defer);
+            }
+            "tools_defer_min_tools" => {
+                if let Ok(v) = value.parse() {
+                    self.proxy.tools_defer_min_tools = v;
+                }
+            }
+            "tools_defer_keep" => {
+                self.proxy.tools_defer_keep = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "output_shaping" => {
+                self.proxy.output_shaping =
+                    parse_bool_setting("proxy.output_shaping", value, self.proxy.output_shaping);
+            }
+            "output_shaping_holdout_pct" => {
+                if let Ok(v) = value.parse() {
+                    self.proxy.output_shaping_holdout_pct = v;
+                }
+            }
+            "output_shaping_text" => self.proxy.output_shaping_text = value.to_string(),
             "sticky_beta" => {
                 self.proxy.sticky_beta =
                     parse_bool_setting("proxy.sticky_beta", value, self.proxy.sticky_beta);
@@ -598,9 +700,62 @@ impl Config {
                     self.proxy.cache_keep_warm_learned_stop,
                 );
             }
+            "cache_keep_warm_background_prior" => {
+                self.proxy.cache_keep_warm_background_prior = parse_bool_setting(
+                    "proxy.cache_keep_warm_background_prior",
+                    value,
+                    self.proxy.cache_keep_warm_background_prior,
+                );
+            }
+            "cache_keep_warm_one_hour" => {
+                self.proxy.cache_keep_warm_one_hour = parse_bool_setting(
+                    "proxy.cache_keep_warm_one_hour",
+                    value,
+                    self.proxy.cache_keep_warm_one_hour,
+                );
+            }
+            "cache_keep_warm_one_hour_delay" => match parse_duration(value) {
+                Some(delay) => self.proxy.cache_keep_warm_one_hour_delay = delay,
+                None => tracing::warn!(
+                    value,
+                    "KOMPRESSOR__PROXY__CACHE_KEEP_WARM_ONE_HOUR_DELAY is not a duration; ignored"
+                ),
+            },
             "cache_keep_warm_max_conversations" => {
                 if let Ok(v) = value.parse() {
                     self.proxy.cache_keep_warm_max_conversations = v;
+                }
+            }
+            "retrieve_attach_siblings" => {
+                self.proxy.retrieve_attach_siblings = parse_bool_setting(
+                    "proxy.retrieve_attach_siblings",
+                    value,
+                    self.proxy.retrieve_attach_siblings,
+                );
+            }
+            // Unrecognised values leave the gate standing: it decides what is
+            // elided, so a typo must not quietly change it.
+            "elision_gate" => match value.to_ascii_lowercase().replace('-', "_").as_str() {
+                "fixed" => self.proxy.elision_gate = ElisionGate::Fixed,
+                "net_cost" => self.proxy.elision_gate = ElisionGate::NetCost,
+                _ => tracing::warn!(
+                    value,
+                    "KOMPRESSOR__PROXY__ELISION_GATE is not fixed or net_cost; ignored"
+                ),
+            },
+            "net_cost_gate__expected_reads" => {
+                if let Ok(v) = value.parse() {
+                    self.proxy.net_cost_gate.expected_reads = v;
+                }
+            }
+            "net_cost_gate__output_cost_tokens" => {
+                if let Ok(v) = value.parse() {
+                    self.proxy.net_cost_gate.output_cost_tokens = v;
+                }
+            }
+            "net_cost_gate__fetch_probability" => {
+                if let Ok(v) = value.parse() {
+                    self.proxy.net_cost_gate.fetch_probability = v;
                 }
             }
             "enabled" => {
@@ -618,6 +773,19 @@ impl Config {
             "websocket_relay" => {
                 self.proxy.websocket_relay =
                     parse_bool_setting("proxy.websocket_relay", value, self.proxy.websocket_relay);
+            }
+            "state_path" => self.proxy.state_path = value.to_string(),
+            "state_save_interval" => match parse_duration(value) {
+                Some(interval) => self.proxy.state_save_interval = interval,
+                None => tracing::warn!(
+                    value,
+                    "proxy.state_save_interval is not a duration; keeping the configured value"
+                ),
+            },
+            // Reachable from the environment because it is the rollback.
+            "state_load" => {
+                self.proxy.state_load =
+                    parse_bool_setting("proxy.state_load", value, self.proxy.state_load);
             }
             provider if provider.starts_with("providers__") => {
                 self.apply_provider_override(provider, value);
@@ -652,7 +820,7 @@ impl Config {
 /// over a malformed override would turn a typo into an outage, which is the
 /// opposite trade from the one the proxy makes everywhere else. The fix is that
 /// it is now audible.
-fn parse_bool_setting(key: &str, value: &str, current: bool) -> bool {
+pub(super) fn parse_bool_setting(key: &str, value: &str, current: bool) -> bool {
     match parse_bool(value) {
         Some(parsed) => parsed,
         None => {

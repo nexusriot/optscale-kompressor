@@ -244,7 +244,9 @@ impl StatsReader {
                     model: model.clone(),
                     ..ToolModel::default()
                 });
-            entry.deferring_requests += u64::from(seen.tools_deferred > 0 || seen.tool_search);
+            entry.deferring_requests += u64::from(
+                seen.tools_deferred > 0 || seen.tool_search || seen.tools_proxy_deferred > 0,
+            );
             entry.load.add(&seen, tokens, cost);
         }
 

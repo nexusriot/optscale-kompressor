@@ -1,0 +1,9 @@
+What is installed, what else answers the same events, whether the store is reachable, and when a hook last ran
+
+Usage: kompressor hook status <COMMAND>
+
+Commands:
+  cursor  
+
+Options:
+  -h, --help  Print help

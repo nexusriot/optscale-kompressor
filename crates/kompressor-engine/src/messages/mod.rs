@@ -328,6 +328,11 @@ impl RequestOptions<'_> {
     }
 }
 
+/// The retrieve tool's name. An MCP client sees it prefixed with its server's
+/// name (`mcp__optscale_kompressor__optscale_kompressor_retrieve`), so a tool
+/// result is matched on the suffix.
+pub const RETRIEVE_TOOL: &str = "optscale_kompressor_retrieve";
+
 #[cfg(test)]
 mod tests;
 
@@ -337,3 +342,7 @@ mod outcome_tests;
 
 #[cfg(test)]
 mod skip_reason_tests;
+
+/// The net-cost gate's pins, and what is never compressed whatever its size.
+#[cfg(test)]
+mod gate_tests;

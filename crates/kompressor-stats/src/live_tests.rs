@@ -93,6 +93,7 @@ fn proxied(time_ms: i64, tenant: &str, id: &str, status: Option<u16>, total_ms: 
         total_ms: Some(total_ms),
         error: status.is_none().then(|| "connect refused".to_string()),
         keep_warm: false,
+        output_shaping: None,
     })
 }
 

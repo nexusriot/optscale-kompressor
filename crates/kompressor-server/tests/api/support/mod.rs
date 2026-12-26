@@ -349,6 +349,7 @@ pub(crate) fn proxied_turn(
         total_ms: (!keep_warm).then_some(900.0),
         error: None,
         keep_warm,
+        output_shaping: None,
     })
 }
 

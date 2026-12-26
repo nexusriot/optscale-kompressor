@@ -90,6 +90,12 @@ pub fn crush_json(
     // harness that stamps a frame.
     let (preamble, body) = split_harness_preamble(content);
     let parsed = parse(body)?;
+    let csv = if opts.enable_json_csv {
+        json_as_csv(&parsed)
+    } else {
+        None
+    };
+    let mark = refs.mark();
     let crushed = if opts.mode == Mode::Lossless {
         crush_lossless(parsed)
     } else {
@@ -114,9 +120,146 @@ pub fn crush_json(
             sampled
         }
     };
-    let out = serde_json::to_string(&crushed).ok()?;
-    let out = format!("{preamble}{out}");
+    let json = serde_json::to_string(&crushed)
+        .ok()
+        .map(|out| format!("{preamble}{out}"));
+    if let Some(csv) = csv {
+        let csv = format!("{preamble}{csv}");
+        let saves_enough = chars_len(&csv) * 100 <= chars_len(content) * (100 - CSV_MIN_SAVING_PCT);
+        let beats_json = json
+            .as_deref()
+            .is_none_or(|json| chars_len(&csv) < chars_len(json));
+        if saves_enough && beats_json {
+            // Lossless and self-describing, so nothing the JSON reading
+            // stashed is named by what ships.
+            refs.rollback(mark);
+            return Some(csv);
+        }
+    }
+    let out = json?;
     (chars_len(&out) < chars_len(content)).then_some(out)
+}
+
+// ---------------------------------------------------------------------------
+// typed header plus CSV
+// ---------------------------------------------------------------------------
+
+/// What opens the CSV form, and what [`crate::markers::has_envelope`] knows it
+/// by.
+pub const CSV_HEADER: &str = "[json array as csv; ";
+
+/// The CSV form is taken only when it saves at least this share of the
+/// payload: below it, a reader learning a second spelling of the same data is
+/// not worth the bytes. Headroom's threshold.
+const CSV_MIN_SAVING_PCT: usize = 15;
+
+/// A column's type, which is what makes the CSV form reversible: a `str`
+/// column's `12` is the string `"12"`, a `num` column's is the number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CsvType {
+    Num,
+    Str,
+    Bool,
+    /// Anything else, or a mix: each cell is the value's own JSON.
+    Json,
+}
+
+impl CsvType {
+    fn name(self) -> &'static str {
+        match self {
+            CsvType::Num => "num",
+            CsvType::Str => "str",
+            CsvType::Bool => "bool",
+            CsvType::Json => "json",
+        }
+    }
+
+    fn of(value: &Value) -> Option<CsvType> {
+        match value {
+            Value::Null => None,
+            Value::Number(_) => Some(CsvType::Num),
+            Value::String(_) => Some(CsvType::Str),
+            Value::Bool(_) => Some(CsvType::Bool),
+            Value::Array(_) | Value::Object(_) => Some(CsvType::Json),
+        }
+    }
+}
+
+/// One CSV field, quoted only when it has to be. An empty string is quoted, so
+/// an empty unquoted field can mean `null`.
+fn csv_field(text: &str) -> String {
+    let plain = !text.is_empty()
+        && !text.contains([',', '"', '\n', '\r'])
+        && !text.starts_with(char::is_whitespace)
+        && !text.ends_with(char::is_whitespace);
+    if plain {
+        text.to_string()
+    } else {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    }
+}
+
+/// A top-level array of objects sharing one key order, as a typed header line
+/// and one CSV record per object.
+///
+/// `[json array as csv; 3 rows] id:num,name:str,ok:bool` then the rows. Every
+/// value comes back exactly: numbers keep their source digits
+/// (`arbitrary_precision`), each column's type says how to read its cells, an
+/// empty unquoted cell is `null`, and the key order is the header's. `None`
+/// for anything that is not such an array.
+fn json_as_csv(value: &Value) -> Option<String> {
+    let items = value.as_array()?;
+    if items.len() < MIN_FACTOR_ITEMS {
+        return None;
+    }
+    let first = items[0].as_object()?;
+    let columns: Vec<&String> = first.keys().collect();
+    if columns.is_empty() {
+        return None;
+    }
+    let mut types: Vec<Option<CsvType>> = vec![None; columns.len()];
+    for item in items {
+        let map = item.as_object()?;
+        if map.len() != columns.len() || !map.keys().zip(&columns).all(|(a, b)| a == *b) {
+            return None;
+        }
+        for (slot, cell) in types.iter_mut().zip(map.values()) {
+            if let Some(kind) = CsvType::of(cell) {
+                *slot = match *slot {
+                    None => Some(kind),
+                    Some(known) if known == kind => Some(known),
+                    Some(_) => Some(CsvType::Json),
+                };
+            }
+        }
+    }
+    let types: Vec<CsvType> = types
+        .into_iter()
+        .map(|kind| kind.unwrap_or(CsvType::Str))
+        .collect();
+    let header: Vec<String> = columns
+        .iter()
+        .zip(&types)
+        .map(|(name, kind)| csv_field(&format!("{name}:{}", kind.name())))
+        .collect();
+    let mut out = format!("{CSV_HEADER}{} rows] {}", items.len(), header.join(","));
+    for item in items {
+        let map = item.as_object()?;
+        let cells: Vec<String> = map
+            .values()
+            .zip(&types)
+            .map(|(cell, kind)| match (cell, kind) {
+                (Value::Null, _) => String::new(),
+                (Value::String(text), CsvType::Str) => csv_field(text),
+                (Value::Number(number), CsvType::Num) => number.to_string(),
+                (Value::Bool(flag), CsvType::Bool) => flag.to_string(),
+                (other, _) => csv_field(&dumps(other)),
+            })
+            .collect();
+        out.push('\n');
+        out.push_str(&cells.join(","));
+    }
+    Some(out)
 }
 
 /// Parse `content` as one document, or as NDJSON read as a single array.
@@ -852,3 +995,7 @@ mod tests;
 #[cfg(test)]
 #[path = "crusher_lossy_factoring_tests.rs"]
 mod lossy_factoring_tests;
+
+#[cfg(test)]
+#[path = "crusher_csv_tests.rs"]
+mod csv_tests;

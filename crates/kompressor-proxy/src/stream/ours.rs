@@ -77,6 +77,9 @@ pub(super) fn close_gaps(family: ApiFamily, frame: &SseFrame, ours: &OurCalls) -
                 }
             }
         }
+        // Gemini's function calls are parts of a candidate's content and
+        // carry no number; Converse streams are never SSE.
+        ApiFamily::GeminiGenerateContent | ApiFamily::BedrockConverse => {}
     }
     moved.then(|| reframe(frame, &value))
 }
@@ -363,6 +366,9 @@ pub(super) fn scrub(family: ApiFamily, frame: &SseFrame, others_remain: bool) ->
             delta["stop_reason"] = Value::String("end_turn".to_string());
             Some(reframe(frame, &value))
         }
+        // No retrieve tool is offered on these families, so no call of ours
+        // can be in the stream.
+        ApiFamily::GeminiGenerateContent | ApiFamily::BedrockConverse => None,
     }
 }
 

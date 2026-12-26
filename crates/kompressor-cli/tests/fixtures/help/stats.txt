@@ -6,6 +6,7 @@ Commands:
   summary        Requests, tokens, and savings gross and net
   histogram      Savings over time
   by-type        Messages per detected content type
+  by-tool        Hook mode (Cursor): results per agent tool, removed and shadow-measured
   by-provider    Requests and savings per upstream mount, and the hosts it sent to
   retrievals     The retrieval side: hits, expiries, tokens put back
   request        One request's economy, compression and retrievals joined

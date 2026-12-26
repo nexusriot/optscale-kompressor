@@ -41,8 +41,9 @@ use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 
 use crate::backup;
-use crate::config::{Config, S3Config};
+use crate::config::{Config, NetworkConfig, S3Config};
 use crate::error::CoreError;
+use crate::network::send_failure;
 
 /// The largest archive sent as one `PutObject`. Above this it goes in parts:
 /// S3 takes 5 GiB in one, and a part is held in memory.
@@ -87,15 +88,14 @@ pub struct S3 {
 }
 
 impl S3 {
-    pub fn new(config: &S3Config) -> Result<S3, CoreError> {
+    pub fn new(config: &S3Config, network: &NetworkConfig) -> Result<S3, CoreError> {
         if let Some(problem) = config.problem() {
             return Err(CoreError::BadRequest(problem));
         }
-        let http = Client::builder()
+        let builder = Client::builder()
             .user_agent(concat!("kompressor/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|error| CoreError::ObjectStore(format!("http client: {error}")))?;
+            .connect_timeout(Duration::from_secs(15));
+        let http = network.blocking_client(builder)?;
         Ok(S3 {
             config: config.clone(),
             http,
@@ -494,7 +494,7 @@ impl S3 {
         let what = format!("{method} {}", key.unwrap_or("(bucket)"));
         let response = request
             .send()
-            .map_err(|error| CoreError::ObjectStore(format!("{what}: {}", error.without_url())))?;
+            .map_err(|error| CoreError::ObjectStore(format!("{what}: {}", send_failure(error))))?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -668,7 +668,7 @@ pub fn upload_archive(config: &Config, archive: &Path, name: &str) -> Result<Upl
             "{name:?} is not a name this writes archives under"
         )));
     }
-    let s3 = S3::new(&config.maintenance.s3)?;
+    let s3 = S3::new(&config.maintenance.s3, &config.network)?;
     let sha256 = upload_digest(archive)?;
     let bytes = s3.put_file(archive, name, &sha256)?;
     finish_upload(&s3, name, bytes, &sha256)
@@ -730,7 +730,7 @@ pub fn sync_newest(config: &Config) -> Result<Option<(String, Option<Uploaded>)>
     else {
         return Ok(None);
     };
-    let s3 = S3::new(&config.maintenance.s3)?;
+    let s3 = S3::new(&config.maintenance.s3, &config.network)?;
     // The archive PUT can succeed while the checksum PUT fails.
     let checksum = format!("{}.sha256", newest.name);
     let mut archive_bytes = None;

@@ -31,6 +31,7 @@ pub(super) fn observe_terminal(
         && !data.contains("stop")
         && !data.contains("response.")
         && !data.contains("finish_reason")
+        && !data.contains("finishReason")
     {
         return;
     }
@@ -74,6 +75,18 @@ pub(super) fn observe_terminal(
                 }
                 !chat.finished.is_empty() && chat.open.is_empty()
             }
+            // Gemini ends a candidate with a `finishReason` in its last chunk.
+            ApiFamily::GeminiGenerateContent => value
+                .as_ref()
+                .and_then(|v| v.get("candidates"))
+                .and_then(Value::as_array)
+                .is_some_and(|candidates| {
+                    candidates
+                        .iter()
+                        .any(|c| c.get("finishReason").is_some_and(|r| !r.is_null()))
+                }),
+            // Converse streams are AWS event-stream frames, never SSE.
+            ApiFamily::BedrockConverse => false,
         };
         if complete {
             *terminal = Some(true);
@@ -104,6 +117,15 @@ fn usage_pointer(family: ApiFamily, value: &Value) -> Option<&'static str> {
                 .map(|_| "/usage"),
             _ => None,
         },
+        // Cumulative on every chunk; the caller keeps the maximum.
+        ApiFamily::GeminiGenerateContent => value
+            .get("usageMetadata")
+            .filter(|usage| usage.is_object())
+            .map(|_| "/usageMetadata"),
+        ApiFamily::BedrockConverse => value
+            .get("usage")
+            .filter(|usage| usage.is_object())
+            .map(|_| "/usage"),
     }
 }
 

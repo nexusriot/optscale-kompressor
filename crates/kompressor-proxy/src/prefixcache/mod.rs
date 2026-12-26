@@ -36,7 +36,9 @@
 //! state.
 
 mod floor;
+mod gate;
 mod identity;
+mod persisted;
 mod pricing;
 mod record;
 mod retrieved;
@@ -49,11 +51,14 @@ use std::time::{Duration, Instant};
 use kompressor_engine::messages::PrefixCache;
 use kompressor_engine::refs::RefId;
 
+use self::gate::PinnedGate;
 use self::identity::Identities;
 use self::retrieved::Fetched;
 
 pub use identity::{fingerprint, identity_chain, identity_chain_in_scope, lineage_key};
+pub(crate) use persisted::{TrackerRecord, newest};
 pub use pricing::CachePrices;
+pub use retrieved::{RETRIEVED_CONVERSATIONS, RETRIEVED_PER_CONVERSATION};
 
 /// How many distinct prefixes to remember.
 ///
@@ -61,7 +66,7 @@ pub use pricing::CachePrices;
 /// is an optimisation, not a ledger: forgetting one costs a `Warm` answer,
 /// which is the safe one. Evicting the oldest keeps the working set of an
 /// active session while letting yesterday's fall out.
-const REMEMBER: usize = 4096;
+pub const REMEMBER: usize = 4096;
 
 /// What the last request on one prefix turned out to cost.
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +116,9 @@ struct Seen {
     /// cache once it had answered: what it read plus what it wrote. See
     /// [`PrefixTracker::opened_with`]. `None` until that answer arrives.
     opened_with: Option<u32>,
+    /// Whether a turn of this conversation has gone upstream compressed.
+    /// Sticky. What `Stage::AfterCompressed` asks; nothing decides on it.
+    compressed: bool,
 }
 
 /// Which conversation, under which model, last sent one history.
@@ -159,6 +167,14 @@ pub struct PrefixTracker {
     /// Client requests seen per conversation, so a fetch can be placed in time.
     /// Bounded like `retrieved`, and for the same reason.
     turns: Mutex<HashMap<u64, u64>>,
+    /// The whole billed prompt of each conversation's last answered request,
+    /// per upstream call. What the net-cost gate prices a retrieve round at.
+    /// Bounded like `retrieved`.
+    prompts: Mutex<HashMap<u64, u32>>,
+    /// The net-cost gate's pins, per conversation, with when each
+    /// conversation last pinned anything. Bounded like `retrieved`, and per
+    /// conversation by [`GATE_PINS_PER_CONVERSATION`].
+    gate_pins: Mutex<HashMap<u64, PinnedGate>>,
     /// Extra idle time per conversation, set only by
     /// [`PrefixTracker::age_for_test`]. Empty outside tests.
     aged: Mutex<HashMap<u64, Duration>>,
@@ -182,6 +198,8 @@ impl PrefixTracker {
             lineages: Mutex::new(HashMap::new()),
             retrieved: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
+            prompts: Mutex::new(HashMap::new()),
+            gate_pins: Mutex::new(HashMap::new()),
             aged: Mutex::new(HashMap::new()),
             ahead_ms: std::sync::atomic::AtomicU64::new(0),
             ttl,

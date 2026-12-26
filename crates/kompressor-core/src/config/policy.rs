@@ -228,6 +228,59 @@ pub enum FrozenPrefix {
     FirstSeen,
 }
 
+/// What decides whether a compression that leaves a handle is worth the fetch
+/// it invites. See `proxy.elision_gate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ElisionGate {
+    /// `engine.min_elision_saving_chars`, the same bar for every payload. The
+    /// shipped behaviour.
+    #[default]
+    Fixed,
+    /// `proxy.net_cost_gate`: the saving priced against what a retrieve round
+    /// costs on this conversation, decided once per message (§12.6).
+    NetCost,
+}
+
+/// What a stability guard does when the body going upstream fails its check.
+///
+/// Each guard compares the rewritten body with the one the client sent, after
+/// every rewrite and before it is sent, and trips only on a fault the rewrite
+/// introduced: a body the client already sent broken is the client's, and
+/// forwarding it as it came would not mend it. A trip is counted and logged in
+/// every mode but `off`. See `kompressor_proxy::guard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardMode {
+    /// The check is not run.
+    Off,
+    /// A trip is counted and logged and the rewritten body still goes out.
+    /// The shipped default, so a guard that is wrong cannot turn a request
+    /// the provider would have accepted into a fail-open.
+    #[default]
+    Observe,
+    /// A trip sends the client's original body instead, as any other
+    /// fail-open does.
+    Enforce,
+}
+
+impl GuardMode {
+    /// Whether the check runs at all.
+    pub fn checks(self) -> bool {
+        self != GuardMode::Off
+    }
+
+    /// Parse an environment value; anything else is `None`.
+    pub fn parse(value: &str) -> Option<GuardMode> {
+        match value.to_ascii_lowercase().as_str() {
+            "off" => Some(GuardMode::Off),
+            "observe" => Some(GuardMode::Observe),
+            "enforce" => Some(GuardMode::Enforce),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RetrieveExecution {

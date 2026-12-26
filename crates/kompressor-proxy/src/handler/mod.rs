@@ -38,7 +38,9 @@ use tracing::Instrument;
 use self::ingress::{matched_upstream, model_for_upstream, read_body, relay_websocket, request_id};
 use self::outbound::{outbound_request, server_side_retriever};
 use self::prepare::{ask_for_retention, prepare};
-use self::respond::{buffered_response, error_response, is_event_stream, stream_response};
+use self::respond::{
+    buffered_response, error_response, is_aws_event_stream, is_event_stream, stream_response,
+};
 
 pub(crate) use compress::{compress_with_deadline, compressible_tokens};
 pub(crate) use ingress::{resolve_identity, resolve_mode};
@@ -58,7 +60,9 @@ pub(crate) async fn handle(
 ) -> Response {
     let request_id = request_id(request.headers());
     let span = tracing::info_span!("proxy", request_id = %request_id);
-    run(state, request, request_id).instrument(span).await
+    // Tracked so the request can tell, once its body is decided, whether it
+    // gave up anywhere: what `Stage::AfterCompressed` counts.
+    crate::failopen::track(run(state, request, request_id).instrument(span)).await
 }
 
 async fn run(state: ProxyState, request: axum::extract::Request, request_id: String) -> Response {
@@ -148,6 +152,7 @@ async fn run(state: ProxyState, request: axum::extract::Request, request_id: Str
         body,
         &request_id,
         upstream.name.as_str(),
+        &route,
     )
     .await;
     // After every rewrite, so it rides on whatever goes out, compressed or
@@ -263,8 +268,13 @@ async fn send(
     // audio likewise, and anything past `max_body_bytes` -- a file download --
     // was a 502. `stream_response` already pipes such a family; it was only
     // reached for `text/event-stream`.
+    //
+    // AWS event-stream framing (Bedrock's streaming actions) is binary, never
+    // SSE, and is piped through as it arrives too.
     if family.is_none()
-        || (upstream.status().is_success() && is_event_stream(upstream.headers(), prepared.stream))
+        || (upstream.status().is_success()
+            && (is_aws_event_stream(upstream.headers())
+                || is_event_stream(upstream.headers(), prepared.stream)))
     {
         stream_response(
             state.clone(),
@@ -347,10 +357,18 @@ pub(crate) struct Prepared {
     ticket: u64,
     /// Bytes `proxy.tools_compact` took out of the tool definitions.
     tools_compacted_bytes: usize,
+    /// What `proxy.tools_defer` kept out of the rendered prompt.
+    tools_deferred: crate::tooldefer::Deferred,
     /// Bytes it would take out, where it is not applied.
     tools_compactable_bytes: usize,
     /// Bytes of earlier-turn reasoning taken out of the conversation.
     reasoning_elided_bytes: usize,
+    /// The conversation's arm of `proxy.output_shaping`, when it is in the
+    /// experiment.
+    output_shaping: Option<crate::outputshape::Arm>,
+    /// This body went upstream compressed: settled in `outbound_request`, once
+    /// it is known which bytes go out.
+    sent_compressed: bool,
     /// Where this request's retrieve exchange is filed, under
     /// `proxy.retrieve_replay`.
     replay_anchor: Option<crate::replay::Anchor>,
@@ -374,8 +392,11 @@ impl Prepared {
             reservation: None,
             ticket: 0,
             tools_compacted_bytes: 0,
+            tools_deferred: Default::default(),
             tools_compactable_bytes: 0,
             reasoning_elided_bytes: 0,
+            output_shaping: None,
+            sent_compressed: false,
             replay_anchor: None,
             replayed: Default::default(),
             body,

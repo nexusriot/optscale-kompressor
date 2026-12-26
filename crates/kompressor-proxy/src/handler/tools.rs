@@ -64,12 +64,14 @@ pub(super) fn passthrough_with_stable_tools(
     body: Bytes,
     stream: bool,
     model: Option<String>,
+    retrieve_allowed: bool,
 ) -> Prepared {
-    let wants_tool = offers_retrieve_tool(
-        proxy,
-        engine_mode,
-        tool::carries_handle(&String::from_utf8_lossy(&body)),
-    );
+    let wants_tool = retrieve_allowed
+        && offers_retrieve_tool(
+            proxy,
+            engine_mode,
+            tool::carries_handle(&String::from_utf8_lossy(&body)),
+        );
     if !wants_tool {
         return Prepared::passthrough(body, stream, model);
     }
@@ -103,8 +105,11 @@ pub(super) fn passthrough_with_stable_tools(
         reservation: None,
         ticket: 0,
         tools_compacted_bytes: 0,
+        tools_deferred: Default::default(),
         tools_compactable_bytes: 0,
         reasoning_elided_bytes: 0,
+        output_shaping: None,
+        sent_compressed: false,
         replay_anchor: None,
         replayed: Default::default(),
     }
@@ -178,6 +183,126 @@ pub(super) fn compact_tool_schemas(
     let saved = before.saturating_sub(size(tools));
     if let Ok(out) = serde_json::to_vec(value) {
         prepared.tools_compacted_bytes = saved;
+        prepared.body = Bytes::from(out);
+    }
+}
+
+/// Keep the tools a conversation does not use every turn out of the rendered
+/// prompt, under `proxy.tools_defer`. See [`crate::tooldefer`].
+///
+/// Asked of every Anthropic conversation, on or off, so the answer is on
+/// record from its first request. Applied only on the first-party API: the
+/// `anthropic` mount or a host of `api.anthropic.com`. Gateways, Bedrock and
+/// Vertex refuse the tool-search shape or gate it behind another beta.
+pub(super) fn defer_tool_schemas(
+    state: &ProxyState,
+    identified: &Identified,
+    provider: &str,
+    origin: &str,
+    prepared: &mut Prepared,
+) {
+    if identified.family != ApiFamily::AnthropicMessages {
+        return;
+    }
+    let config = state.core.config_for(Some(identified.family.provider()));
+    let proxy = &config.proxy;
+    if !state.defer_policies.compacting(
+        identified.fingerprint,
+        identified.messages,
+        proxy.tools_defer && first_party_anthropic(provider, origin),
+    ) {
+        return;
+    }
+    let mut parsed = None;
+    let value = match prepared.json.as_mut() {
+        Some(value) => value,
+        None => match serde_json::from_slice::<Value>(&prepared.body) {
+            Ok(value) => parsed.insert(value),
+            Err(_) => return,
+        },
+    };
+    let mut changed = false;
+    if let Some(Value::Array(tools)) = value.get_mut("tools")
+        && let Some(deferred) = crate::tooldefer::defer_tools(
+            tools,
+            &proxy.tools_defer_keep,
+            proxy.tools_defer_min_tools,
+        )
+    {
+        prepared.tools_deferred = deferred;
+        changed = true;
+    }
+    // On every request of a deferred conversation, deferred this time or not:
+    // a side request replaying the transcript with fewer tools is the case.
+    let repaired = crate::tooldefer::repair_history(value);
+    if repaired > 0 {
+        tracing::debug!(
+            repaired,
+            "replaced tool-search blocks this request cannot resolve"
+        );
+    }
+    if (changed || repaired > 0)
+        && let Ok(out) = serde_json::to_vec(value)
+    {
+        prepared.body = Bytes::from(out);
+    }
+}
+
+/// Whether a request goes to Anthropic's own API rather than a gateway or a
+/// cloud platform: the `anthropic` mount, or the host itself, and never a
+/// Google or AWS host whatever the mount is called.
+fn first_party_anthropic(provider: &str, origin: &str) -> bool {
+    let host = origin
+        .split("://")
+        .nth(1)
+        .unwrap_or(origin)
+        .split([':', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.ends_with("googleapis.com") || host.ends_with("amazonaws.com") {
+        return false;
+    }
+    provider == "anthropic" || host == "api.anthropic.com"
+}
+
+/// Append the output-shaping instruction to a treated conversation's system
+/// prompt, under `proxy.output_shaping`. See [`crate::outputshape`].
+///
+/// Asked of every conversation, on or off and in every family, for the
+/// reason `compact_tool_schemas` is: the answer is fixed by the first request.
+/// Where the text goes is the family's: see
+/// [`crate::outputshape::append_instruction_for`].
+pub(super) fn shape_output(state: &ProxyState, identified: &Identified, prepared: &mut Prepared) {
+    let proxy = &state
+        .core
+        .config_for(Some(identified.family.provider()))
+        .proxy;
+    let Some(decision) = state.output_shaping.decide(
+        identified.fingerprint,
+        identified.opening,
+        identified.messages,
+        proxy.output_shaping,
+        proxy.output_shaping_holdout_pct,
+        &proxy.output_shaping_text,
+    ) else {
+        return;
+    };
+    prepared.output_shaping = Some(decision.arm);
+    let Some(text) = decision.text else {
+        return;
+    };
+    let mut parsed = None;
+    let value = match prepared.json.as_mut() {
+        Some(value) => value,
+        None => match serde_json::from_slice::<Value>(&prepared.body) {
+            Ok(value) => parsed.insert(value),
+            Err(_) => return,
+        },
+    };
+    if crate::outputshape::append_instruction_for(value, identified.family, &text)
+        && let Ok(out) = serde_json::to_vec(value)
+    {
         prepared.body = Bytes::from(out);
     }
 }

@@ -1,0 +1,9 @@
+Remove exactly what `hook install` wrote
+
+Usage: kompressor hook uninstall <COMMAND>
+
+Commands:
+  cursor  
+
+Options:
+  -h, --help  Print help

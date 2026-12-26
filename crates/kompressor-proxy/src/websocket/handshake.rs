@@ -84,7 +84,7 @@ pub fn handshake_headers(
         "user-agent",
         "session_id",
     ];
-    const CREDENTIAL: [&str; 3] = ["authorization", "x-api-key", "api-key"];
+    use crate::headers::CREDENTIAL;
     let mut out: Vec<(HeaderName, HeaderValue)> = CARRIED
         .iter()
         .filter(|name| upstream.forward_auth || !CREDENTIAL.contains(name))

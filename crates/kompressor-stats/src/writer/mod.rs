@@ -34,8 +34,8 @@ use crate::events::Event;
 use crate::schema;
 
 use self::rows::{
-    insert_backup, insert_context, insert_maintenance, insert_optimization, insert_protected,
-    insert_proxy, insert_retrieval,
+    insert_backup, insert_context, insert_elisions, insert_maintenance, insert_optimization,
+    insert_process_start, insert_protected, insert_proxy, insert_retrieval, insert_retrieve_rounds,
 };
 use self::sink::SinkInner;
 
@@ -113,7 +113,7 @@ impl StatsWriter {
                         &e.request_id,
                         e.time_ms,
                         e.model.as_deref(),
-                        Some(e.mode.as_str()),
+                        Some(if e.shadow { "off" } else { e.mode.as_str() }),
                         e.context.as_ref(),
                     )?;
                     insert_optimization(&tx, e)?;
@@ -159,6 +159,13 @@ impl StatsWriter {
                          WHERE tenant = ?1 AND request_id = ?2",
                     )?
                     .execute(params![tenant, request_id])?;
+                    // Nothing it minted reached the model, so nothing it
+                    // minted can be fetched: left in, its handles would
+                    // lower every fetch probability.
+                    tx.prepare_cached(
+                        "DELETE FROM elisions WHERE tenant = ?1 AND request_id = ?2",
+                    )?
+                    .execute(params![tenant, request_id])?;
                 }
                 Event::Replayed {
                     tenant,
@@ -186,6 +193,9 @@ impl StatsWriter {
                 }
                 Event::Backup(e) => insert_backup(&tx, e)?,
                 Event::Maintenance(e) => insert_maintenance(&tx, e)?,
+                Event::ProcessStart(e) => insert_process_start(&tx, e)?,
+                Event::RetrieveRounds(e) => insert_retrieve_rounds(&tx, e)?,
+                Event::Elisions(e) => insert_elisions(&tx, e)?,
                 Event::StoreSample {
                     time_ms,
                     live_refs,

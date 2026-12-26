@@ -2,10 +2,11 @@
 
 use super::prefix::{cold_turn, observe_prefix, prefix_identity};
 use super::rewrite::{Request, rewrite};
-use super::tools::{compact_tool_schemas, pin_tool_order};
+use super::tools::{compact_tool_schemas, defer_tool_schemas, pin_tool_order, shape_output};
 use super::{Identified, Prepared};
 use crate::failopen::Stage;
 use crate::mode::ProxyMode;
+use crate::route::Route;
 use crate::{ProxyState, retention};
 use bytes::Bytes;
 use http::{HeaderMap, Method};
@@ -186,8 +187,27 @@ pub(super) async fn prepare(
     body: Bytes,
     request_id: &str,
     provider: &str,
+    route: &Route<'_>,
 ) -> Prepared {
-    let identified = prefix_identity(state, identity, family, &body, provider, request_headers);
+    let origin = route.origin();
+    // A Bedrock stream comes back as AWS event-stream frames, which the
+    // retrieve loop does not read: a call to the tool would reach a client
+    // that never declared it.
+    let retrieve_allowed = !(kompressor_wire::platform(&route.path)
+        == kompressor_wire::Platform::Bedrock
+        && kompressor_wire::streams_by_path(&route.path));
+    // Path-addressed models must participate in identity and pricing before
+    // the first cache or compression decision, including on a declined turn.
+    let path_model = family.and_then(|_| kompressor_wire::model_in_path(&route.path));
+    let identified = prefix_identity(
+        state,
+        identity,
+        family,
+        &body,
+        provider,
+        request_headers,
+        path_model.as_deref(),
+    );
     let fingerprint = identified.as_ref().map(|found| found.fingerprint);
     // Refcounted: kept to tell a body forwarded as it arrived from a rewrite.
     let original = body.clone();
@@ -203,13 +223,9 @@ pub(super) async fn prepare(
         .unzip();
     // Decided once, here: under `adaptive` the question itself moves the
     // conversation's state. Anthropic only; the TTL is its field.
+    let proxy = &state.core.config_for(family.map(ApiFamily::provider)).proxy;
     let long_ttl = family == Some(ApiFamily::AnthropicMessages)
-        && match state
-            .core
-            .config_for(family.map(ApiFamily::provider))
-            .proxy
-            .cache_ttl
-        {
+        && match proxy.cache_ttl {
             CacheTtl::Default => false,
             CacheTtl::OneHour => true,
             CacheTtl::Adaptive => identified
@@ -226,9 +242,11 @@ pub(super) async fn prepare(
             headers: request_headers,
             request_id,
             provider,
+            path_model: path_model.as_deref(),
             conversation: fingerprint,
             long_ttl,
             cold,
+            retrieve_allowed,
         },
         body,
     )
@@ -263,40 +281,25 @@ pub(super) async fn prepare(
     }
     // `proxy.sticky_beta`: decided here, so the observation below describes
     // the header that is sent.
-    let mut sent_headers = None;
-    if family == Some(ApiFamily::AnthropicMessages)
-        && state
-            .core
-            .config_for(family.map(ApiFamily::provider))
-            .proxy
-            .sticky_beta
-        && let Some(found) = identified.as_ref()
-    {
-        let mut betas = HeaderMap::new();
-        for value in request_headers.get_all("anthropic-beta") {
-            betas.append("anthropic-beta", value.clone());
-        }
-        if state.stabilizer.keep_betas(found.fingerprint, &mut betas) {
-            prepared.betas = betas.get("anthropic-beta").cloned();
-            sent_headers = Some(betas);
-        }
-    }
-    if let Some(identified) = identified.as_ref() {
-        splice_replay(identified, &mut prepared);
-    }
+    let sent_headers = sticky_betas(
+        state,
+        family,
+        identified.as_ref(),
+        request_headers,
+        &mut prepared,
+    );
     if let Some(identified) = identified.as_ref() {
         prepared.opening = Some(identified.opening);
-        // Asked of every conversation, on or off: the answer is fixed by the
-        // first request, and has to be on record before the setting changes.
-        compact_tool_schemas(state, identified, &mut prepared);
-        if state
-            .core
-            .config_for(family.map(ApiFamily::provider))
-            .proxy
-            .tools_order
-            == ToolsOrder::Pinned
-        {
-            pin_tool_order(state, identified, &mut prepared);
+        // The control still measures its prefix and honors cache settings,
+        // but must never inject hidden exchanges, instructions or tools.
+        if !mode.is_off() && method == Method::POST && super::ingress::is_json(request_headers) {
+            splice_replay(identified, &mut prepared);
+            compact_tool_schemas(state, identified, &mut prepared);
+            defer_tool_schemas(state, identified, provider, origin, &mut prepared);
+            shape_output(state, identified, &mut prepared);
+            if proxy.tools_order == ToolsOrder::Pinned {
+                pin_tool_order(state, identified, &mut prepared);
+            }
         }
         observe_prefix(
             state,
@@ -308,7 +311,44 @@ pub(super) async fn prepare(
             &mut prepared,
         );
     }
+    // The cloud platforms name the model and ask for a stream in the path,
+    // not the body.
+    prepared.stream |= kompressor_wire::streams_by_path(&route.path);
+    if path_model.is_some() {
+        prepared.model = path_model;
+    }
     prepared
+}
+
+/// Put back the `anthropic-beta` tokens this conversation's earlier requests
+/// carried, under `proxy.sticky_beta`. Returns the header as it will be sent,
+/// when that differs from the client's.
+fn sticky_betas(
+    state: &ProxyState,
+    family: Option<ApiFamily>,
+    identified: Option<&Identified>,
+    request_headers: &HeaderMap,
+    prepared: &mut Prepared,
+) -> Option<HeaderMap> {
+    if family != Some(ApiFamily::AnthropicMessages)
+        || !state
+            .core
+            .config_for(family.map(ApiFamily::provider))
+            .proxy
+            .sticky_beta
+    {
+        return None;
+    }
+    let found = identified?;
+    let mut betas = HeaderMap::new();
+    for value in request_headers.get_all("anthropic-beta") {
+        betas.append("anthropic-beta", value.clone());
+    }
+    if !state.stabilizer.keep_betas(found.fingerprint, &mut betas) {
+        return None;
+    }
+    prepared.betas = betas.get("anthropic-beta").cloned();
+    Some(betas)
 }
 
 /// Ask for one-hour cache entries on whatever `prepared` will send.

@@ -1,60 +1,43 @@
 use super::*;
 
 #[test]
-fn a_gui_tool_is_wired_by_hand_and_never_launched() {
+fn the_editor_points_at_hook_install_and_prints_no_loopback_url() {
+    // The base-URL override is called from Cursor's servers, so a URL on
+    // this machine is never reached (docs/design/CURSOR.md, "Bring-your-own-key"). An
+    // entry that printed one would send the user to paste something that
+    // cannot work.
     let cursor = Agent::find("cursor").expect("cursor is in the catalogue");
-    let Wiring::Manual { where_ } = cursor.wiring else {
-        panic!("cursor cannot be launched: it is an editor, not a CLI");
+    let Wiring::Unsupported { why } = cursor.wiring else {
+        panic!("the editor is not wrapped; it is installed into");
     };
-    assert!(
-        where_.contains("Base URL"),
-        "the instruction has to name the setting, got {where_:?}"
-    );
-    // The proxy must still be reachable for the endpoint the user pastes.
-    assert_eq!(cursor.providers, &[Provider::OpenAi]);
-    // …and the URL handed over is the one an OpenAI-style client wants:
-    // Cursor appends /chat/completions to it.
-    assert_eq!(cursor.env, &[("OPENAI_BASE_URL", Endpoint::V1)]);
-    // Both facts, because either alone misleads: the key is what makes it
-    // work, and the subscription is what most readers actually have.
-    let note = cursor.note.expect("the precondition must be stated");
-    assert!(
-        note.contains("own OpenAI API key"),
-        "the condition under which this works at all must be stated"
-    );
-    assert!(
-        note.contains("subscription"),
-        "and the case in which it cannot work, which is the common one"
-    );
+    assert!(why.contains("hook install cursor"));
+    assert!(!why.contains("127.0.0.1"));
+    assert!(cursor.env.is_empty() && cursor.providers.is_empty());
 }
 
 #[test]
-fn the_cursor_cli_is_listed_as_incompatible_rather_than_omitted() {
-    // Measured against 2026.09.23-86fc751: Connect RPC, protobuf bodies,
-    // `/aiserver.v1.*` paths. Leaving it out of the catalogue is worse than
-    // saying so — `wrap` would answer "unknown agent" and recommend
-    // `--env`, which points a tool at a proxy that 404s every request.
+fn the_cursor_cli_is_handed_hooks_and_no_proxy() {
+    // Connect RPC with protobuf bodies: no proxy could read it. Hooks see
+    // each tool result before the model does, and `--plugin-dir` hands
+    // them to one session.
     let cli = Agent::find("cursor-agent").expect("the CLI is in the catalogue");
-    let Wiring::Unsupported { why } = cli.wiring else {
-        panic!("cursor-agent speaks protobuf; it cannot be wrapped");
-    };
-    assert!(why.contains("protobuf"), "the reason has to be the reason");
-    assert!(
-        why.contains("wrap cursor"),
-        "and it has to point at the thing that does work"
+    assert_eq!(
+        cli.wiring,
+        Wiring::Hooks {
+            flag: "--plugin-dir"
+        }
     );
-    assert!(cli.env.is_empty(), "no variable would help");
-    assert!(cli.providers.is_empty(), "no upstream would help either");
+    assert!(cli.env.is_empty(), "no variable is set");
+    assert!(cli.providers.is_empty(), "no upstream is mounted");
+    assert!(!cli.about.contains("cannot be compressed"));
 }
 
 #[test]
 fn the_editor_and_the_cli_are_different_entries() {
-    // They are different products with different protocols, and conflating
-    // them is how a user ends up pasting a URL that cannot work.
     let editor = Agent::find("cursor").unwrap();
     let cli = Agent::find("cursor-agent").unwrap();
-    assert!(matches!(editor.wiring, Wiring::Manual { .. }));
-    assert!(matches!(cli.wiring, Wiring::Unsupported { .. }));
+    assert!(matches!(editor.wiring, Wiring::Unsupported { .. }));
+    assert!(matches!(cli.wiring, Wiring::Hooks { .. }));
 }
 
 #[test]
@@ -77,10 +60,15 @@ fn claude_is_told_to_keep_deferring_tool_schemas() {
 }
 
 #[test]
-fn only_claude_carries_a_fixed_variable() {
+fn only_claude_and_copilot_carry_a_fixed_variable() {
     // `fixed_env` is for a variable a tool needs *because* it is proxied,
-    // not a convenient place to set defaults. One entry needs one today.
-    for agent in AGENTS.iter().filter(|a| a.name != "claude") {
+    // not a convenient place to set defaults. Claude Code needs tool
+    // search kept on; Copilot CLI's BYOK base URL means nothing without a
+    // provider type beside it.
+    for agent in AGENTS
+        .iter()
+        .filter(|a| a.name != "claude" && a.name != "copilot")
+    {
         assert!(
             agent.fixed_env.is_empty(),
             "{} sets a fixed variable with no reason recorded",
@@ -117,10 +105,12 @@ fn an_unsupported_agent_is_never_handed_a_tool_server() {
     // side effect through this field: `Unsupported` short-circuits before
     // anything runs, so a registration written for one would be a file
     // written for a session that never happens.
-    for agent in AGENTS
-        .iter()
-        .filter(|a| matches!(a.wiring, Wiring::Unsupported { .. } | Wiring::Manual { .. }))
-    {
+    for agent in AGENTS.iter().filter(|a| {
+        matches!(
+            a.wiring,
+            Wiring::Unsupported { .. } | Wiring::Manual { .. } | Wiring::Hooks { .. }
+        )
+    }) {
         assert!(
             agent.mcp.is_none(),
             "{} is never launched, so it can carry no command-line offer",
@@ -134,7 +124,11 @@ fn every_other_agent_still_launches() {
     // The new enum defaults nothing: an entry that forgot to say how it is
     // wired would not compile, but one that said `Manual` by accident would
     // silently stop launching. This is the guard for the second.
-    for agent in AGENTS.iter().filter(|a| !a.name.starts_with("cursor")) {
+    const MANUAL: [&str; 2] = ["cline", "continue"];
+    for agent in AGENTS
+        .iter()
+        .filter(|a| !a.name.starts_with("cursor") && !MANUAL.contains(&a.name))
+    {
         assert_eq!(
             agent.wiring,
             Wiring::Launch,
@@ -181,10 +175,11 @@ fn every_catalogue_entry_declares_an_upstream_for_every_variable_it_sets() {
     //
     // An `Unsupported` entry is exempt and has to be: it mounts nothing on
     // purpose, because the whole claim it makes is that no mount would
-    // help. It is refused before a proxy is started at all.
+    // help. It is refused before a proxy is started at all. A `Hooks`
+    // entry starts no proxy either.
     for agent in AGENTS
         .iter()
-        .filter(|a| !matches!(a.wiring, Wiring::Unsupported { .. }))
+        .filter(|a| !matches!(a.wiring, Wiring::Unsupported { .. } | Wiring::Hooks { .. }))
     {
         assert!(
             !agent.providers.is_empty(),
@@ -193,10 +188,12 @@ fn every_catalogue_entry_declares_an_upstream_for_every_variable_it_sets() {
         );
         // A config-file agent sets no variable by design, so the count can
         // only be checked where variables are the mechanism.
+        // At most one variable per provider: Copilot CLI sets one URL and
+        // mounts both, because which provider it is depends on a type the
+        // user may switch.
         if agent.config.is_none() {
-            assert_eq!(
-                agent.env.len(),
-                agent.providers.len(),
+            assert!(
+                !agent.env.is_empty() && agent.env.len() <= agent.providers.len(),
                 "{}: every base URL needs a provider behind it",
                 agent.name
             );
@@ -216,7 +213,11 @@ fn every_catalogue_entry_is_wired_to_the_proxy_somehow() {
     // The invariant is about entries that *claim* to route traffic.
     for agent in AGENTS {
         match agent.wiring {
-            Wiring::Manual { .. } | Wiring::Unsupported { .. } => continue,
+            // `Hooks` routes nothing through the proxy: the agent calls
+            // this binary from its own hook points.
+            Wiring::Manual { .. } | Wiring::Unsupported { .. } | Wiring::Hooks { .. } => {
+                continue;
+            }
             Wiring::Launch => assert!(
                 !agent.env.is_empty() || agent.config.is_some(),
                 "{} is wired to the proxy by nothing at all",
@@ -306,7 +307,9 @@ fn env_overrides_parse_or_explain_themselves() {
 /// the tool you are naming*, because nothing else will.
 #[test]
 fn an_agents_binary_is_its_name_unless_it_is_listed_otherwise() {
-    const RENAMED: &[(&str, &str)] = &[];
+    // Continue's CLI is `cn`; the entry is manual and never launched, but
+    // the name is still the one a user would look for.
+    const RENAMED: &[(&str, &str)] = &[("continue", "cn")];
     for agent in AGENTS {
         let expected = RENAMED
             .iter()
@@ -345,5 +348,8 @@ fn names_are_unique_so_lookup_is_unambiguous() {
     assert_eq!(names.len(), count, "duplicate agent name");
     assert!(Agent::find("claude").is_some());
     assert!(Agent::find("opencode").is_some());
+    for name in ["copilot", "goose", "cline", "continue"] {
+        assert!(Agent::find(name).is_some(), "{name}");
+    }
     assert!(Agent::find("nope").is_none());
 }

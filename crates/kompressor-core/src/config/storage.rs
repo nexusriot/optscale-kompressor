@@ -11,6 +11,8 @@ pub enum RefsBackend {
     #[default]
     Sqlite,
     Memory,
+    /// A Redis server shared by several proxies; see [`RefsConfig::redis_url`].
+    Redis,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +39,18 @@ pub struct RefsConfig {
     /// that tenant's fragments, and with `auth.mode = "none"` anyone who can
     /// reach the listener can.
     pub browse: bool,
+    /// `redis://[user[:password]@]host[:port][/db]`, read when `backend =
+    /// "redis"`. `rediss://` is refused. The password is redacted by
+    /// `check-config`.
+    pub redis_url: String,
+    /// Prepended to every key, so deployments can share a server.
+    pub redis_prefix: String,
+    /// Pool acquisition, connect, read and write timeout for each Redis call.
+    #[serde(with = "humantime_serde")]
+    pub redis_timeout: Duration,
+    /// Maximum Redis connections, including idle and connecting ones.
+    /// Zero is treated as one.
+    pub redis_pool: usize,
 }
 
 impl Default for RefsConfig {
@@ -49,6 +63,10 @@ impl Default for RefsConfig {
             purge_interval: Duration::from_secs(60),
             max_bytes: 1024 * 1024 * 1024,
             browse: false,
+            redis_url: "redis://127.0.0.1:6379/0".to_string(),
+            redis_prefix: "kompressor".to_string(),
+            redis_timeout: Duration::from_secs(2),
+            redis_pool: 8,
         }
     }
 }

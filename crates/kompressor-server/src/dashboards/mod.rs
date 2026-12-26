@@ -4,10 +4,11 @@
 //! engine, data quality, a per-model scorecard, activity by hour of the week,
 //! conversation cohorts, what moved in the cacheable prefix, which opt-in
 //! settings that evidence says would pay, how contexts grow, what compression
-//! left alone, and what tool definitions take of each request.
+//! left alone, what tool definitions take of each request, and hook-mode
+//! (Cursor) results per agent tool.
 //!
 //! Each view has a JSON route under each version prefix —
-//! `/v1/stats/{health,trends,yield,store-health,keepwarm,cache-loss,upstream,traffic,engine,quality,models,activity,cohorts,prefix,advisor,context-growth,missed-savings,tool-overhead}`
+//! `/v1/stats/{health,trends,yield,store-health,keepwarm,cache-loss,upstream,traffic,engine,quality,models,activity,cohorts,prefix,advisor,context-growth,missed-savings,tool-overhead,cursor}`
 //! — and one
 //! shared page that draws whichever view it was opened on. The timeline has no
 //! route of its own: it draws a conversation's turns from
@@ -15,8 +16,8 @@
 //! statistics listener the pages are at `/health`, `/trends`, `/yield`,
 //! `/timeline`, `/cache-loss`, `/traffic`, `/quality`,
 //! `/store`, `/keepwarm`, `/upstream`, `/engine`, `/models`, `/activity`,
-//! `/cohorts`, `/prefix`, `/advisor`, `/context-growth`, `/missed-savings` and
-//! `/tool-overhead`.
+//! `/cohorts`, `/prefix`, `/advisor`, `/context-growth`, `/missed-savings`,
+//! `/tool-overhead` and `/cursor`.
 //!
 //! Credentials, tenant scoping, formats and the page-shell rule are the cache
 //! route's: the shell is served to anyone, the data only to a request that
@@ -25,6 +26,8 @@
 //! The yield and store-health views also read the ref store's bookkeeping — a
 //! census of handles, kinds, sizes and times, never fragment text — so they
 //! work whether or not the ref browser (`refs.browse`) is turned on.
+
+mod enabled;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,13 +94,14 @@ pub(crate) enum View {
     Cohorts,
     Prefix,
     Advisor,
+    Cursor,
     Context,
     Missed,
     Tools,
 }
 
 impl View {
-    pub(crate) const ALL: [View; 19] = [
+    pub(crate) const ALL: [View; 20] = [
         View::Health,
         View::Trends,
         View::Yield,
@@ -114,6 +118,7 @@ impl View {
         View::Cohorts,
         View::Prefix,
         View::Advisor,
+        View::Cursor,
         View::Context,
         View::Missed,
         View::Tools,
@@ -138,6 +143,7 @@ impl View {
             View::Cohorts => "/cohorts",
             View::Prefix => "/prefix",
             View::Advisor => "/advisor",
+            View::Cursor => "/cursor",
             View::Context => "/context-growth",
             View::Missed => "/missed-savings",
             View::Tools => "/tool-overhead",
@@ -163,6 +169,7 @@ impl View {
             View::Cohorts => "/stats/cohorts",
             View::Prefix => "/stats/prefix",
             View::Advisor => "/stats/advisor",
+            View::Cursor => "/stats/cursor",
             View::Context => "/stats/context-growth",
             View::Missed => "/stats/missed-savings",
             View::Tools => "/stats/tool-overhead",
@@ -187,6 +194,7 @@ impl View {
             View::Cohorts => "cohorts",
             View::Prefix => "prefix",
             View::Advisor => "advisor",
+            View::Cursor => "cursor",
             View::Context => "context-growth",
             View::Missed => "missed-savings",
             View::Tools => "tool-overhead",
@@ -530,9 +538,10 @@ async fn report(asked: Asked) -> Result<Response, ApiError> {
             let mut report: AdvisorReport = state
                 .with_stats(move |r| r.advisor(&tenant, from_ms, to_ms))
                 .await?;
-            mark_enabled(&state, &mut report);
+            enabled::mark_enabled(&state, &mut report);
             Ok(answer(format, view, now, window, report))
         }
+        View::Cursor => enabled::cursor(&state, tenant, from_ms, to_ms, format, now, window).await,
         View::Prefix => {
             let report: PrefixReport = state
                 .with_stats(move |r| r.prefix(&tenant, from_ms, to_ms))
@@ -656,43 +665,6 @@ fn health_runtime(state: &ServerState, server: &ServerInfo, now: i64) -> Runtime
     }
 }
 
-/// Tell the advisor which of the settings it speaks of are already on.
-fn mark_enabled(state: &ServerState, report: &mut AdvisorReport) {
-    // The report knows the traffic; only this side knows what is on.
-    // "On" is on for any provider the setting can apply to.
-    use kompressor_core::config::{ColdRecompact, PromptCacheKey, ToolsOrder};
-    let core = &state.core;
-    let any = |on: &dyn Fn(&kompressor_core::config::ProxyConfig) -> bool| {
-        [None, Some("anthropic"), Some("openai")]
-            .into_iter()
-            .any(|provider| on(&core.config_for(provider).proxy))
-    };
-    for (setting, enabled) in [
-        ("tools_order", any(&|p| p.tools_order == ToolsOrder::Pinned)),
-        ("sticky_beta", any(&|p| p.sticky_beta)),
-        (
-            "prompt_cache_key",
-            any(&|p| p.prompt_cache_key == PromptCacheKey::Conversation),
-        ),
-        ("tools_compact", any(&|p| p.tools_compact)),
-        (
-            "cold_recompact",
-            any(&|p| p.cold_recompact != ColdRecompact::Off),
-        ),
-        (
-            "superseded_reads, matured_reads",
-            any(&|p| p.superseded_reads || p.matured_reads),
-        ),
-        (
-            "reasoning_elide_models",
-            any(&|p| !p.reasoning_elide_models.is_empty()),
-        ),
-        ("tool deferral", false),
-    ] {
-        report.mark_enabled(setting, enabled);
-    }
-}
-
 /// The store report beside the store's configured limits.
 fn store_response(state: &ServerState, report: StoreHealth) -> StoreResponse {
     let config = state.core.config();
@@ -794,7 +766,7 @@ fn page(settings: &serde_json::Value) -> Response {
 
 /// The page. Self-contained like the others: no external scripts, fonts or
 /// styles, and everything it draws is inserted as text.
-const PAGE: &str = include_str!("dashboards.html");
+const PAGE: &str = include_str!("../dashboards.html");
 
 #[cfg(test)]
 mod tests {

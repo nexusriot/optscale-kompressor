@@ -44,13 +44,23 @@
 //! run they were 13 of the 30 pauses past five minutes; any other `end_turn`
 //! may be the last turn the conversation has, and is not kept warm.
 //!
-//! It does not arm for a request that asked for one-hour entries, which outlast
+//! It does not arm for a request whose every cache marker asks for one-hour
+//! entries, whether the client wrote them or `cache_ttl` did; they outlast
 //! any pause this would cover, nor for one whose `thinking` has a token budget:
 //! `max_tokens` must exceed the budget there, and changing `thinking` changes
 //! the cache key, so no cheap ping exists. Nor below [`MIN_PREFIX_TOKENS`].
 //! Nor for one that carries no `cache_control` marker where the API reads one:
 //! it wrote nothing to the cache, so a ping would read nothing and pay the
 //! whole prompt at full price.
+//!
+//! Two settings, both off, change that. `cache_keep_warm_one_hour` gives a
+//! one-hour request that stopped on `tool_use` a single ping
+//! `cache_keep_warm_one_hour_delay` (55 minutes) after it started, which
+//! keeps its entry another hour for the price of one read.
+//! `cache_keep_warm_background_prior` stops pinging a background wait in a
+//! conversation whose earlier background waits did not come back; the rule is
+//! `Prior`'s. It stands beside `cache_keep_warm_learned_stop`, which decides
+//! from every conversation's returns rather than this one's.
 //!
 //! # When a ping asks for one token
 //!
@@ -104,9 +114,11 @@
 
 // `plan` decides, `timer` waits, `send` sends; `ping`, `wait` and `returns` are
 // pure and depend on nothing here. `plan -> timer -> send -> ping`,
-// `plan -> wait`, and `timer -> returns`.
+// `plan -> wait`, and `timer -> returns`. `prior` holds one conversation's
+// record and depends on `timer` for the table it is kept in.
 mod ping;
 mod plan;
+mod prior;
 mod returns;
 mod send;
 mod timer;

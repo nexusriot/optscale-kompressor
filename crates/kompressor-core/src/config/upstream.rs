@@ -40,6 +40,33 @@ pub struct Upstream {
     /// behaves exactly as it did before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<SubscriptionUpstream>,
+    /// Sign this mount's requests with AWS Signature Version 4, over the body
+    /// that is sent. For a Bedrock runtime upstream: a client's own signature
+    /// covers its uncompressed body and the proxy's host, and cannot survive
+    /// either. Credentials are `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+    /// and `AWS_SESSION_TOKEN` from the proxy's environment; a client sending
+    /// a Bedrock API key (`Authorization: Bearer`) is forwarded unsigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_sigv4: Option<AwsSigV4>,
+}
+
+/// AWS signing for an upstream: see [`Upstream::aws_sigv4`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AwsSigV4 {
+    /// `us-east-1`, as in `bedrock-runtime.us-east-1.amazonaws.com`.
+    pub region: String,
+    /// The signing name: `bedrock` for the Bedrock runtime.
+    pub service: String,
+}
+
+impl Default for AwsSigV4 {
+    fn default() -> Self {
+        AwsSigV4 {
+            region: String::new(),
+            service: "bedrock".to_string(),
+        }
+    }
 }
 
 /// The base URL and prefix an upstream uses for subscription callers.
@@ -68,6 +95,7 @@ impl Default for Upstream {
             forward_auth: true,
             headers: BTreeMap::new(),
             subscription: None,
+            aws_sigv4: None,
         }
     }
 }

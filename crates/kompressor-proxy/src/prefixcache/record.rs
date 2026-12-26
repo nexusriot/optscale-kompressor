@@ -72,6 +72,7 @@ impl PrefixTracker {
         let rewritten =
             cache_read.is_none() && seen.get(&fingerprint).is_some_and(|prior| prior.rewritten);
         let opened_with = seen.get(&fingerprint).and_then(|prior| prior.opened_with);
+        let compressed = seen.get(&fingerprint).is_some_and(|prior| prior.compressed);
 
         // Within one conversation the prefix only grows, so the cache read the
         // provider reports should never fall. When it does, something outside
@@ -113,6 +114,7 @@ impl PrefixTracker {
                 most_messages,
                 rewritten,
                 opened_with,
+                compressed,
             },
         );
     }
@@ -144,6 +146,24 @@ impl PrefixTracker {
     pub fn opened_with(&self, fingerprint: u64) -> Option<u32> {
         let seen = self.seen.lock().ok()?;
         seen.get(&fingerprint)?.opened_with
+    }
+
+    /// Record that the request just filed by [`PrefixTracker::record`] went
+    /// upstream compressed. Called beside it.
+    pub fn record_compressed(&self, fingerprint: u64) {
+        if let Ok(mut seen) = self.seen.lock()
+            && let Some(entry) = seen.get_mut(&fingerprint)
+        {
+            entry.compressed = true;
+        }
+    }
+
+    /// Whether an earlier turn of this conversation went upstream compressed.
+    pub fn was_compressed(&self, fingerprint: u64) -> bool {
+        self.seen
+            .lock()
+            .map(|seen| seen.get(&fingerprint).is_some_and(|entry| entry.compressed))
+            .unwrap_or(false)
     }
 
     /// Record that the response just filed by [`PrefixTracker::record`] also

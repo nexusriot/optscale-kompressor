@@ -280,6 +280,7 @@ anstream = { workspace = true }
 anstyle = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
+regex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -292,7 +293,10 @@ tracing-subscriber = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+# `network::testing`: a SOCKS5 server for the `[network] socks5` tests.
+kompressor-core = { path = "../kompressor-core", default-features = false, features = ["test-support"] }
 assert_cmd = "2"
+rusqlite = { workspace = true }
 tower = { workspace = true }
 predicates = "3"
 tempfile = "3"

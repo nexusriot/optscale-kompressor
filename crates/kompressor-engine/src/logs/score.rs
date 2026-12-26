@@ -11,6 +11,7 @@ use crate::markers::{has_marker, omission_marker};
 use crate::options::EngineOptions;
 use crate::refs::RefCollector;
 use crate::text::join_lines;
+use crate::traces::test_lines_to_keep;
 
 /// What counts as an error line.
 ///
@@ -237,6 +238,11 @@ fn lines_to_keep(lines: &[&str], scores: &[f32], opts: &EngineOptions) -> HashSe
             .filter(|(_, line)| has_marker(line))
             .map(|(index, _)| index),
     );
+    // A test run's totals line and its first assertion are what the agent
+    // acts on; they are kept whatever they score.
+    if opts.keep_test_totals {
+        keep.extend(test_lines_to_keep(lines));
+    }
     let error_indices: Vec<usize> = scores
         .iter()
         .enumerate()

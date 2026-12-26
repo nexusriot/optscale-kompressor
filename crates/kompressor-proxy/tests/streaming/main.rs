@@ -9,6 +9,8 @@
 //! from a different family's wire: the client's stream contains the answer and
 //! no trace of the tool call that produced it.
 
+mod rounds;
+#[path = "../support/mod.rs"]
 mod support;
 
 use std::time::Duration;

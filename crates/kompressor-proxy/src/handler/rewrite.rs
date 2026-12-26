@@ -39,12 +39,16 @@ pub(super) struct Request<'a> {
     pub(super) headers: &'a HeaderMap,
     pub(super) request_id: &'a str,
     pub(super) provider: &'a str,
+    pub(super) path_model: Option<&'a str>,
     pub(super) conversation: Option<u64>,
     /// Whether this request will ask for one-hour cache entries, decided before
     /// compression so a promotion is priced at the write it will cost.
     pub(super) long_ttl: bool,
     /// This request finds the provider's cache gone; see `cold_turn`.
     pub(super) cold: Option<Cold>,
+    /// Whether the retrieve tool may be offered on this transport at all: not
+    /// where the answer comes back in a framing the loop cannot read.
+    pub(super) retrieve_allowed: bool,
 }
 
 impl Request<'_> {
@@ -102,6 +106,9 @@ pub(super) async fn rewrite(request: &Request<'_>, body: Bytes) -> Prepared {
             .record(Stage::Walk, &"unrecognised request shape");
         return Prepared::passthrough(body, stream, None);
     };
+    if let Some(model) = request.path_model {
+        walk.model = Some(model.to_owned());
+    }
     let model = walk.model.clone();
 
     // The same estimator the engine uses. Gating here on a cheap `len/4` while
@@ -122,6 +129,7 @@ pub(super) async fn rewrite(request: &Request<'_>, body: Bytes) -> Prepared {
         body,
         stream,
         model,
+        retrieve_allowed: request.retrieve_allowed,
     };
 
     // Recoverable means the model can ask for what was elided. A `tool_choice`
@@ -165,15 +173,16 @@ pub(super) async fn rewrite(request: &Request<'_>, body: Bytes) -> Prepared {
         return as_it_arrived.forward();
     }
 
-    let injected = offer_tool(
-        state,
-        proxy,
-        options.mode,
-        family,
-        &as_it_arrived.body,
-        &walk,
-        &mut value,
-    );
+    let injected = request.retrieve_allowed
+        && offer_tool(
+            state,
+            proxy,
+            options.mode,
+            family,
+            &as_it_arrived.body,
+            &walk,
+            &mut value,
+        );
 
     let strip_usage = stream && proxy.force_usage && force_usage(&mut value, family);
 
@@ -235,6 +244,7 @@ struct AsItArrived<'a> {
     body: Bytes,
     stream: bool,
     model: Option<String>,
+    retrieve_allowed: bool,
 }
 
 impl AsItArrived<'_> {
@@ -248,6 +258,7 @@ impl AsItArrived<'_> {
             self.body,
             self.stream,
             self.model,
+            self.retrieve_allowed,
         )
     }
 
@@ -463,6 +474,18 @@ async fn compress_walk(
 
     let ledger = reads_ledger(request, proxy);
 
+    // `proxy.elision_gate = "net_cost"`: the engine prices each new message's
+    // elision against this conversation's prompt, and replays its pins.
+    let options = &crate::netgate::gated_options(
+        options.clone(),
+        proxy,
+        &state.prefixes,
+        conversation,
+        family,
+        walk.model.as_deref(),
+        long_ttl,
+        before.saturating_add(outside_tokens(value)),
+    );
     let (messages, saved, read_decisions) = compress_with_ledger(
         state,
         identity,

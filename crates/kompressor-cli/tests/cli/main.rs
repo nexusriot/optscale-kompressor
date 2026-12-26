@@ -6,6 +6,7 @@
 mod backup;
 mod compress;
 mod help;
+mod network;
 mod serve;
 mod setup;
 mod stats;
