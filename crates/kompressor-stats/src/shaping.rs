@@ -41,7 +41,7 @@ pub struct OutputShapingReport {
 
 fn relative(treated: Option<f64>, holdout: Option<f64>) -> Option<f64> {
     let (treated, holdout) = (treated?, holdout?);
-    (holdout != 0.0).then(|| treated / holdout - 1.0)
+    (holdout != 0.0).then_some(treated / holdout - 1.0)
 }
 
 impl StatsReader {
@@ -92,9 +92,9 @@ impl StatsReader {
                     cache_read_tokens: row.get::<_, i64>(5)? as u64,
                     cache_write_tokens: row.get::<_, i64>(6)? as u64,
                     output_tokens_per_turn: (usage_turns > 0)
-                        .then(|| output_tokens as f64 / usage_turns as f64),
+                        .then_some(output_tokens as f64 / usage_turns as f64),
                     turns_per_conversation: (conversations > 0)
-                        .then(|| client_turns as f64 / conversations as f64),
+                        .then_some(client_turns as f64 / conversations as f64),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

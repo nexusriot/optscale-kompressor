@@ -216,7 +216,7 @@ pub const PREFIX_BUCKETS: [&str; 6] =
     ["<10k", "10-50k", "50-100k", "100-200k", ">=200k", "unknown"];
 
 fn share(numerator: f64, denominator: f64) -> Option<f64> {
-    (denominator > 0.0).then(|| numerator / denominator)
+    (denominator > 0.0).then_some(numerator / denominator)
 }
 
 /// What every report says about what it covers.
