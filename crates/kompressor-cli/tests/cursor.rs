@@ -620,12 +620,22 @@ fn emit_always_exits_with_the_commands_status() {
     home.config("[hooks.cursor.shell]\nmax_capture_bytes = 1024\n");
     let out = home
         .cmd()
-        .args(["hook", "emit", "--status", "2", "--config"])
+        .args(["hook", "emit", "--status", "7"])
+        // Attribution can look like CLI flags. It must never suppress output.
+        .args([
+            "--request",
+            "-abc",
+            "--conversation",
+            "--help",
+            "--model",
+            "-model",
+        ])
+        .arg("--config")
         .arg(home.config_path())
         .arg(&big)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(7));
     assert_eq!(out.stdout.len(), 2048, "printed whole, unchanged");
     assert!(!big.exists());
 

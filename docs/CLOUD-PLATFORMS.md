@@ -48,6 +48,12 @@ Bedrock action are forwarded untouched.
 
 ## Authentication
 
+The table assumes the default `forward_auth = true`. With `forward_auth = false`,
+the proxy strips client credentials including Google API keys in headers and
+query parameters, bearer tokens and AWS session tokens. It then applies the
+mount's configured headers. A bearer key in the resulting request takes
+precedence over `aws_sigv4`.
+
 | Platform | Client sends | The proxy |
 |---|---|---|
 | Google AI | `x-goog-api-key` or `?key=` | forwards both untouched |

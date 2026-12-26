@@ -117,6 +117,10 @@ fn text_parts(parts: &[Value], here: &SlotPath) -> Option<Vec<(TextSlot, SlotPat
             slots.push((slot, at.key("text")));
             continue;
         }
+        // A signature covers the whole part, including nested tool output.
+        if is_thought(part) {
+            continue;
+        }
         if let Some(response) = part
             .get("functionResponse")
             .and_then(|r| r.get("response"))
@@ -209,6 +213,21 @@ mod tests {
             .find(|o| o.original == "thinking...")
             .unwrap();
         assert!(thought.protected);
+    }
+
+    #[test]
+    fn signed_or_thought_function_output_is_never_offered_for_rewriting() {
+        for (field, value) in [
+            ("thoughtSignature", json!("sig")),
+            ("thought_signature", json!("sig")),
+            ("thought", json!(true)),
+        ] {
+            let mut request = body();
+            request["contents"][2]["parts"][0][field] = value;
+            let walk = GeminiWalker.walk(&request).unwrap();
+            assert!(walk.messages[3].content.is_opaque(), "{field}");
+            assert!(!walk.origins.iter().any(|o| o.original == "fn main() {}"));
+        }
     }
 
     #[test]

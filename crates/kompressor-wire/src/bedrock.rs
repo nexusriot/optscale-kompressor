@@ -32,6 +32,15 @@ fn is_cache_point(block: &Value) -> bool {
     block.get("cachePoint").is_some()
 }
 
+fn text_slot(text: &str, cached: bool) -> TextSlot {
+    let mut slot = TextSlot::new(text);
+    if cached {
+        slot.protected = true;
+        slot.protection = Protection::WhileCached;
+    }
+    slot
+}
+
 impl Walker for BedrockConverseWalker {
     fn family(&self) -> ApiFamily {
         ApiFamily::BedrockConverse
@@ -42,20 +51,29 @@ impl Walker for BedrockConverseWalker {
         let messages = object.get("messages")?.as_array()?;
         let mut builder = WalkBuilder::new();
 
+        let mut frozen = 0;
         if let Some(system) = object.get("system") {
             let blocks = system.as_array()?;
-            let slots = blocks
+            let marker = blocks.iter().rposition(is_cache_point);
+            let slots: Vec<_> = blocks
                 .iter()
                 .enumerate()
                 .filter_map(|(i, block)| {
                     let text = block.get("text")?.as_str()?;
                     Some((
-                        TextSlot::new(text),
+                        text_slot(text, marker.is_some_and(|m| i < m)),
                         SlotPath::root().key("system").index(i).key("text"),
                     ))
                 })
                 .collect();
-            builder.push_blocks("system", MessageMeta::default(), slots);
+            if marker.is_some() && slots.iter().all(|(slot, _)| slot.protected) {
+                frozen = 1;
+            }
+            let meta = MessageMeta {
+                cache_breakpoint: marker.is_some(),
+                ..MessageMeta::default()
+            };
+            builder.push_blocks("system", meta, slots);
         }
 
         let tool_names = index_tool_uses(messages);
@@ -65,8 +83,6 @@ impl Walker for BedrockConverseWalker {
                 .and_then(Value::as_array)
                 .is_some_and(|blocks| blocks.iter().any(is_cache_point))
         });
-        let mut frozen = 0;
-
         for (index, message) in messages.iter().enumerate() {
             let message = message.as_object()?;
             let role = message.get("role")?.as_str()?;
@@ -80,12 +96,7 @@ impl Walker for BedrockConverseWalker {
             for (j, block) in blocks.iter().enumerate() {
                 let cached = marker.is_some_and(|m| j < m);
                 let mut push = |text: &str, path: SlotPath| {
-                    let mut slot = TextSlot::new(text);
-                    if cached {
-                        slot.protected = true;
-                        slot.protection = Protection::WhileCached;
-                    }
-                    slots.push((slot, path));
+                    slots.push((text_slot(text, cached), path));
                 };
                 if let Some(text) = block.get("text") {
                     push(text.as_str()?, here.clone().index(j).key("text"));
@@ -187,7 +198,25 @@ mod tests {
             walk.messages[2].content.is_opaque(),
             "a toolUse turn has no text"
         );
-        assert_eq!(walk.frozen_message_count, 0, "no cache point in messages");
+        assert_eq!(walk.frozen_message_count, 1, "only the system is cached");
+    }
+
+    #[test]
+    fn a_system_cache_point_protects_only_the_prefix_before_it() {
+        let mut request = body();
+        request["system"] = json!([
+            {"text":"cached"}, {"cachePoint":{"type":"default"}}, {"text":"fresh"}
+        ]);
+        let walk = BedrockConverseWalker.walk(&request).unwrap();
+        assert!(walk.messages[0].meta.cache_breakpoint);
+        assert!(walk.origins[0].protected);
+        assert!(!walk.origins[1].protected);
+        assert_eq!(walk.frozen_message_count, 0);
+
+        request["system"].as_array_mut().unwrap().pop();
+        let walk = BedrockConverseWalker.walk(&request).unwrap();
+        assert_eq!(walk.frozen_message_count, 1);
+        assert!(!walk.origins[1].protected);
     }
 
     #[test]

@@ -49,7 +49,7 @@
 //! those being opened) and waits at most `timeout` for a free slot.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -241,49 +241,8 @@ fn io_error(error: std::io::Error) -> StoreError {
     StoreError::Redis(format!("i/o: {error}"))
 }
 
-/// Read one reply.
-pub fn read_reply(reader: &mut impl BufRead) -> Result<Reply, StoreError> {
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).map_err(io_error)?;
-    if line.len() < 3 || !line.ends_with(b"\r\n") {
-        return Err(StoreError::Redis("the connection closed mid-reply".into()));
-    }
-    let body = String::from_utf8_lossy(&line[1..line.len() - 2]).into_owned();
-    let number = |text: &str| -> Result<i64, StoreError> {
-        text.parse()
-            .map_err(|_| StoreError::Redis(format!("malformed length {text:?}")))
-    };
-    match line[0] {
-        b'+' => Ok(Reply::Simple(body)),
-        b'-' => Ok(Reply::Error(body)),
-        b':' => Ok(Reply::Int(number(&body)?)),
-        b'$' => {
-            let len = number(&body)?;
-            if len < 0 {
-                return Ok(Reply::Bulk(None));
-            }
-            let mut data = vec![0; len as usize + 2];
-            reader.read_exact(&mut data).map_err(io_error)?;
-            data.truncate(len as usize);
-            Ok(Reply::Bulk(Some(data)))
-        }
-        b'*' => {
-            let len = number(&body)?;
-            if len < 0 {
-                return Ok(Reply::Array(None));
-            }
-            let mut items = Vec::with_capacity(len as usize);
-            for _ in 0..len {
-                items.push(read_reply(reader)?);
-            }
-            Ok(Reply::Array(Some(items)))
-        }
-        other => Err(StoreError::Redis(format!(
-            "unexpected reply type {:?}",
-            other as char
-        ))),
-    }
-}
+mod reply;
+pub use reply::read_reply;
 
 /// One open connection.
 struct Connection {
@@ -596,10 +555,21 @@ impl RedisRefStore {
     }
 
     fn pattern(&self, tenant: Option<&Tenant>) -> String {
-        match tenant {
-            Some(tenant) => format!("{}:r:{}:*", self.options.prefix, hex(tenant.as_str())),
-            None => format!("{}:r:*", self.options.prefix),
+        // SCAN MATCH interprets the configured namespace as a glob.
+        let mut pattern = String::new();
+        for c in self.options.prefix.chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(c);
         }
+        pattern.push_str(":r:");
+        if let Some(tenant) = tenant {
+            pattern.push_str(&hex(tenant.as_str()));
+            pattern.push(':');
+        }
+        pattern.push('*');
+        pattern
     }
 
     fn checkout(&self) -> Result<Lease<'_>, StoreError> {
@@ -698,6 +668,15 @@ impl RedisRefStore {
                 let key = key
                     .bulk_string()
                     .ok_or_else(|| StoreError::Redis("invalid SCAN key".into()))?;
+                // A nested namespace may also match prefix:r:*. Only visit
+                // keys with exactly the tenant and handle after our prefix.
+                if !key
+                    .strip_prefix(&self.options.prefix)
+                    .and_then(|tail| tail.strip_prefix(":r:"))
+                    .is_some_and(|tail| tail.matches(':').count() == 1)
+                {
+                    continue;
+                }
                 if seen.insert(key.clone()) {
                     batch.push(key);
                     if batch.len() == BATCH_SIZE {
@@ -1256,6 +1235,30 @@ mod tests {
     use crate::clock::ManualClock;
     use kompressor_engine::refs::ref_for;
     use kompressor_engine::types::Kind;
+
+    #[test]
+    fn scans_treat_the_namespace_literally_and_skip_nested_namespaces() {
+        let fake = FakeRedis::start(None);
+        let clock = ManualClock::at(1_000);
+        let mut store = store_on(&fake, &clock);
+        store.options.prefix = r"team*?[a]\x".into();
+        assert_eq!(store.pattern(None), r"team\*\?\[a\]\\x:r:*");
+        assert_eq!(
+            store.pattern(Some(&Tenant::new("a"))),
+            r"team\*\?\[a\]\\x:r:61:*"
+        );
+        let key = store.key(&Tenant::new("a"), &ref_for("x"));
+        let nested = format!("{key}:r:61:other");
+        *fake.scan_pages.lock() = Some(vec![vec![key.clone().into_bytes(), nested.into_bytes()]]);
+        let mut visited = Vec::new();
+        store
+            .scan_batches(&store.pattern(None), |keys| {
+                visited.extend_from_slice(keys);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, [key]);
+    }
 
     #[test]
     fn scans_deduplicate_across_pages_and_split_oversized_pages() {

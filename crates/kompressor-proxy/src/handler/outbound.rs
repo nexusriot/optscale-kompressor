@@ -68,6 +68,8 @@ pub(super) fn outbound_request(
     // Charged once it is known that the spliced body is the one going out.
     record_replay(state, identity, request_id, prepared.replayed);
     commit_recompaction(state, request_id, prepared);
+    // A mount may strip a client bearer or supply one of its own.
+    let signer = aws_signer(upstream, &upstream_headers);
     let mut outbound = build_outbound(
         state,
         proxy,
@@ -78,7 +80,7 @@ pub(super) fn outbound_request(
         encoding,
         prepared,
     );
-    if let Some(signer) = aws_signer(upstream, &parts.headers) {
+    if let Some(signer) = signer {
         outbound = outbound.with_signer(signer);
     }
     (outbound, keep_warm)
@@ -108,9 +110,9 @@ fn count_giving_up_after_compressed(state: &ProxyState, prepared: &Prepared) {
 /// client authenticates with a bearer key (which covers no body and is
 /// forwarded) or the proxy has no AWS credentials, in which case the client's
 /// own headers go out and the provider decides.
-fn aws_signer(upstream: &Upstream, client: &HeaderMap) -> Option<crate::sigv4::Signer> {
+fn aws_signer(upstream: &Upstream, headers: &HeaderMap) -> Option<crate::sigv4::Signer> {
     let config = upstream.aws_sigv4.as_ref()?;
-    if crate::sigv4::uses_bearer(client) {
+    if crate::sigv4::uses_bearer(headers) {
         return None;
     }
     let Some(credentials) = crate::sigv4::Credentials::from_env() else {

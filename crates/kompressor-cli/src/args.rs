@@ -233,13 +233,15 @@ pub(crate) struct HookEmitCmd {
     pub(crate) status: i32,
     #[arg(long, value_name = "PATH")]
     pub(crate) config: Option<PathBuf>,
+    // Cursor supplies these values. A leading dash must not turn one
+    // into a flag and prevent emit from printing the captured output.
     /// The agent's generation id, for the statistics row.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) request: Option<String>,
     /// The agent's conversation id, for the statistics row.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) conversation: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) model: Option<String>,
 }
 

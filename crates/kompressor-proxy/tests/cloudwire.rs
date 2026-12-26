@@ -92,6 +92,29 @@ async fn a_gemini_function_response_is_compressed_and_its_key_and_model_kept() {
 }
 
 #[tokio::test]
+async fn private_mount_replaces_cloud_credentials_and_preserves_other_query_fields() {
+    let harness = Harness::with(|config| {
+        let upstream = &mut config.proxy.upstreams[0];
+        upstream.forward_auth = false;
+        upstream
+            .headers
+            .insert("x-goog-api-key".into(), "ours".into());
+    })
+    .await;
+    answering(&harness, json!({"candidates": []})).await;
+    let reply = harness.post_with(
+        "/v1beta/models/gemini:generateContent?key=a&alt=json&k%65y=b&x=a%2Fb&access_token=c&X-Amz-Security-Token=d",
+        &gemini_body("ok"),
+        &[("x-goog-api-key", "theirs"), ("x-amz-security-token", "session")],
+    ).await;
+    assert_eq!(reply.status, 200);
+    let requests = harness.server.received_requests().await.unwrap();
+    assert_eq!(requests[0].url.query(), Some("alt=json&x=a%2Fb"));
+    assert_eq!(requests[0].headers["x-goog-api-key"], "ours");
+    assert!(!requests[0].headers.contains_key("x-amz-security-token"));
+}
+
+#[tokio::test]
 async fn a_gemini_stream_is_relayed_as_it_arrives() {
     let harness = Harness::with(recoverable).await;
     let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"o\"}]}}]}\r\n\r\n\
@@ -221,6 +244,30 @@ async fn a_bedrock_request_is_signed_over_the_body_that_goes_out() {
     );
     assert!(!auth.contains("stale"));
     assert_ne!(requests[0].headers["x-amz-date"], "20000101T000000Z");
+    // A bearer stripped by the mount cannot disable the proxy's signer.
+    let private = Harness::with(|config| {
+        let upstream = &mut config.proxy.upstreams[0];
+        upstream.forward_auth = false;
+        upstream.aws_sigv4 = Some(AwsSigV4 {
+            region: "us-west-2".into(),
+            service: "bedrock".into(),
+        });
+    })
+    .await;
+    answering(&private, json!({})).await;
+    private
+        .post_with(
+            "/model/anthropic.claude-v1/invoke",
+            &bedrock_body("ok"),
+            &[("authorization", "Bearer discarded")],
+        )
+        .await;
+    assert!(
+        private.upstream_headers().await["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/")
+    );
     let hash = ring::digest::digest(&ring::digest::SHA256, &requests[0].body);
     let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(

@@ -84,7 +84,7 @@ pub fn normalised(name: &str) -> String {
 /// Whether the client is already deferring tool schemas itself.
 pub fn client_defers(tools: &[Value]) -> bool {
     tools.iter().any(|tool| {
-        tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
+        tool.get("defer_loading").is_some()
             || tool
                 .get("type")
                 .and_then(Value::as_str)
@@ -321,11 +321,13 @@ mod tests {
         assert!(defer_tools(&mut short, &keep(), 12).is_none());
         assert_eq!(short, before);
 
-        let mut own = catalogue(20);
-        own[5]["defer_loading"] = json!(true);
-        let before = own.clone();
-        assert!(defer_tools(&mut own, &keep(), 12).is_none());
-        assert_eq!(own, before);
+        for explicit in [true, false] {
+            let mut own = catalogue(20);
+            own[5]["defer_loading"] = json!(explicit);
+            let before = own.clone();
+            assert!(defer_tools(&mut own, &keep(), 12).is_none());
+            assert_eq!(own, before);
+        }
 
         for search in [
             json!({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}),
