@@ -196,7 +196,18 @@ pub(super) async fn prepare(
     let retrieve_allowed = !(kompressor_wire::platform(&route.path)
         == kompressor_wire::Platform::Bedrock
         && kompressor_wire::streams_by_path(&route.path));
-    let identified = prefix_identity(state, identity, family, &body, provider, request_headers);
+    // Path-addressed models must participate in identity and pricing before
+    // the first cache or compression decision, including on a declined turn.
+    let path_model = family.and_then(|_| kompressor_wire::model_in_path(&route.path));
+    let identified = prefix_identity(
+        state,
+        identity,
+        family,
+        &body,
+        provider,
+        request_headers,
+        path_model.as_deref(),
+    );
     let fingerprint = identified.as_ref().map(|found| found.fingerprint);
     // Refcounted: kept to tell a body forwarded as it arrived from a rewrite.
     let original = body.clone();
@@ -212,13 +223,9 @@ pub(super) async fn prepare(
         .unzip();
     // Decided once, here: under `adaptive` the question itself moves the
     // conversation's state. Anthropic only; the TTL is its field.
+    let proxy = &state.core.config_for(family.map(ApiFamily::provider)).proxy;
     let long_ttl = family == Some(ApiFamily::AnthropicMessages)
-        && match state
-            .core
-            .config_for(family.map(ApiFamily::provider))
-            .proxy
-            .cache_ttl
-        {
+        && match proxy.cache_ttl {
             CacheTtl::Default => false,
             CacheTtl::OneHour => true,
             CacheTtl::Adaptive => identified
@@ -235,6 +242,7 @@ pub(super) async fn prepare(
             headers: request_headers,
             request_id,
             provider,
+            path_model: path_model.as_deref(),
             conversation: fingerprint,
             long_ttl,
             cold,
@@ -281,27 +289,17 @@ pub(super) async fn prepare(
         &mut prepared,
     );
     if let Some(identified) = identified.as_ref() {
-        splice_replay(identified, &mut prepared);
-    }
-    if let Some(identified) = identified.as_ref() {
         prepared.opening = Some(identified.opening);
-        // Asked of every conversation, on or off: the answer is fixed by the
-        // first request, and has to be on record before the setting changes.
-        compact_tool_schemas(state, identified, &mut prepared);
-        // After compaction, which then sees every schema, and before pinning,
-        // which then orders the list that is sent.
-        defer_tool_schemas(state, identified, provider, origin, &mut prepared);
-        // Before the observation, which then describes the system prompt
-        // that is sent.
-        shape_output(state, identified, &mut prepared);
-        if state
-            .core
-            .config_for(family.map(ApiFamily::provider))
-            .proxy
-            .tools_order
-            == ToolsOrder::Pinned
-        {
-            pin_tool_order(state, identified, &mut prepared);
+        // The control still measures its prefix and honors cache settings,
+        // but must never inject hidden exchanges, instructions or tools.
+        if !mode.is_off() && method == Method::POST && super::ingress::is_json(request_headers) {
+            splice_replay(identified, &mut prepared);
+            compact_tool_schemas(state, identified, &mut prepared);
+            defer_tool_schemas(state, identified, provider, origin, &mut prepared);
+            shape_output(state, identified, &mut prepared);
+            if proxy.tools_order == ToolsOrder::Pinned {
+                pin_tool_order(state, identified, &mut prepared);
+            }
         }
         observe_prefix(
             state,
@@ -316,8 +314,8 @@ pub(super) async fn prepare(
     // The cloud platforms name the model and ask for a stream in the path,
     // not the body.
     prepared.stream |= kompressor_wire::streams_by_path(&route.path);
-    if prepared.model.is_none() && family.is_some() {
-        prepared.model = kompressor_wire::model_in_path(&route.path);
+    if path_model.is_some() {
+        prepared.model = path_model;
     }
     prepared
 }

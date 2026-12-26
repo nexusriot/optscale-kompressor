@@ -154,3 +154,26 @@ async fn a_side_request_with_fewer_tools_has_its_search_history_repaired() {
     assert_eq!(replayed[1]["type"], "text");
     assert_eq!(replayed[2]["text"], "loaded");
 }
+
+#[tokio::test]
+async fn off_turns_do_not_inherit_tool_or_instruction_injection() {
+    let harness = Harness::with(|config| {
+        deferring(config);
+        config.proxy.output_shaping = true;
+        config.proxy.output_shaping_holdout_pct = 0;
+        config.proxy.tools_compact = true;
+    })
+    .await;
+    answering(&harness).await;
+    harness.post(MESSAGES, &conversation(0, 15)).await;
+    let body = conversation(1, 15);
+    harness
+        .post_with(MESSAGES, &body, &[("x-kompressor-mode", "off")])
+        .await;
+    let sent = harness.upstream_json().await;
+    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(sent[1], body);
+    let rows = proxy_rows(&harness.events);
+    assert!(rows[1].output_shaping.is_none());
+    assert!(rows[1].prefix.is_some());
+}

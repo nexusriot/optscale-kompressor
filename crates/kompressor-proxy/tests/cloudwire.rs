@@ -356,3 +356,30 @@ async fn a_converse_tool_result_is_compressed() {
     assert_eq!(row.api_family, "bedrock_converse");
     assert_eq!(row.prompt_tokens, Some(700));
 }
+
+#[tokio::test]
+async fn gemini_history_is_counted_and_scoped_by_the_path_model() {
+    let harness = Harness::with(|config| {
+        config.proxy.output_shaping = true;
+        config.proxy.output_shaping_holdout_pct = 0;
+    })
+    .await;
+    answering(&harness, json!({"candidates": []})).await;
+    let body = gemini_body("ok");
+    for model in ["first", "second", "first"] {
+        harness
+            .post(&format!("/v1beta/models/{model}:generateContent"), &body)
+            .await;
+    }
+    let rows = proxy_rows(&harness.events);
+    assert!(rows[0].conversation.is_some());
+    assert_ne!(rows[0].conversation, rows[1].conversation);
+    assert_eq!(rows[0].conversation, rows[2].conversation);
+    for row in rows {
+        assert_eq!(row.prefix.unwrap().messages_count, 3);
+        assert!(row.output_shaping.is_none(), "already under way");
+    }
+    for sent in harness.upstream_json().await {
+        assert_eq!(sent["systemInstruction"], body["systemInstruction"]);
+    }
+}

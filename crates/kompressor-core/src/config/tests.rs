@@ -1170,3 +1170,31 @@ fn a_redis_store_is_validated_at_load_and_its_password_redacted() {
     sqlite.refs.redis_url = "nonsense".into();
     sqlite.validate().expect("ignored for sqlite");
 }
+
+#[test]
+fn endpoint_credentials_stay_out_of_config_and_validation_errors() {
+    let mut config = Config::default();
+    let endpoint = "https://secret-user:secret-password@example.org/path?token=secret-key";
+    config.maintenance.s3.endpoint = endpoint.into();
+    config.proxy.upstreams.push(Upstream {
+        name: "example".into(),
+        base_url: endpoint.into(),
+        subscription: Some(SubscriptionUpstream {
+            base_url: endpoint.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let rendered = config.redacted_toml();
+    assert!(!rendered.contains("secret-"));
+    assert_eq!(rendered.matches("https://example.org/path").count(), 3);
+    assert_eq!(config.proxy.upstreams[0].base_url, endpoint);
+    config.proxy.upstreams[0].base_url = "http://secret-user@example.org".into();
+    assert!(
+        !config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("secret-user")
+    );
+}

@@ -128,7 +128,7 @@ impl Ping {
             request_id: context.request_id.to_string(),
             tenant: context.tenant.to_string(),
             model,
-            upstream: context.upstream.to_string(),
+            upstream: kompressor_core::config::diagnostic_url(context.upstream),
             conversation,
             messages,
             // Read from the body as it goes upstream, so it covers markers

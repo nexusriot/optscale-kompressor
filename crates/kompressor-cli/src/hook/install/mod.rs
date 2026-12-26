@@ -26,9 +26,11 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{CliError, CliResult};
 
+mod changes;
 mod remove;
 mod status;
 
+use self::changes::Changes;
 use self::remove::remove;
 #[cfg(test)]
 use self::remove::remove_entry;
@@ -205,11 +207,11 @@ pub(crate) fn mcp_entry(exe: &Path, config: Option<&Path>) -> Value {
 /// is written out with both paths made absolute: against the working
 /// directory when a file named them, against `$KOMPRESSOR_HOME` when there was
 /// no file at all.
-fn resolve_config(explicit: Option<&Path>) -> Result<(Config, Option<PathBuf>, bool), CliError> {
+fn resolve_config(explicit: Option<&Path>) -> Result<(Config, Option<PathBuf>), CliError> {
     let config = Config::load(explicit).map_err(|e| CliError::Usage(e.to_string()))?;
     let absolute = config.refs.path.is_absolute() && config.stats.path.is_absolute();
     if absolute && let Some(source) = config.source.clone() {
-        return Ok((config, Some(source), false));
+        return Ok((config, Some(source)));
     }
     let base = if config.source.is_some() {
         std::env::current_dir()
@@ -228,7 +230,7 @@ fn resolve_config(explicit: Option<&Path>) -> Result<(Config, Option<PathBuf>, b
     if pinned.stats.path.is_relative() {
         pinned.stats.path = base.join(&pinned.stats.path);
     }
-    Ok((pinned, None, true))
+    Ok((pinned, None))
 }
 
 /// A configuration for one session or one install, with its paths pinned.
@@ -319,7 +321,7 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
     let scope = scope(args.project)?;
     let exe =
         super::exe().ok_or_else(|| CliError::Runtime("could not find this executable".into()))?;
-    let (config, source, needs_copy) = resolve_config(args.config.as_deref())?;
+    let (config, source) = resolve_config(args.config.as_deref())?;
 
     if args.print {
         // Nothing written. A configuration that would need pinning is named
@@ -340,28 +342,195 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
         return Ok(());
     }
 
+    Changes::run(|changes| install_files(args, scope, exe, config, source, changes))
+}
+
+fn install_files(
+    args: InstallArgs,
+    scope: Scope,
+    exe: PathBuf,
+    config: Config,
+    source: Option<PathBuf>,
+    changes: &mut Changes,
+) -> CliResult {
+    let needs_copy = source.is_none();
     let hooks_path = scope.cursor_dir.join("hooks.json");
     let mcp_path = scope.cursor_dir.join("mcp.json");
 
     // A previous install of ours is replaced, not stacked.
     if scope.sidecar.exists() {
-        remove(&scope, true)?;
+        remove(&scope, true, changes)?;
     }
 
     // Check everything before writing anything.
     let hooks_text = read_text(&hooks_path)?;
     let mut hooks_doc = parse_object(&hooks_path, hooks_text.as_deref())?;
+    check_hooks(&hooks_path, &hooks_doc, args.force)?;
+    let mcp_text = if args.shadow {
+        None
+    } else {
+        read_text(&mcp_path)?
+    };
+    let mut mcp_doc = parse_object(&mcp_path, mcp_text.as_deref())?;
+    let server = mcp_entry(
+        &exe,
+        if needs_copy {
+            Some(scope.pinned_config.as_path())
+        } else {
+            source.as_deref()
+        },
+    );
+    if mcp_doc.get("mcpServers").is_some_and(|v| !v.is_object()) {
+        return Err(CliError::Usage(format!(
+            "{}: mcpServers must be an object",
+            mcp_path.display()
+        )));
+    }
+    let registered = mcp_doc
+        .get("mcpServers")
+        .and_then(|s| s.get(crate::wrap::mcp::SERVER_NAME));
+    let add_server = !args.shadow && registered.is_none();
+    if registered.is_some_and(|present| present != &server) {
+        return Err(CliError::Usage(format!(
+            "{} already registers a server named {} that this did not write; nothing was \
+             written. Remove or rename it first.",
+            mcp_path.display(),
+            crate::wrap::mcp::SERVER_NAME
+        )));
+    }
+
+    // Now write. The statistics database first: see `prepare_stats`.
+    super::prepare_stats(&config);
+    let config_path = if needs_copy {
+        changes.change(&scope.pinned_config, true, || {
+            write_pinned(&config, &scope.pinned_config)
+        })?;
+        Some(scope.pinned_config.clone())
+    } else {
+        source.clone()
+    };
+    std::fs::create_dir_all(&scope.cursor_dir).map_err(|e| {
+        CliError::runtime(
+            &format!("could not create {}", scope.cursor_dir.display()),
+            e,
+        )
+    })?;
+
+    let command = hook_command(&exe, config_path.as_deref(), args.shadow);
+    let owned_hooks = merge_hooks(&mut hooks_doc, &hooks_path, &command, args.shadow)?;
+    let hooks_written = render(&hooks_doc);
+
+    let mut sidecar = Sidecar {
+        scope: scope.label.clone(),
+        installed_ms: super::now_ms(),
+        files: Vec::new(),
+        config: config_path.clone(),
+        config_written: needs_copy,
+        allow_list: None,
+        allow_entries: Vec::new(),
+        shadow: args.shadow,
+    };
+
+    changes.write(&hooks_path, &hooks_written)?;
+    sidecar.files.push(FileClaim {
+        path: hooks_path.clone(),
+        original: hooks_text,
+        written: hooks_written,
+        entries: owned_hooks,
+    });
+
+    if add_server {
+        let servers = mcp_doc
+            .entry("mcpServers")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(servers) = servers {
+            servers.insert(crate::wrap::mcp::SERVER_NAME.into(), server.clone());
+        }
+        let written = render(&mcp_doc);
+        changes.write(&mcp_path, &written)?;
+        sidecar.files.push(FileClaim {
+            path: mcp_path.clone(),
+            original: mcp_text,
+            written,
+            entries: vec![Owned {
+                section: "mcpServers".into(),
+                key: crate::wrap::mcp::SERVER_NAME.into(),
+                value: server,
+            }],
+        });
+    }
+
+    if args.allow_list
+        && let Some(home) = super::cursor::cursor_home()
+    {
+        let cli = home.join("cli-config.json");
+        let added = add_allow(&cli, &allow_entries(&exe), changes)?;
+        if !added.is_empty() {
+            eprintln!(
+                "  allow-list: added {} to {}",
+                added.join(", "),
+                cli.display()
+            );
+            sidecar.allow_list = Some(cli);
+            sidecar.allow_entries = added;
+        }
+    }
+
+    save_sidecar(&scope.sidecar, &sidecar)?;
+
+    report_install(&scope, &sidecar, &config, &exe);
+    Ok(())
+}
+
+fn report_install(scope: &Scope, sidecar: &Sidecar, config: &Config, exe: &Path) {
+    eprintln!(
+        "kompressor: Cursor hooks installed ({}{})",
+        scope.label,
+        if sidecar.shadow {
+            ", shadow: measuring only"
+        } else {
+            ""
+        }
+    );
+    eprintln!("  {}", scope.cursor_dir.join("hooks.json").display());
+    if !sidecar.shadow {
+        eprintln!(
+            "  {}  (server {})",
+            scope.cursor_dir.join("mcp.json").display(),
+            crate::wrap::mcp::SERVER_NAME
+        );
+    }
+    if let Some(config) = &sidecar.config {
+        eprintln!("  configuration: {}", config.display());
+    }
+    if config.hooks.cursor.shell.enabled
+        && config.hooks.cursor.shell.only_when_approved
+        && !shell_would_run(exe)
+    {
+        eprintln!(
+            "  shell output: idle until the Cursor CLI would run the rewritten command. Its \
+             allow-list judges the command word literally: add {} to it, or rerun with \
+             --allow-list to have them added (or set approvalMode to unrestricted). A \
+             workspace .cursor/cli.json that sets permissions.allow replaces the global \
+             list, so the entries belong there too.",
+            allow_entries(exe).join(", ")
+        );
+    }
+    eprintln!("  `kompressor hook status cursor` shows when a hook last ran.");
+}
+
+fn check_hooks(hooks_path: &Path, hooks_doc: &Map<String, Value>, force: bool) -> CliResult {
     let existing_hooks = hooks_doc
         .get("hooks")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    if !args.force {
+    if !force {
         // Our own hooks in another file Cursor reads: both sets would run on
         // every event. Measured on CLI 2026.11.22 with a user and a project
         // install at once — each MCP result was recorded twice, and the
         // losing shell rewrite left its capture file behind.
-        let elsewhere: Vec<String> = other_hook_files(&hooks_path)
+        let elsewhere: Vec<String> = other_hook_files(hooks_path)
             .into_iter()
             .filter(|path| hook_entries_in(path).iter().any(|(_, e)| is_ours(e)))
             .map(|path| path.display().to_string())
@@ -391,7 +560,7 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
             .collect();
         // The other files Cursor reads count as well: a rewriter in the
         // workspace or the enterprise file collides just the same.
-        for path in other_hook_files(&hooks_path) {
+        for path in other_hook_files(hooks_path) {
             for (event, entry) in hook_entries_in(&path) {
                 if event == "preToolUse" && !is_ours(&entry) && matches_shell(&entry) {
                     let command = entry.get("command").and_then(Value::as_str).unwrap_or("?");
@@ -409,46 +578,15 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
             )));
         }
     }
-    let mcp_text = read_text(&mcp_path)?;
-    let mut mcp_doc = parse_object(&mcp_path, mcp_text.as_deref())?;
-    let server = mcp_entry(
-        &exe,
-        if needs_copy {
-            Some(scope.pinned_config.as_path())
-        } else {
-            source.as_deref()
-        },
-    );
-    if !args.shadow
-        && let Some(present) = mcp_doc
-            .get("mcpServers")
-            .and_then(|s| s.get(crate::wrap::mcp::SERVER_NAME))
-        && present != &server
-    {
-        return Err(CliError::Usage(format!(
-            "{} already registers a server named {} that this did not write; nothing was \
-             written. Remove or rename it first.",
-            mcp_path.display(),
-            crate::wrap::mcp::SERVER_NAME
-        )));
-    }
+    Ok(())
+}
 
-    // Now write. The statistics database first: see `prepare_stats`.
-    super::prepare_stats(&config);
-    let config_path = if needs_copy {
-        write_pinned(&config, &scope.pinned_config)?;
-        Some(scope.pinned_config.clone())
-    } else {
-        source.clone()
-    };
-    std::fs::create_dir_all(&scope.cursor_dir).map_err(|e| {
-        CliError::runtime(
-            &format!("could not create {}", scope.cursor_dir.display()),
-            e,
-        )
-    })?;
-
-    let command = hook_command(&exe, config_path.as_deref(), args.shadow);
+fn merge_hooks(
+    hooks_doc: &mut Map<String, Value>,
+    hooks_path: &Path,
+    command: &str,
+    shadow: bool,
+) -> Result<Vec<Owned>, CliError> {
     let mut owned_hooks = Vec::new();
     hooks_doc.entry("version").or_insert(json!(1));
     let hooks = hooks_doc
@@ -460,7 +598,7 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
             hooks_path.display()
         )));
     };
-    for (event, entry) in hook_entries(&command, args.shadow) {
+    for (event, entry) in hook_entries(command, shadow) {
         let list = hooks.entry(event.clone()).or_insert_with(|| json!([]));
         let Value::Array(list) = list else {
             return Err(CliError::Usage(format!(
@@ -475,107 +613,7 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
             value: entry,
         });
     }
-    let hooks_written = render(&hooks_doc);
-
-    let mut sidecar = Sidecar {
-        scope: scope.label.clone(),
-        installed_ms: super::now_ms(),
-        files: Vec::new(),
-        config: config_path.clone(),
-        config_written: needs_copy,
-        allow_list: None,
-        allow_entries: Vec::new(),
-        shadow: args.shadow,
-    };
-
-    write_file(&hooks_path, &hooks_written)?;
-    sidecar.files.push(FileClaim {
-        path: hooks_path.clone(),
-        original: hooks_text,
-        written: hooks_written,
-        entries: owned_hooks,
-    });
-
-    if !args.shadow {
-        let server = mcp_entry(&exe, config_path.as_deref());
-        let servers = mcp_doc
-            .entry("mcpServers")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(servers) = servers {
-            servers.insert(crate::wrap::mcp::SERVER_NAME.into(), server.clone());
-        }
-        let written = render(&mcp_doc);
-        write_file(&mcp_path, &written)?;
-        sidecar.files.push(FileClaim {
-            path: mcp_path.clone(),
-            original: mcp_text,
-            written,
-            entries: vec![Owned {
-                section: "mcpServers".into(),
-                key: crate::wrap::mcp::SERVER_NAME.into(),
-                value: server,
-            }],
-        });
-    }
-
-    if args.allow_list
-        && let Some(home) = super::cursor::cursor_home()
-    {
-        let cli = home.join("cli-config.json");
-        let added = add_allow(&cli, &allow_entries(&exe))?;
-        if !added.is_empty() {
-            eprintln!(
-                "  allow-list: added {} to {}",
-                added.join(", "),
-                cli.display()
-            );
-            sidecar.allow_list = Some(cli);
-            sidecar.allow_entries = added;
-        }
-    }
-
-    save_sidecar(&scope.sidecar, &sidecar)?;
-
-    eprintln!(
-        "kompressor: Cursor hooks installed ({}{})",
-        scope.label,
-        if args.shadow {
-            ", shadow: measuring only"
-        } else {
-            ""
-        }
-    );
-    eprintln!("  {}", hooks_path.display());
-    if !args.shadow {
-        eprintln!(
-            "  {}  (server {})",
-            mcp_path.display(),
-            crate::wrap::mcp::SERVER_NAME
-        );
-    }
-    if let Some(config) = &config_path {
-        eprintln!("  configuration: {}", config.display());
-    }
-    if config.hooks.cursor.shell.enabled
-        && config.hooks.cursor.shell.only_when_approved
-        && !shell_would_run(&exe)
-    {
-        eprintln!(
-            "  shell output: idle until the Cursor CLI would run the rewritten command. Its \
-             allow-list judges the command word literally: add {} to it, or rerun with \
-             --allow-list to have them added (or set approvalMode to unrestricted). A \
-             workspace .cursor/cli.json that sets permissions.allow replaces the global \
-             list, so the entries belong there too.",
-            allow_entries(&exe).join(", ")
-        );
-    }
-    eprintln!("  `kompressor hook status cursor` shows when a hook last ran.");
-    Ok(())
-}
-
-fn write_file(path: &Path, text: &str) -> CliResult {
-    std::fs::write(path, text)
-        .map_err(|e| CliError::runtime(&format!("could not write {}", path.display()), e))
+    Ok(owned_hooks)
 }
 
 fn save_sidecar(path: &Path, sidecar: &Sidecar) -> CliResult {
@@ -634,7 +672,11 @@ fn allow_entries(exe: &Path) -> Vec<String> {
 }
 
 /// Add `entries` to the CLI's allow-list; the ones that were not there yet.
-fn add_allow(path: &Path, entries: &[String]) -> Result<Vec<String>, CliError> {
+fn add_allow(
+    path: &Path,
+    entries: &[String],
+    changes: &mut Changes,
+) -> Result<Vec<String>, CliError> {
     let text = read_text(path)?;
     let mut doc = parse_object(path, text.as_deref())?;
     let permissions = doc
@@ -645,7 +687,10 @@ fn add_allow(path: &Path, entries: &[String]) -> Result<Vec<String>, CliError> {
         .map(|p| p.entry("allow").or_insert_with(|| json!([])))
         .and_then(Value::as_array_mut)
     else {
-        return Ok(Vec::new());
+        return Err(CliError::Usage(format!(
+            "{}: expected permissions.allow to be an array",
+            path.display()
+        )));
     };
     let added: Vec<String> = entries
         .iter()
@@ -656,20 +701,18 @@ fn add_allow(path: &Path, entries: &[String]) -> Result<Vec<String>, CliError> {
         return Ok(added);
     }
     allow.extend(added.iter().map(|entry| json!(entry)));
-    write_file(path, &render(&doc))?;
+    changes.write(path, &render(&doc))?;
     Ok(added)
 }
 
 const ALLOW_ENTRY: &str = "Shell(kompressor)";
 
 /// Remove exactly the entries an install added.
-fn remove_allow(path: &Path, entries: &[String]) {
-    let Ok(Some(text)) = read_text(path) else {
-        return;
+fn remove_allow(path: &Path, entries: &[String], changes: &mut Changes) -> CliResult {
+    let Some(text) = read_text(path)? else {
+        return Ok(());
     };
-    let Ok(mut doc) = parse_object(path, Some(&text)) else {
-        return;
-    };
+    let mut doc = parse_object(path, Some(&text))?;
     if let Some(allow) = doc
         .get_mut("permissions")
         .and_then(|p| p.get_mut("allow"))
@@ -678,9 +721,10 @@ fn remove_allow(path: &Path, entries: &[String]) {
         let before = allow.len();
         allow.retain(|v| !entries.iter().any(|entry| v == entry.as_str()));
         if allow.len() != before {
-            let _ = write_file(path, &render(&doc));
+            changes.write(path, &render(&doc))?;
         }
     }
+    Ok(())
 }
 
 /// Write the plugin directory `wrap cursor-agent` passes with `--plugin-dir`.

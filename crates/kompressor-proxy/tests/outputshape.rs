@@ -340,10 +340,16 @@ mod openai {
     async fn an_openai_conversation_first_seen_under_way_is_outside_the_experiment() {
         let harness = Harness::with(shaping).await;
         answering_openai(&harness).await;
+        let prior = responses(4, 4);
+        harness.post("/v1/responses", &prior).await;
+        assert_eq!(
+            harness.upstream_json().await[0]["instructions"],
+            prior["instructions"]
+        );
         let body = chat(3, 4);
         harness.post("/v1/chat/completions", &body).await;
         assert_eq!(
-            harness.upstream_json().await[0]["messages"],
+            harness.upstream_json().await[1]["messages"],
             body["messages"]
         );
         assert!(

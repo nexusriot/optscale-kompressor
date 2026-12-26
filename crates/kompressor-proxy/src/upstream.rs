@@ -241,7 +241,9 @@ impl Outbound {
             request = request.timeout(timeout);
         }
         let began = Instant::now();
-        let result = request.send().await;
+        // Errors reach tracing and persistent stats, including retry failures.
+        // The request URL can carry a provider key in its query.
+        let result = request.send().await.map_err(reqwest::Error::without_url);
         if let Ok(response) = &result {
             // Which address answered, so a connection on a route the network
             // has left can be seen for what it is.
@@ -312,7 +314,7 @@ impl std::fmt::Display for BodyError {
 
 impl From<reqwest::Error> for BodyError {
     fn from(error: reqwest::Error) -> Self {
-        BodyError::Transport(error)
+        BodyError::Transport(error.without_url())
     }
 }
 
@@ -410,7 +412,11 @@ async fn sniff(response: reqwest::Response) -> reqwest::Result<Sniffed> {
     };
     let mut response = response;
     let mut read = bytes::BytesMut::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if chunk.len() > REFUSAL_SNIFF_LIMIT - read.len() {
             use futures_util::StreamExt;
             // Relay the crossing chunk directly. It can be much larger than

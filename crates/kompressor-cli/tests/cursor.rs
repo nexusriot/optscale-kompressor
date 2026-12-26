@@ -1192,3 +1192,6 @@ fn a_rival_rewriter_in_the_workspace_file_is_caught_too() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("rtk rewrite (in"));
 }
+
+#[path = "cursor/install.rs"]
+mod install_tests;

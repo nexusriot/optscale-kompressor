@@ -187,7 +187,7 @@ fn upstreams_check(config: &Config) -> Check {
             format!(
                 "{} → {}",
                 if u.name.is_empty() { "?" } else { &u.name },
-                u.base_url
+                kompressor_core::config::diagnostic_url(&u.base_url)
             )
         })
         .collect();

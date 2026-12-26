@@ -127,7 +127,16 @@ fn loopback_and_listed_hosts_go_direct() {
 
 #[test]
 fn bypass_entries_that_are_not_hosts_are_refused() {
-    for bad in ["", "a/b", "host:80", "10.0.0.1/x", "::1/129", "two words"] {
+    for bad in [
+        "",
+        "a/b",
+        "host:80",
+        "10.0.0.1/x",
+        "::1/129",
+        "two words",
+        "host,*",
+        ".*",
+    ] {
         let config = NetworkConfig {
             socks5: "socks5h://proxy".into(),
             no_proxy: vec![bad.into()],
@@ -475,4 +484,59 @@ fn a_direct_route_leaves_a_client_builder_alone() {
         .unwrap()
         .build()
         .unwrap();
+}
+
+#[tokio::test]
+async fn http_bypass_honors_absolute_dns_names_and_bracketed_networks() {
+    let origin = http_origin("direct");
+    let server = SocksServer::open();
+    let route = NetworkConfig {
+        socks5: server.url(),
+        no_proxy: vec![".INTERNAL.".into(), "[::1]/128".into()],
+        ..NetworkConfig::default()
+    }
+    .outbound()
+    .unwrap();
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
+    for name in ["service.internal", "service.internal.", "localhost."] {
+        builder = builder.resolve(name, ([127, 0, 0, 1], origin).into());
+    }
+    let client = route.apply(builder).unwrap().build().unwrap();
+    for host in ["service.internal", "service.internal.", "localhost."] {
+        let response = client
+            .get(format!("http://{host}:{origin}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "direct");
+    }
+    assert!(server.seen().is_empty());
+}
+
+#[tokio::test]
+async fn http_wildcard_and_bracketed_ipv6_bypass_literal_ips() {
+    // Bind locally, and use a mapped address so this never needs external DNS.
+    let origin = http_origin("direct");
+    let server = SocksServer::open();
+    for entry in ["*", "[::ffff:127.0.0.1]/128"] {
+        let route = NetworkConfig {
+            socks5: server.url(),
+            no_proxy: vec![entry.into()],
+            ..NetworkConfig::default()
+        }
+        .outbound()
+        .unwrap();
+        let client = route
+            .apply(reqwest::Client::builder())
+            .unwrap()
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://[::ffff:127.0.0.1]:{origin}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "direct");
+        assert!(server.seen().is_empty(), "{entry}");
+    }
 }

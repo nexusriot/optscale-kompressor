@@ -135,15 +135,31 @@ pub fn defer_tools(tools: &mut Vec<Value>, keep: &[String], min_tools: usize) ->
     if tools.iter().all(|tool| resident(tool, &keep)) {
         return None;
     }
+    // Without a resident custom tool there is nowhere to move a
+    // breakpoint. Leave the catalogue intact instead of silently dropping
+    // the client's cache policy.
+    let can_hold_marker = |tool: &Value| {
+        tool.get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind == "custom")
+            && tool.is_object()
+    };
+    if tools
+        .iter()
+        .any(|tool| !resident(tool, &keep) && tool.get("cache_control").is_some())
+        && !tools
+            .iter()
+            .any(|tool| resident(tool, &keep) && can_hold_marker(tool))
+    {
+        return None;
+    }
     let mut deferred = Deferred::default();
     let mut moved_marker: Option<Value> = None;
     let mut resident_marked = false;
     let mut last_resident: Option<usize> = None;
     for (index, tool) in tools.iter_mut().enumerate() {
         if resident(tool, &keep) {
-            if tool.get("type").and_then(Value::as_str).is_none()
-                || tool.get("type").and_then(Value::as_str) == Some("custom")
-            {
+            if can_hold_marker(tool) {
                 last_resident = Some(index);
                 resident_marked |= tool.get("cache_control").is_some();
             }
@@ -381,6 +397,16 @@ mod tests {
             .count();
         assert_eq!(marks, 1, "breakpoint count unchanged");
         assert!(tools.last().unwrap().get("cache_control").is_none());
+    }
+
+    #[test]
+    fn a_catalogue_without_a_resident_destination_keeps_its_breakpoint() {
+        let mut tools = catalogue(14);
+        tools[16]["cache_control"] = json!({"type":"ephemeral", "ttl":"1h"});
+        tools.push(json!({"type":"web_search_20250305","name":"web_search"}));
+        let before = tools.clone();
+        assert!(defer_tools(&mut tools, &[], 12).is_none());
+        assert_eq!(tools, before);
     }
 
     #[test]

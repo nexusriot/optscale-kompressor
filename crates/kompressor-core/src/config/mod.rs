@@ -19,6 +19,7 @@ mod policy;
 mod providers;
 mod proxy;
 mod redact;
+pub use redact::diagnostic_url;
 mod server;
 mod storage;
 mod upstream;

@@ -1,8 +1,4 @@
 {
-  "function crates/kompressor-cli/src/hook/install/mod.rs::install": {
-    "lines": 257,
-    "reason": "Cursor hook install, written before the size limits and carried over the merge unedited; to be split in a change of its own."
-  },
   "function crates/kompressor-cli/src/hook/shell.rs::scan": {
     "lines": 355,
     "reason": "One shell-command scanner: a single state machine over the command text, written before the size limits and carried over the merge unedited."

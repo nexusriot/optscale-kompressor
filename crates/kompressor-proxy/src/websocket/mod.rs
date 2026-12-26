@@ -94,6 +94,9 @@ pub async fn relay(
         Ok(outbound) => pump::dial(&url, headers, within, &outbound).await,
         Err(error) => Err(DialError::Unreachable(error.to_string())),
     };
+    // The handshake needs the query, but logs and stats must never carry
+    // credentials from it, even when the handshake was refused.
+    let url = kompressor_core::config::diagnostic_url(&url);
     let upstream = match dialled {
         Ok(upstream) => upstream,
         Err(error) => {

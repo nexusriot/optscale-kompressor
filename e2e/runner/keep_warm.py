@@ -160,6 +160,12 @@ def keep_warm() -> None:
     budgets = [p["body"]["max_tokens"] for p in pings_seen()]
     check(budgets == [1],
           "[keep-warm] another conversation on that upstream starts at one token", str(budgets))
+    # Resetting the mock's log does not cancel the proxy's timer. Account for
+    # both remaining pings before measuring the next conversation in isolation.
+    time.sleep(interval * 2 + 2)
+    budgets = [p["body"]["max_tokens"] for p in pings_seen()]
+    check(budgets == [1, 1, 1],
+          "[keep-warm] the remembered budget holds through the ping cap", str(budgets))
 
     # 8. A tool_use stop on one-hour entries: one ping, at the one-hour delay
     # (`cache_keep_warm_one_hour`, 5s here), not one every interval.

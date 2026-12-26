@@ -2,6 +2,25 @@
 
 use super::Config;
 
+/// Omit credentials, query parameters and fragments from endpoint diagnostics.
+pub fn diagnostic_url(value: &str) -> String {
+    let bare = value.split(['?', '#']).next().unwrap_or_default();
+    if !bare.contains('@') {
+        return bare.to_owned();
+    }
+    let Ok(mut url) = url::Url::parse(bare) else {
+        return "<redacted>".into();
+    };
+    if url.set_password(None).is_err() || url.set_username("").is_err() {
+        return "<redacted>".into();
+    }
+    let mut shown = url.to_string();
+    if !bare.ends_with('/') && url.path() == "/" {
+        shown.pop();
+    }
+    shown
+}
+
 impl Config {
     /// The config as TOML, with secrets replaced.
     pub fn redacted_toml(&self) -> String {
@@ -27,7 +46,12 @@ impl Config {
             copy.network.socks5_password = "<redacted>".to_string();
         }
         copy.network.socks5 = crate::network::redact_url_password(&copy.network.socks5);
+        copy.maintenance.s3.endpoint = diagnostic_url(&copy.maintenance.s3.endpoint);
         for upstream in &mut copy.proxy.upstreams {
+            upstream.base_url = diagnostic_url(&upstream.base_url);
+            if let Some(subscription) = &mut upstream.subscription {
+                subscription.base_url = diagnostic_url(&subscription.base_url);
+            }
             for value in upstream.headers.values_mut() {
                 *value = "<redacted>".to_string();
             }

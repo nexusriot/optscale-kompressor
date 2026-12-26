@@ -84,7 +84,7 @@ impl Recorder {
                 .unwrap_or("passthrough")
                 .to_string(),
             model: prepared.model.clone(),
-            upstream: upstream.to_string(),
+            upstream: kompressor_core::config::diagnostic_url(upstream),
             status: None,
             stream: prepared.stream,
             // Recorded because a stripped usage frame is a request the client

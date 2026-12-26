@@ -227,9 +227,7 @@ impl Config {
 
 fn validate_upstream_url(value: &str, name: &str, allow_insecure: bool) -> Result<(), ConfigError> {
     let url = url::Url::parse(value).map_err(|error| {
-        ConfigError::Invalid(format!(
-            "upstream {name:?} has invalid base_url {value:?}: {error}"
-        ))
+        ConfigError::Invalid(format!("upstream {name:?} has invalid base_url: {error}"))
     })?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
@@ -241,10 +239,10 @@ fn validate_upstream_url(value: &str, name: &str, allow_insecure: bool) -> Resul
         "https" => Ok(()),
         "http" if allow_insecure || loopback => Ok(()),
         "http" => Err(ConfigError::Invalid(format!(
-            "upstream {name:?} is plaintext ({value}); set proxy.allow_insecure_upstream if that is deliberate"
+            "upstream {name:?} is plaintext; set proxy.allow_insecure_upstream if that is deliberate"
         ))),
         _ => Err(ConfigError::Invalid(format!(
-            "upstream {name:?} must use http or https: {value}"
+            "upstream {name:?} must use http or https"
         ))),
     }
 }

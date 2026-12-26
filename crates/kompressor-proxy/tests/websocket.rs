@@ -501,7 +501,11 @@ async fn a_frame_that_is_not_a_request_is_relayed_untouched() {
 async fn a_relayed_session_is_recorded_as_a_request() {
     let upstream = echo_server().await;
     let (proxy, events) = proxy_recording_in_front_of(&upstream).await;
-    let mut socket = connect(&proxy).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{proxy}/v1/responses?access_token=private-key"
+    ))
+    .await
+    .unwrap();
     socket.send(Message::Text("hello".into())).await.unwrap();
     socket.send(Message::Close(None)).await.unwrap();
     // Drain until the far end hangs up, so the relay has finished.
@@ -530,6 +534,7 @@ async fn a_relayed_session_is_recorded_as_a_request() {
         Some(101),
         "the handshake succeeded, and 101 keeps relayed sessions separable from forwarded 200s"
     );
+    assert_eq!(row.upstream, format!("ws://{upstream}/v1/responses"));
     assert!(row.stream, "a websocket is a stream by construction");
     assert!(row.error.is_none(), "this session ended cleanly");
     assert!(

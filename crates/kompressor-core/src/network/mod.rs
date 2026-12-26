@@ -385,10 +385,24 @@ impl Outbound {
         if let Some((user, pass)) = &proxy.auth {
             built = built.basic_auth(user, pass);
         }
-        // reqwest's NO_PROXY grammar is the one `no_proxy` documents, so the
-        // list goes over as written, with loopback added.
-        let mut bypass: Vec<String> = vec!["localhost".into(), "127.0.0.0/8".into(), "::1".into()];
-        bypass.extend(self.bypass.iter().map(|rule| rule.source.clone()));
+        // reqwest matches literal IPs separately from domains (even "*"),
+        // and consumes unbracketed CIDRs. Render our parsed rules so HTTP
+        // bypasses the same destinations as raw TCP and WebSocket traffic.
+        let mut bypass: Vec<String> = vec![
+            "localhost".into(),
+            "localhost.".into(),
+            "127.0.0.0/8".into(),
+            "::1".into(),
+        ];
+        for rule in self.bypass.iter() {
+            match rule {
+                Bypass::Everything => {
+                    bypass.extend(["*".into(), "0.0.0.0/0".into(), "::/0".into()])
+                }
+                Bypass::Network(ip, bits) => bypass.push(format!("{ip}/{bits}")),
+                Bypass::Domain(name) => bypass.extend([name.clone(), format!("{name}.")]),
+            }
+        }
         Ok(Some(built.no_proxy(reqwest::NoProxy::from_string(
             &bypass.join(","),
         ))))
@@ -438,12 +452,7 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// One `no_proxy` entry.
-struct Bypass {
-    source: String,
-    rule: Rule,
-}
-
-enum Rule {
+enum Bypass {
     Everything,
     Network(IpAddr, u8),
     Domain(String),
@@ -454,7 +463,7 @@ impl Bypass {
         let source = entry.trim().to_string();
         let lower = source.to_ascii_lowercase();
         let rule = if lower == "*" {
-            Rule::Everything
+            Bypass::Everything
         } else if let Some((address, bits)) = lower.split_once('/') {
             let ip: IpAddr = address.trim_matches(['[', ']']).parse().map_err(|_| {
                 invalid(&format!(
@@ -471,32 +480,32 @@ impl Bypass {
                         "network.no_proxy entry {source:?} has a bad prefix length"
                     ))
                 })?;
-            Rule::Network(ip, bits)
+            Bypass::Network(ip, bits)
         } else if let Ok(ip) = lower.trim_matches(['[', ']']).parse::<IpAddr>() {
-            Rule::Network(ip, if ip.is_ipv4() { 32 } else { 128 })
+            Bypass::Network(ip, if ip.is_ipv4() { 32 } else { 128 })
         } else {
             let domain = lower.trim_start_matches('.').trim_end_matches('.');
-            if domain.is_empty() || domain.contains(['/', ':', ' ']) {
+            if domain.is_empty() || domain.contains(['/', ':', ' ', ',', '*']) {
                 return Err(invalid(&format!(
                     "network.no_proxy entry {source:?} is not a host, address or CIDR block"
                 )));
             }
-            Rule::Domain(domain.to_string())
+            Bypass::Domain(domain.to_string())
         };
-        Ok(Bypass { source, rule })
+        Ok(rule)
     }
 
     /// `host` is already lowercase, unbracketed and without a trailing dot.
     fn matches(&self, host: &str) -> bool {
-        match &self.rule {
-            Rule::Everything => true,
-            Rule::Domain(domain) => {
+        match self {
+            Bypass::Everything => true,
+            Bypass::Domain(domain) => {
                 host == domain
                     || host
                         .strip_suffix(domain.as_str())
                         .is_some_and(|rest| rest.ends_with('.'))
             }
-            Rule::Network(network, bits) => match (host.parse::<IpAddr>(), network) {
+            Bypass::Network(network, bits) => match (host.parse::<IpAddr>(), network) {
                 (Ok(IpAddr::V4(ip)), IpAddr::V4(net)) => {
                     prefix_equal(&ip.octets(), &net.octets(), *bits)
                 }

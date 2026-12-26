@@ -133,7 +133,7 @@ pub(super) async fn send(state: &ProxyState, ping: &mut Ping, sent: u32) -> Outc
     };
     let outcome = match result {
         Err(error) => {
-            event.error = Some(error.to_string());
+            event.error = Some(error.without_url().to_string());
             Outcome::Stop
         }
         Ok(response) => {

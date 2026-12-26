@@ -12,11 +12,11 @@ pub(crate) fn uninstall(project: bool) -> CliResult {
         );
         return Ok(());
     }
-    remove(&scope, false)
+    Changes::run(|changes| remove(&scope, false, changes))
 }
 
 /// Undo what the sidecar records. `quiet` for a reinstall.
-pub(super) fn remove(scope: &Scope, quiet: bool) -> CliResult {
+pub(super) fn remove(scope: &Scope, quiet: bool, changes: &mut Changes) -> CliResult {
     let Some(sidecar) = load_sidecar(&scope.sidecar)? else {
         return Ok(());
     };
@@ -25,9 +25,9 @@ pub(super) fn remove(scope: &Scope, quiet: bool) -> CliResult {
         let current = read_text(&claim.path)?;
         match current {
             Some(ref text) if *text == claim.written => match &claim.original {
-                Some(original) => write_file(&claim.path, original)?,
+                Some(original) => changes.write(&claim.path, original)?,
                 None => {
-                    let _ = std::fs::remove_file(&claim.path);
+                    changes.delete(&claim.path, false)?;
                 }
             },
             None => {}
@@ -44,7 +44,7 @@ pub(super) fn remove(scope: &Scope, quiet: bool) -> CliResult {
                         ));
                     }
                 }
-                write_file(&claim.path, &render(&doc))?;
+                changes.write(&claim.path, &render(&doc))?;
             }
         }
     }
@@ -55,14 +55,14 @@ pub(super) fn remove(scope: &Scope, quiet: bool) -> CliResult {
         } else {
             sidecar.allow_entries.clone()
         };
-        remove_allow(cli, &entries);
+        remove_allow(cli, &entries, changes)?;
     }
     if sidecar.config_written
         && let Some(config) = &sidecar.config
     {
-        let _ = std::fs::remove_file(config);
+        changes.delete(config, true)?;
     }
-    let _ = std::fs::remove_file(&scope.sidecar);
+    changes.delete(&scope.sidecar, true)?;
     if !quiet {
         eprintln!("kompressor: Cursor hooks removed ({})", scope.label);
     }

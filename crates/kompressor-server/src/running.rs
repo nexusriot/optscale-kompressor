@@ -145,7 +145,7 @@ pub(crate) fn running(core: &AppCore, load: Load) -> Running {
             .map(|upstream| Upstream {
                 name: upstream.name.clone(),
                 path_prefix: upstream.path_prefix.clone(),
-                base_url: without_credentials(&upstream.base_url),
+                base_url: kompressor_core::config::diagnostic_url(&upstream.base_url),
                 api_family: upstream.api_family.clone(),
             })
             .collect(),
@@ -174,18 +174,6 @@ fn predicts(core: &AppCore) -> bool {
         .map(|provider| core.config_for(Some(provider)))
         .chain([core.config()])
         .any(|config| config.proxy.cold_recompact == ColdRecompact::Predicted)
-}
-
-/// `base_url` with any `user:password@` taken out of it.
-fn without_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
-        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-        None => url.to_string(),
-    }
 }
 
 fn shown(value: &Value) -> String {
@@ -320,14 +308,14 @@ mod tests {
     }
 
     #[test]
-    fn an_address_loses_its_credentials_and_nothing_else() {
+    fn an_address_loses_credentials_and_query() {
         for (given, shown) in [
             ("https://api.anthropic.com", "https://api.anthropic.com"),
             ("https://user:pass@host:8443/v1", "https://host:8443/v1"),
-            ("https://host/path?to=a@b", "https://host/path?to=a@b"),
+            ("https://host/path?to=a@b", "https://host/path"),
             ("not a url", "not a url"),
         ] {
-            assert_eq!(without_credentials(given), shown);
+            assert_eq!(kompressor_core::config::diagnostic_url(given), shown);
         }
     }
 

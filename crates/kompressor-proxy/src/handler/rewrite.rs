@@ -39,6 +39,7 @@ pub(super) struct Request<'a> {
     pub(super) headers: &'a HeaderMap,
     pub(super) request_id: &'a str,
     pub(super) provider: &'a str,
+    pub(super) path_model: Option<&'a str>,
     pub(super) conversation: Option<u64>,
     /// Whether this request will ask for one-hour cache entries, decided before
     /// compression so a promotion is priced at the write it will cost.
@@ -105,6 +106,9 @@ pub(super) async fn rewrite(request: &Request<'_>, body: Bytes) -> Prepared {
             .record(Stage::Walk, &"unrecognised request shape");
         return Prepared::passthrough(body, stream, None);
     };
+    if let Some(model) = request.path_model {
+        walk.model = Some(model.to_owned());
+    }
     let model = walk.model.clone();
 
     // The same estimator the engine uses. Gating here on a cheap `len/4` while
