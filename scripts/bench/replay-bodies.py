@@ -233,7 +233,7 @@ def write_config(out: Path, upstream_port: int, proxy_port: int, source: Path = 
                        mcp_listen="", stats_listen="", queue_timeout="600s"),
         "refs": dict(path=(out / "refs.db").as_posix()),
         "stats": dict(path=(out / "stats.db").as_posix()),
-        "proxy": dict(compress_timeout="600s", cache_keep_warm=False),
+        "proxy": dict(compress_timeout="600s", cache_keep_warm=False, state_path=""),
         # A scheduled backup would be written wherever the source said.
         "maintenance": dict(backup_dir=""),
     }
@@ -305,6 +305,8 @@ def isolated(text: str, out: Path, upstream: str, proxy_port: int) -> None:
         wrong.append("maintenance.backup_dir is set")
     if "intercept" in proxy:
         wrong.append("proxy.intercept is present")
+    if proxy.get("state_path"):
+        wrong.append("proxy.state_path is set")
     if proxy.get("cache_keep_warm") is not False:
         wrong.append("proxy.cache_keep_warm is not off")
     wrong += [f"proxy.providers.{name}.cache_keep_warm is on"

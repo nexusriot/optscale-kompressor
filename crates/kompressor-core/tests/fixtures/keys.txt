@@ -142,6 +142,7 @@ proxy.enabled
 proxy.force_usage
 proxy.frozen_prefix
 proxy.guard_thinking
+proxy.guard_thinking_prefix
 proxy.guard_upstream_body
 proxy.intercept
 proxy.intercept.alpn
@@ -155,6 +156,8 @@ proxy.matured_min_bytes
 proxy.matured_quiesce_turns
 proxy.matured_reads
 proxy.max_body_bytes
+proxy.message_memo
+proxy.message_memo_bytes
 proxy.min_tokens
 proxy.net_cost_gate
 proxy.net_cost_gate.expected_reads
@@ -168,12 +171,15 @@ proxy.prefix_cache_ttl
 proxy.prompt_cache_key
 proxy.prompt_cache_retention
 proxy.reasoning_elide_models
+proxy.record_tool_sizes
 proxy.retrieve_attach_siblings
 proxy.retrieve_execution
 proxy.retrieve_max_rounds
 proxy.retrieve_max_tokens_per_request
 proxy.retrieve_replay
 proxy.retrieve_tool
+proxy.sibling_gate
+proxy.sibling_gate_max_wait
 proxy.stale_read
 proxy.state_load
 proxy.state_path

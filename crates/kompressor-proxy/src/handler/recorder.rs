@@ -45,11 +45,20 @@ pub(crate) struct Recorder {
     pub(super) predicted_cold: bool,
     /// Each round's own usage, round 0 first, where the relay kept it.
     pub(crate) round_usage: Vec<Value>,
+    /// What the provider's answer said of this request's prefix.
+    pub(crate) answer: crate::diagnostics::Answer,
+    /// A restart may show on this request, for the answer to settle.
+    may_have_forgotten: Option<u64>,
+    guards: Arc<crate::guard::Guards>,
+    /// The sibling this request found writing its opening.
+    pub(super) behind: Option<crate::siblings::Behind>,
     /// What this request's retrieve loop appended, set by the path that ran
     /// it, and where to file it: `proxy.retrieve_replay`.
     pub(crate) exchange: Option<Vec<Value>>,
     pub(super) replay_anchor: Option<crate::replay::Anchor>,
     pub(super) replay: Arc<crate::replay::ReplayLedger>,
+    /// Told when the rounds of the retrieve loop will not be sent again.
+    drift: Arc<crate::drift::DriftTracker>,
     /// Counts this request among those under way for as long as it is.
     _under_way: kompressor_core::runtime::Entered,
 }
@@ -127,9 +136,14 @@ impl Recorder {
                 .recompacted
                 .is_some_and(|(kind, _)| kind == crate::recompact::Cold::Predicted),
             round_usage: Vec::new(),
+            answer: crate::diagnostics::Answer::default(),
+            may_have_forgotten: prepared.may_have_forgotten,
+            guards: state.guards.clone(),
+            behind: None,
             exchange: None,
             replay_anchor: prepared.replay_anchor,
             replay: state.replay.clone(),
+            drift: state.drift.clone(),
         }
     }
 
@@ -251,6 +265,30 @@ impl Recorder {
         }
     }
 
+    /// Whether the restart this request came after changed what a thinking
+    /// block is bound to: counted here and not when it was sent, because only
+    /// the answer tells. A request that got no verdict, for an overloaded
+    /// provider or a lost connection, is not counted.
+    fn settle_a_restart(&mut self, usage: Option<&Value>) {
+        let Some(since) = self.may_have_forgotten.take() else {
+            return;
+        };
+        let refused = self.event.status == Some(400);
+        // The first round's own figures: a later one writes what was fetched.
+        let not_read = self.round_usage.first().or(usage).map(|usage| {
+            let of = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            of("input_tokens").saturating_add(of("cache_creation_input_tokens"))
+        });
+        if let Some(seen) = self.event.prefix.as_mut()
+            && (refused || not_read.is_some())
+            && crate::thinkingprefix::forgot(seen, not_read, since)
+        {
+            let cause = crate::thinkingprefix::Cause::Restart.as_str();
+            seen.thinking_prefix = Some(cause.to_string());
+            self.guards.thinking_prefix(cause);
+        }
+    }
+
     pub(super) fn finish(
         mut self,
         status: Option<u16>,
@@ -280,11 +318,22 @@ impl Recorder {
             && let (Some(anchor), Some(exchange)) = (self.replay_anchor, self.exchange.take())
         {
             self.replay.record(anchor, exchange);
+        } else if rounds > 0
+            && let Some(prefix) = self.prefix
+        {
+            self.drift.hid_rounds(prefix, self.ticket);
         }
         self.event.error = error;
+        if let Some(seen) = self.event.prefix.as_mut() {
+            self.answer.file(seen);
+            if let Some(behind) = &self.behind {
+                behind.file(seen);
+            }
+        }
         if let Some(usage) = usage {
             self.read_usage(usage);
         }
+        self.settle_a_restart(usage);
         // The provider has answered with usage: the tracker is about to hold
         // what it says of the prefix as it now stands, so a recompaction this
         // conversation was waiting on is settled — by this request if it was

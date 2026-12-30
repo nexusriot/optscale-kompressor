@@ -133,3 +133,65 @@ fn a_background_schedule_covers_one_interval_past_its_last_ping() {
     };
     assert_eq!(schedule.covers_until(t0), t0 + Duration::from_secs(1_350));
 }
+
+#[test]
+fn a_restart_does_not_have_to_learn_the_returns_again() {
+    let interval = Duration::from_secs(270);
+    let sends = |keepwarm: &KeepWarm| -> Vec<bool> {
+        (1..=11)
+            .map(|ping| keepwarm.worth_sending(WaitKind::Tool, ping, 11, ODDS))
+            .collect()
+    };
+    let before = KeepWarm::default();
+    assert!(before.snapshot(interval).is_none(), "nothing counted yet");
+    let fresh = sends(&before);
+    for _ in 0..9 {
+        before.record_wait(WaitKind::Tool, interval, None);
+    }
+    assert_ne!(sends(&before), fresh, "nine waits are enough to stop on");
+
+    let saved = serde_json::to_vec(&before.snapshot(interval).unwrap()).unwrap();
+    let record: ReturnsRecord = serde_json::from_slice(&saved).unwrap();
+    let after = KeepWarm::default();
+    after
+        .restore(&record, interval, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(sends(&after), sends(&before));
+    let (waits, age) = after.counted();
+    assert_eq!((waits, age.as_secs()), (9, 60));
+
+    // The age goes on across the next save, so habits fade however short the
+    // life of each process: 15 days in all is one half-life and a day.
+    let day = Duration::from_secs(24 * 3600);
+    let saved = after.snapshot(interval).unwrap();
+    let later = KeepWarm::default();
+    later.restore(&saved, interval, 15 * day).unwrap();
+    let (waits, age) = later.counted();
+    assert_eq!(waits, 4);
+    assert!((day..day * 2).contains(&age), "{age:?}");
+}
+
+#[test]
+fn returns_counted_otherwise_are_not_taken_up() {
+    let interval = Duration::from_secs(270);
+    let counted = KeepWarm::default();
+    counted.record_wait(WaitKind::Background, interval, Some(interval));
+    let saved = serde_json::to_value(counted.snapshot(interval).unwrap()).unwrap();
+    let restore = |record: serde_json::Value, interval| {
+        let keepwarm = KeepWarm::default();
+        let record: ReturnsRecord = serde_json::from_value(record).unwrap();
+        let restored = keepwarm.restore(&record, interval, Duration::ZERO);
+        (restored.is_ok(), keepwarm.counted().0)
+    };
+    assert_eq!(restore(saved.clone(), interval), (true, 1));
+    assert_eq!(
+        restore(saved.clone(), interval + Duration::from_secs(1)),
+        (false, 0)
+    );
+    let mut short = saved.clone();
+    short["tool"]["outlived"] = serde_json::json!([1, 2]);
+    assert_eq!(restore(short, interval), (false, 0));
+    let mut impossible = saved;
+    impossible["tool"]["returned"][3] = 7.into();
+    assert_eq!(restore(impossible, interval), (false, 0));
+}

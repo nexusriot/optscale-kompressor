@@ -193,6 +193,10 @@ fn the_shipped_configurations_scope_the_measured_settings_to_claude() {
         let config = parse(name, text);
         assert!(config.proxy.websocket_relay, "{name}");
         assert!(config.proxy.intercept.listen.is_some(), "{name}");
+        assert!(
+            config.proxy.state_path.ends_with("/proxy-state.json"),
+            "{name}: a restart keeps what it decided"
+        );
         let core = core(config);
 
         let anthropic = core.config_for(Some("anthropic"));
@@ -207,12 +211,17 @@ fn the_shipped_configurations_scope_the_measured_settings_to_claude() {
             "{name}"
         );
         assert_eq!(anthropic.proxy.cache_ttl, CacheTtl::Adaptive, "{name}");
+        assert!(
+            anthropic.proxy.retrieve_replay,
+            "{name}: a hidden retrieve round that vanishes is a refused request"
+        );
         assert!(!anthropic.engine.enable_code_aware, "{name}");
         assert_eq!(anthropic.engine.min_elision_saving_chars, 4000, "{name}");
 
         let openai = core.config_for(Some("openai"));
         assert_eq!(openai.proxy.frozen_prefix, FrozenPrefix::Marker, "{name}");
         assert_eq!(openai.proxy.cache_ttl, CacheTtl::Default, "{name}");
+        assert!(!openai.proxy.retrieve_replay, "{name}");
         assert!(openai.engine.enable_code_aware, "{name}");
         assert_eq!(openai.engine.min_elision_saving_chars, 0, "{name}");
     }

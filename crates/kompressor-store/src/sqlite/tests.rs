@@ -15,6 +15,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::atomic::Ordering;
 use tempfile::TempDir;
 
+/// The batch as `first_unretained` is asked about it.
+fn sizes(refs: &[(RefId, String)]) -> Vec<(RefId, u64)> {
+    refs.iter()
+        .map(|(id, fragment)| (*id, fragment.len() as u64))
+        .collect()
+}
+
 fn meta() -> PutMeta {
     PutMeta::new(Kind::Log)
 }
@@ -247,12 +254,12 @@ fn a_batch_is_retained_only_when_every_fragment_is() {
     store
         .put_many(&tenant, &batch, &meta().with_ttl(5))
         .unwrap();
-    let check = |refs: &[(RefId, String)]| store.first_unretained(&tenant, refs).unwrap();
+    let check = |refs: &[(RefId, String)]| store.first_unretained(&tenant, &sizes(refs)).unwrap();
     assert_eq!(check(&[]), None);
     assert_eq!(check(&batch), None);
     assert_eq!(
         store
-            .first_unretained(&Tenant::new("other"), &batch)
+            .first_unretained(&Tenant::new("other"), &sizes(&batch))
             .unwrap(),
         Some(batch[0].0)
     );
@@ -1007,18 +1014,27 @@ fn batched_requests_keep_order_lifetimes_and_tenant_boundaries() {
         stored(&store),
         refs.iter().map(|(_, s)| s.len() as u64).sum::<u64>() - refs[1].1.len() as u64
     );
-    assert_eq!(store.first_unretained(&a, &refs).unwrap(), None);
-    assert_eq!(store.first_unretained(&b, &refs).unwrap(), Some(refs[0].0));
+    assert_eq!(store.first_unretained(&a, &sizes(&refs)).unwrap(), None);
+    assert_eq!(
+        store.first_unretained(&b, &sizes(&refs)).unwrap(),
+        Some(refs[0].0)
+    );
     let ids: Vec<_> = refs.iter().map(|r| r.0).collect();
     assert_eq!(store.touch_many(&b, &ids).unwrap(), 0);
     clock.advance(10);
     assert_eq!(store.touch_many(&a, &ids[..130]).unwrap(), 130);
     clock.advance(1);
-    assert_eq!(store.first_unretained(&a, &refs).unwrap(), Some(ids[130]));
+    assert_eq!(
+        store.first_unretained(&a, &sizes(&refs)).unwrap(),
+        Some(ids[130])
+    );
     assert_eq!(store.touch_many(&a, &ids).unwrap(), 130);
     refs[68].1.push('!');
     refs[69].1.push('!');
-    assert_eq!(store.first_unretained(&a, &refs).unwrap(), Some(ids[68]));
+    assert_eq!(
+        store.first_unretained(&a, &sizes(&refs)).unwrap(),
+        Some(ids[68])
+    );
 }
 
 #[test]
@@ -1047,7 +1063,10 @@ fn a_sixty_fragment_request_uses_bounded_sql_statements() {
         )
         .unwrap();
     store.put_many(&tenant, &refs, &meta()).unwrap();
-    assert_eq!(store.first_unretained(&tenant, &refs).unwrap(), None);
+    assert_eq!(
+        store.first_unretained(&tenant, &sizes(&refs)).unwrap(),
+        None
+    );
     assert_eq!(store.touch_many(&tenant, &ids).unwrap(), 60);
     let total = count.load(Ordering::Relaxed);
     assert!(

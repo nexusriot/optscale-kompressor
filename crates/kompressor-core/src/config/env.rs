@@ -1,5 +1,7 @@
 //! `KOMPRESSOR__…` variables over what the files said.
 
+mod memory;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -765,15 +767,7 @@ impl Config {
                 self.proxy.websocket_relay =
                     parse_bool_setting("proxy.websocket_relay", value, self.proxy.websocket_relay);
             }
-            "state_path" => self.proxy.state_path = value.to_string(),
-            "state_save_interval" => {
-                set_duration(&mut self.proxy.state_save_interval, field, value);
-            }
-            // Reachable from the environment because it is the rollback.
-            "state_load" => {
-                self.proxy.state_load =
-                    parse_bool_setting("proxy.state_load", value, self.proxy.state_load);
-            }
+            memory if self.apply_memory_field(memory, value) => {}
             provider if provider.starts_with("providers__") => {
                 self.apply_provider_override(provider, value);
             }

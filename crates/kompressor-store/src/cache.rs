@@ -349,7 +349,7 @@ impl<S: RefStore> RefStore for CachedRefStore<S> {
     fn first_unretained(
         &self,
         tenant: &Tenant,
-        refs: &[(RefId, String)],
+        refs: &[(RefId, u64)],
     ) -> Result<Option<RefId>, StoreError> {
         self.inner.first_unretained(tenant, refs)
     }

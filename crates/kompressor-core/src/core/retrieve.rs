@@ -154,7 +154,11 @@ impl AppCore {
         // fragment on every request — up to `max_ref_bytes` each, now a
         // mebibyte — for a difference the id already excludes.
         for (_, group) in &by_kind {
-            match self.refs.first_unretained(&identity.tenant, group) {
+            let sizes: Vec<_> = group
+                .iter()
+                .map(|(id, fragment)| (*id, fragment.len() as u64))
+                .collect();
+            match self.refs.first_unretained(&identity.tenant, &sizes) {
                 Ok(None) => {}
                 Ok(Some(id)) => {
                     tracing::warn!(handle = %id, "newly emitted fragment is not retrievable");

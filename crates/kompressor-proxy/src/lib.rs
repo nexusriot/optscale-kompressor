@@ -66,6 +66,7 @@ mod bodycapture;
 pub mod bodycodec;
 mod cachettl;
 pub mod client;
+mod diagnostics;
 pub mod drift;
 pub mod failopen;
 pub mod guard;
@@ -73,6 +74,7 @@ mod handler;
 pub mod headers;
 pub mod intercept;
 pub mod keepwarm;
+pub mod memo;
 pub mod mode;
 mod netgate;
 mod nonstream;
@@ -86,13 +88,16 @@ pub mod replay;
 mod retention;
 pub mod retrieve;
 pub mod route;
+pub mod siblings;
 pub mod sigv4;
 pub mod sse;
 pub mod stabilize;
 mod stream;
+mod thinkingprefix;
 pub mod tool;
 pub mod toolcompact;
 pub mod tooldefer;
+mod toolsizes;
 pub mod turn;
 mod upstream;
 pub mod websocket;
@@ -149,6 +154,12 @@ pub struct ProxyState {
     /// Whether each conversation's tools are deferred under
     /// `proxy.tools_defer`, decided when it is first seen.
     pub(crate) defer_policies: Arc<toolcompact::ToolPolicies>,
+    /// The tool lists already recorded, for `proxy.record_tool_sizes`.
+    pub(crate) tool_lists: Arc<toolsizes::ToolLists>,
+    /// What each conversation's messages became, for `proxy.message_memo`.
+    pub(crate) memos: Arc<memo::Memos>,
+    /// The openings being written, for `proxy.sibling_gate`.
+    pub(crate) siblings: Arc<siblings::Siblings>,
     /// The retrieve exchanges each conversation's loop answered, for
     /// `proxy.retrieve_replay`.
     pub(crate) replay: Arc<replay::ReplayLedger>,
@@ -190,6 +201,8 @@ impl ProxyState {
         let recompact = Arc::new(recompact::Recompact::default());
         let failopen = Arc::new(FailOpen::default());
         let guards = Arc::new(Guards::default());
+        let memos = Arc::new(memo::Memos::default());
+        let siblings = Arc::new(siblings::Siblings::default());
         // All of it lives in this process, which is what a restart costs
         // unless `proxy.state_path` keeps it (`persist`): the Maintenance page
         // asks for the count.
@@ -199,21 +212,41 @@ impl ProxyState {
             recompact.clone(),
             failopen.clone(),
             guards.clone(),
+            siblings.clone(),
+            memos.clone(),
         );
         core.runtime().holding(move || {
-            let (prefixes, keepwarm, recompact, failopen, guards) = &held;
+            let (prefixes, keepwarm, recompact, failopen, guards, siblings, memos) = &held;
+            let memo = memos.counts();
             let (conversations, frozen, one_hour) = prefixes.held();
+            let (thinking_prefix_trips, thinking_prefix_withheld) = guards.thinking_prefix_counts();
+            let (sibling_held, sibling_timeouts, sibling_wait_ms) = siblings.counts();
+            let (counted_waits, counted_for) = keepwarm.counted();
             kompressor_core::runtime::Held {
                 conversations,
                 frozen,
                 one_hour,
                 keep_warm: keepwarm.armed(),
                 zero_refusals: keepwarm.zero_refusals(),
+                counted_waits,
+                counted_for_s: counted_for.as_secs(),
                 recompacted: recompact.tracked(),
                 predicting: recompact.predicting(),
                 wrong_predictions: recompact.wrong_predictions(),
                 guard_trips: guards.total(),
                 guard_enforced: guards.enforced(),
+                thinking_prefix_trips,
+                thinking_prefix_withheld,
+                sibling_held,
+                sibling_timeouts,
+                sibling_wait_ms,
+                memo_conversations: memo.conversations,
+                memo_bytes: memo.bytes,
+                memo_taken: memo.taken,
+                memo_compressed: memo.compressed,
+                memo_rescued: memo.rescued,
+                memo_checked: memo.checked,
+                memo_different: memo.different,
                 failopen_after_compressed: failopen.count(Stage::AfterCompressed),
             }
         });
@@ -231,6 +264,9 @@ impl ProxyState {
             tool_policies: Arc::new(toolcompact::ToolPolicies::default()),
             output_shaping: Arc::new(outputshape::OutputShaping::default()),
             defer_policies: Arc::new(toolcompact::ToolPolicies::default()),
+            tool_lists: Arc::default(),
+            siblings,
+            memos,
             replay: Arc::new(replay::ReplayLedger::default()),
             encode_fault: Arc::default(),
             rewrite_fault: Arc::default(),
@@ -279,6 +315,18 @@ impl ProxyState {
     /// Per-stage fail-open counts, for `/metrics` and for tests.
     pub fn failopen(&self) -> Arc<FailOpen> {
         self.failopen.clone()
+    }
+
+    /// The compressed messages held for `proxy.message_memo`. Exposed on the
+    /// same terms as `failopen`.
+    pub fn memos(&self) -> Arc<memo::Memos> {
+        self.memos.clone()
+    }
+
+    /// The openings being written, and who waited for one. Exposed on the same
+    /// terms as `failopen`.
+    pub fn siblings(&self) -> Arc<siblings::Siblings> {
+        self.siblings.clone()
     }
 
     /// Stability guard trips, for tests and the Maintenance page. Exposed on

@@ -28,6 +28,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64 as Counter, Ordering};
 use std::time::Instant;
 
+/// The batch as `first_unretained` is asked about it.
+fn sizes(refs: &[(RefId, String)]) -> Vec<(RefId, u64)> {
+    refs.iter()
+        .map(|(id, fragment)| (*id, fragment.len() as u64))
+        .collect()
+}
+
 const NOW: u64 = 1_000_000;
 
 fn reset_peak() {
@@ -309,7 +316,12 @@ fn bench_retained() {
             assert_eq!(record.fragment.len(), fragment.len());
         }
     };
-    let batch = || assert_eq!(store.first_unretained(&tenant, &refs).unwrap(), None);
+    let batch = || {
+        assert_eq!(
+            store.first_unretained(&tenant, &sizes(&refs)).unwrap(),
+            None
+        )
+    };
     for (name, run) in [("one by one", &each as &dyn Fn()), ("batch", &batch)] {
         let mut times: Vec<u128> = (0..200)
             .map(|_| {
@@ -344,7 +356,12 @@ fn bench_request() {
             .collect();
         let ids: Vec<_> = refs.iter().map(|r| r.0).collect();
         let put = || store.put_many(&tenant, &refs, &meta).unwrap();
-        let verify = || assert_eq!(store.first_unretained(&tenant, &refs).unwrap(), None);
+        let verify = || {
+            assert_eq!(
+                store.first_unretained(&tenant, &sizes(&refs)).unwrap(),
+                None
+            )
+        };
         let touch = || assert_eq!(store.touch_many(&tenant, &ids).unwrap(), n);
         for (name, run) in [
             ("put", &put as &dyn Fn()),

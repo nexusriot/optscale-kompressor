@@ -14,7 +14,7 @@ mod retrieve;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kompressor_engine::messages::{CompressStats, Message};
+use kompressor_engine::messages::{CompressStats, Message, Remembered};
 use kompressor_engine::options::EngineOptionsPatch;
 use kompressor_engine::{EngineOptions, Mode, RefCollector};
 use kompressor_stats::writer::StatsSink;
@@ -67,6 +67,10 @@ pub struct Computed {
     original: Option<Vec<Message>>,
     time_ms: i64,
     engine_ms: f64,
+    /// What was made of each message, on a run given a memo.
+    pub remembered: Vec<Remembered>,
+    /// How many of the messages were taken from the memo.
+    pub recalled: usize,
 }
 
 /// A computed result whose fragments have been through the store.
@@ -87,6 +91,16 @@ pub struct Retained {
     /// Every fragment was retained and verified. When false, filing reverts
     /// the messages to the originals and records no saving.
     retained: bool,
+}
+
+impl Retained {
+    /// What to remember of each message, and how many were remembered
+    /// already. `None` when the fragments could not be stored, and the
+    /// originals go out instead.
+    pub fn take_remembered(&mut self) -> Option<(Vec<Remembered>, usize)> {
+        let made = std::mem::take(&mut self.computed.remembered);
+        self.retained.then_some((made, self.computed.recalled))
+    }
 }
 
 /// Where a compression came from, for attribution.

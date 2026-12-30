@@ -262,7 +262,7 @@ impl RefStore for SqliteRefStore {
     fn first_unretained(
         &self,
         tenant: &Tenant,
-        refs: &[(RefId, String)],
+        refs: &[(RefId, u64)],
     ) -> Result<Option<RefId>, StoreError> {
         if refs.is_empty() {
             return Ok(None);

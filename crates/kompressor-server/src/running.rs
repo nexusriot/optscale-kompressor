@@ -14,7 +14,7 @@ use serde_json::Value;
 
 /// The proxy settings that are off, or at a conservative value, unless a
 /// deployment chose otherwise: the ones worth seeing at a glance.
-const OPT_IN: [&str; 20] = [
+const OPT_IN: [&str; 24] = [
     "compress",
     "retrieve_tool",
     "frozen_prefix",
@@ -35,6 +35,10 @@ const OPT_IN: [&str; 20] = [
     "matured_reads",
     "state_path",
     "state_load",
+    "guard_thinking_prefix",
+    "message_memo",
+    "sibling_gate",
+    "record_tool_sizes",
 ];
 
 #[derive(Debug, Serialize)]

@@ -37,7 +37,7 @@ pub use maintenance::{MaintenanceConfig, S3Config};
 pub use mcp::{McpConfig, McpServerConfig};
 pub use policy::{
     CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, GuardMode, InterceptConfig, PromptCacheKey,
-    PromptCacheRetention, RetrieveExecution, RetrieveTool, ToolsOrder,
+    PromptCacheRetention, RetrieveExecution, RetrieveTool, SiblingGate, ToolsOrder,
 };
 pub use providers::{PROVIDERS, ProviderOverrides};
 pub use proxy::{DEFAULT_OUTPUT_SHAPING_TEXT, DEFAULT_TOOLS_DEFER_KEEP, ProxyConfig};

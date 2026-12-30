@@ -50,6 +50,13 @@ path = "@STATE@/stats.db"
 level = "info"
 format = "json"
 
+[proxy]
+# What the proxy decided for each open conversation, kept across a restart. A
+# restart without it sends compressed history as the original: the prompt cache
+# is written again, and models that check what precedes a thinking block may
+# refuse the request. It holds hashes, counts and names, no message text.
+state_path = "@STATE@/proxy-state.json"
+
 [[proxy.upstreams]]
 name = "openai"
 path_prefix = "/v1"

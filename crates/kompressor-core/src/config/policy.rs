@@ -281,6 +281,34 @@ impl GuardMode {
     }
 }
 
+/// What `proxy.sibling_gate` does with a conversation's first request while
+/// another with the same opening is being answered.
+///
+/// A cache entry can be read only once the response that writes it has begun,
+/// so parallel sub-agents each write the instructions and tools they share.
+/// See `kompressor_proxy::siblings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingGate {
+    Off,
+    /// Count the requests it would hold, and hold none.
+    #[default]
+    Observe,
+    On,
+}
+
+impl SiblingGate {
+    /// Parse an environment value; anything else is `None`.
+    pub fn parse(value: &str) -> Option<SiblingGate> {
+        match value.to_ascii_lowercase().as_str() {
+            "off" => Some(SiblingGate::Off),
+            "observe" => Some(SiblingGate::Observe),
+            "on" => Some(SiblingGate::On),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RetrieveExecution {

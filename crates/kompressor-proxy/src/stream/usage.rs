@@ -5,6 +5,7 @@ use kompressor_wire::ApiFamily;
 use serde_json::Value;
 
 use super::turn_chat::ChatCompletion;
+use crate::diagnostics::Answer;
 use crate::sse::SseFrame;
 use crate::turn;
 
@@ -147,6 +148,20 @@ pub(super) fn frame_stop_reason(family: ApiFamily, frame: &SseFrame) -> Option<S
         .pointer("/delta/stop_reason")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// Take what an Anthropic event says of the request's prefix and thinking.
+/// Only the events that can say anything are parsed for it.
+pub(super) fn observe_answer(family: ApiFamily, frame: &SseFrame, answer: &mut Answer) {
+    if family != ApiFamily::AnthropicMessages {
+        return;
+    }
+    let data = frame.data();
+    if (data.contains("message_start") || data.contains("input_transformations"))
+        && let Some(event) = frame.json()
+    {
+        answer.event(&event);
+    }
 }
 
 /// An OpenAI chunk that carries usage and nothing else.

@@ -131,7 +131,7 @@ impl std::io::Write for Counter {
     }
 }
 
-pub(super) fn size_of(value: &Value) -> u64 {
+pub(crate) fn size_of(value: &Value) -> u64 {
     let mut counter = Counter(0);
     // The counter cannot fail, and a `Value` always serializes.
     let _ = serde_json::to_writer(&mut counter, value);

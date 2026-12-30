@@ -14,8 +14,9 @@ use super::ours::{
 use super::pull::{Pull, next_chunk_since};
 use super::turn::{Signal, StreamTurn};
 use super::turn_chat::ChatCompletion;
-use super::usage::{frame_stop_reason, frame_usage, observe_terminal};
+use super::usage::{frame_stop_reason, frame_usage, observe_answer, observe_terminal};
 use super::{ClientChunk, HandOver, Held, RoundEnd, State, StreamRelay};
+use crate::diagnostics::Answer;
 use crate::sse::{SseDecoder, SseFrame};
 use crate::turn;
 
@@ -40,6 +41,7 @@ struct Round<'a> {
     content_bytes: usize,
     usage: Value,
     stop_reason: Option<String>,
+    answer: Answer,
     state: State,
     // Set once our call has been taken out of what the client is being
     // sent, carrying whether the turn still has a call of the client's own.
@@ -96,6 +98,7 @@ impl StreamRelay {
             content_bytes: 0,
             usage: json!({}),
             stop_reason: None,
+            answer: Answer::default(),
             state: State::Buffering,
             elided: None,
             our_items: OurCalls::default(),
@@ -264,6 +267,7 @@ impl StreamRelay {
         if let Some(reason) = frame_stop_reason(self.family, &frame) {
             round.stop_reason = Some(reason);
         }
+        observe_answer(self.family, &frame, &mut round.answer);
         match round.state {
             State::Passthrough => {
                 if self.relay_frame(&frame, round).await {
@@ -568,6 +572,7 @@ impl StreamRelay {
             return RoundEnd::Intercepted {
                 turn: round.turn,
                 usage: round.usage,
+                answer: round.answer,
             };
         }
         // a stream that ended while we were still deciding carried nothing the
@@ -589,6 +594,7 @@ impl StreamRelay {
         RoundEnd::Finished {
             usage: round.usage,
             stop_reason: round.stop_reason,
+            answer: round.answer,
         }
     }
 }

@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use kompressor_engine::messages::{
-    CompressStats, Message, PrefixCache, RequestOptions, compress_messages,
+    CompressStats, Memo, Message, PrefixCache, Remembered, RequestOptions, compress_messages,
+    compress_messages_from,
 };
 use kompressor_engine::pipeline::compress_content;
 use kompressor_engine::refs::RefId;
@@ -65,8 +66,7 @@ impl AppCore {
             cache_hit_per_mille,
             // This surface sees messages alone; nothing outside them to price.
             outside_tokens: 0,
-            cache_pricing: None,
-            read_ledger: None,
+            ..RequestOptions::default()
         };
         let computed = Computed {
             stats: compress_messages(messages, options, &req, &mut refs),
@@ -74,6 +74,8 @@ impl AppCore {
             original,
             time_ms,
             engine_ms: started.elapsed().as_secs_f64() * 1000.0,
+            remembered: Vec::new(),
+            recalled: 0,
         };
         self.publish(identity, messages, computed, request, options, surface)
     }
@@ -95,51 +97,68 @@ impl AppCore {
     /// atomic against a deadline that fires between them. Computing here and
     /// publishing on the caller's side closes it: nothing is published until
     /// the caller has decided, and a result it abandons is simply dropped.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// With `memo`, the messages it still holds good for are taken from it,
+    /// and what the run made of every message comes back in
+    /// [`Computed::remembered`]. The output is the same either way.
     pub fn compress_only(
         &self,
         messages: &mut [Message],
         options: &EngineOptions,
-        frozen_message_count: usize,
-        context: &str,
-        prefix_cache: PrefixCache,
-        keep_inline: &[RefId],
-        fetches: &[(RefId, u32)],
-        cache_hit_per_mille: u32,
-        // Tokens the provider bills outside the messages — system prompt and
-        // tool schemas — which a retrieve round re-sends. Zero when unknown.
-        outside_tokens: u32,
-        // The provider's prices for a promotion, when the caller knows them.
-        // `None` prices it from `cache_hit_per_mille`.
-        cache_pricing: Option<kompressor_engine::messages::CachePricing>,
-        // What this conversation has decided about its file reads, and
-        // whether this run may decide more. `None` is the read lifecycle as it
-        // always was; see `kompressor_engine::messages::ReadLedger`.
-        read_ledger: Option<kompressor_engine::messages::ReadLedger<'_>>,
+        req: &RequestOptions<'_>,
+        memo: Option<&Memo<'_>>,
     ) -> Computed {
         let started = Instant::now();
         let time_ms = now_ms();
         let mut refs = options.collector();
         let original = (options.mode == Mode::Recoverable).then(|| messages.to_vec());
-        let req = RequestOptions {
-            frozen_message_count,
-            context,
-            prefix_cache,
-            keep_inline,
-            fetches,
-            cache_hit_per_mille,
-            outside_tokens,
-            cache_pricing,
-            read_ledger,
+        let (stats, remembered, recalled) = match memo {
+            Some(memo) => compress_messages_from(messages, options, req, &mut refs, memo),
+            None => (
+                compress_messages(messages, options, req, &mut refs),
+                Vec::new(),
+                0,
+            ),
         };
-        let stats = compress_messages(messages, options, &req, &mut refs);
         Computed {
             stats,
             refs,
             original,
             time_ms,
             engine_ms: started.elapsed().as_secs_f64() * 1000.0,
+            remembered,
+            recalled,
         }
+    }
+
+    /// How many of the leading `remembered` results may be sent again: up to
+    /// the first with a fragment the store no longer has. The idle window of
+    /// every fragment is restarted, as going through the message would.
+    ///
+    /// Blocking, like [`AppCore::retain`].
+    pub fn still_held(&self, identity: &Identity, remembered: &[Remembered]) -> usize {
+        let ids: Vec<RefId> = remembered
+            .iter()
+            .flat_map(|each| each.handles().map(|(id, _)| id))
+            .collect();
+        if let Err(error) = self.refs.touch_many(&identity.tenant, &ids) {
+            tracing::warn!(%error, "could not refresh remembered handles");
+            return 0;
+        }
+        // Asked separately: the count above does not say which one is gone.
+        let sizes: Vec<_> = remembered.iter().flat_map(Remembered::handles).collect();
+        let gone = match self.refs.first_unretained(&identity.tenant, &sizes) {
+            Ok(None) => return remembered.len(),
+            Ok(Some(id)) => id,
+            Err(error) => {
+                tracing::warn!(%error, "could not verify remembered handles");
+                return 0;
+            }
+        };
+        remembered
+            .iter()
+            .position(|each| each.handles().any(|(id, _)| id == gone))
+            .unwrap_or(0)
     }
 
     /// Retain what a compression elided, then file it.
@@ -208,6 +227,7 @@ impl AppCore {
                     original,
                     time_ms,
                     engine_ms,
+                    ..
                 },
             retained,
         } = retained;

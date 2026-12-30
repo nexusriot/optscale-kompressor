@@ -256,6 +256,13 @@ impl PrefixTracker {
             .unwrap_or_default()
     }
 
+    /// Whether anything was fetched back in `conversation`, as far as is known.
+    pub(crate) fn has_retrieved(&self, conversation: u64) -> bool {
+        self.retrieved
+            .lock()
+            .is_ok_and(|map| map.get(&conversation).is_some_and(|held| !held.is_empty()))
+    }
+
     /// The same handles, each with how many distinct requests have asked for
     /// it. The engine weighs a promotion's one-off prefix rewrite against this.
     ///

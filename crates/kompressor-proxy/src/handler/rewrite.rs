@@ -3,10 +3,11 @@
 //! Every step that declines returns a passthrough: the client's own bytes, or
 //! those bytes with the retrieve tool where the conversation is to have it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method};
+use kompressor_core::RequestInfo;
 use kompressor_core::auth::Identity;
 use kompressor_core::config::{ColdRecompact, FrozenPrefix, ProxyConfig, RetrieveTool};
 use kompressor_engine::estimate_tokens;
@@ -18,7 +19,7 @@ use kompressor_wire::{ApiFamily, Walk, walker_for};
 use serde_json::{Value, json};
 
 use super::Prepared;
-use super::compress::{compress_with_ledger, compressible_tokens, outside_tokens};
+use super::compress::{Given, compress_with_ledger, compressible_tokens, outside_tokens};
 use super::ingress::{is_json, streams_by_header, unparsed_asks_to_stream};
 use super::inline::{affordable_inline, wanted_fragments};
 use super::prefix::{discard_would_break_the_prefix, record_discard, thaw_the_uncached_tail};
@@ -46,6 +47,9 @@ pub(super) struct Request<'a> {
     pub(super) long_ttl: bool,
     /// This request finds the provider's cache gone; see `cold_turn`.
     pub(super) cold: Option<Cold>,
+    /// A thinking block is bound to the history as it was sent, and that is to
+    /// be kept; see `prefix::history_is_bound`.
+    pub(super) history_is_bound: bool,
     /// Whether the retrieve tool may be offered on this transport at all: not
     /// where the answer comes back in a framing the loop cannot read.
     pub(super) retrieve_allowed: bool,
@@ -155,7 +159,7 @@ pub(super) async fn rewrite(request: &Request<'_>, body: Bytes) -> Prepared {
         return as_it_arrived.forward();
     }
 
-    let Some((saved, read_decisions)) =
+    let Some((saved, read_decisions, promoting)) =
         compress_walk(request, proxy, &options, family, &value, &mut walk, before).await
     else {
         return as_it_arrived.forward();
@@ -199,6 +203,7 @@ pub(super) async fn rewrite(request: &Request<'_>, body: Bytes) -> Prepared {
             saved,
             slots: rewritten,
             read_decisions,
+            promoting,
             injected,
             strip_usage,
         },
@@ -273,6 +278,7 @@ struct Rewritten {
     saved: u32,
     slots: usize,
     read_decisions: Vec<(u64, ReadDecision)>,
+    promoting: bool,
     injected: bool,
     strip_usage: bool,
 }
@@ -296,6 +302,7 @@ fn finish(
         saved,
         slots: rewritten,
         read_decisions,
+        promoting,
         injected,
         strip_usage,
     } = done;
@@ -337,6 +344,7 @@ fn finish(
                 prefix: conversation,
                 recompacted,
                 pending_recompaction,
+                promoting,
                 // The rest is stamped by `prepare`, on every outcome alike.
                 ..Prepared::passthrough(out, stream, model)
             }
@@ -414,8 +422,9 @@ fn engine_options(request: &Request<'_>, proxy: &ProxyConfig, family: ApiFamily)
 }
 
 /// Compress the walked messages in place, freezing what the provider still has
-/// cached. Returns the tokens saved and what was decided about file reads, or
-/// `None` when the engine declined.
+/// cached. Returns the tokens saved, what was decided about file reads, and
+/// whether a fragment was to go back inline that had not yet; or `None` when
+/// the engine declined.
 async fn compress_walk(
     request: &Request<'_>,
     proxy: &ProxyConfig,
@@ -424,7 +433,7 @@ async fn compress_walk(
     value: &Value,
     walk: &mut Walk,
     before: u32,
-) -> Option<(u32, Vec<(u64, ReadDecision)>)> {
+) -> Option<(u32, Vec<(u64, ReadDecision)>, bool)> {
     let Request {
         state,
         identity,
@@ -447,9 +456,15 @@ async fn compress_walk(
     // When the identity became a learned prefix the two diverged on every
     // request, the floor was filed under one key and looked up under another,
     // and three first_seen tests went from compressing to compressing nothing.
-    let prefix_cache = conversation
+    let mut prefix_cache = conversation
         .map(|key| state.prefixes.state(key))
         .unwrap_or(PrefixCache::Warm);
+    // A cache that is gone frees the history to be compressed, but not from
+    // the thinking blocks bound to it.
+    if prefix_cache == PrefixCache::Cold && request.history_is_bound {
+        state.guards.thinking_prefix_withheld("recompaction");
+        prefix_cache = PrefixCache::Warm;
+    }
     if prefix_cache == PrefixCache::Cold {
         tracing::info!(
             request_id,
@@ -468,15 +483,34 @@ async fn compress_walk(
     // against how often the fragment would otherwise be fetched again, and this
     // is the only place that number is known.
     let fetches = state.prefixes.demand(conversation);
-    let keep_inline = fragments_to_keep(request, proxy, &walk.messages, &fetches, before);
+    let mut keep_inline = fragments_to_keep(request, proxy, &walk.messages, &fetches, before);
+    // Already sent inline, so keeping them there changes nothing.
+    let is_new = |id: &RefId| !fetches.contains(&(*id, u32::MAX));
+    let mut promoting = keep_inline.iter().any(is_new);
+    if promoting && request.history_is_bound {
+        // The marker stays, and the model can fetch the fragment again.
+        keep_inline.retain(|id| !is_new(id));
+        state.guards.thinking_prefix_withheld("promotion");
+        promoting = false;
+    }
 
     let messages = std::mem::take(&mut walk.messages);
 
     let ledger = reads_ledger(request, proxy);
+    let memo = conversation.filter(|_| proxy.message_memo).map(|key| {
+        state.memos.turn(
+            key,
+            format!(
+                "{:?}",
+                (&identity.tenant, provider, family.as_str(), &walk.model)
+            ),
+            proxy.message_memo_bytes,
+        )
+    });
 
     // `proxy.elision_gate = "net_cost"`: the engine prices each new message's
     // elision against this conversation's prompt, and replays its pins.
-    let options = &crate::netgate::gated_options(
+    let options = crate::netgate::gated_options(
         options.clone(),
         proxy,
         &state.prefixes,
@@ -486,43 +520,48 @@ async fn compress_walk(
         long_ttl,
         before.saturating_add(outside_tokens(value)),
     );
-    let (messages, saved, read_decisions) = compress_with_ledger(
-        state,
-        identity,
-        messages,
-        frozen,
-        prefix_cache,
+    let given = Given {
         options,
-        request_id,
-        family,
-        walk.model.as_deref(),
-        provider,
+        frozen_message_count: frozen,
+        prefix_cache,
         // What this conversation has already fetched back, plus anything this
         // turn appears to be asking about. Empty for almost every request, and
         // the engine short-circuits on empty.
         keep_inline,
         fetches,
         // Measured from what this provider has actually reported, not assumed.
-        state.prefixes.cache_hit_per_mille(),
-        outside_tokens(value),
+        cache_hit_per_mille: state.prefixes.cache_hit_per_mille(),
+        outside_tokens: outside_tokens(value),
         // At the TTL this request will ask for: a rewrite under one-hour
         // entries is written at 2x, not 1.25x.
-        Some(
-            state
-                .prefixes
-                .promotion_pricing(crate::prefixcache::CachePrices::for_model(
-                    family,
-                    walk.model.as_deref(),
-                    long_ttl,
-                )),
-        ),
+        cache_pricing: Some(state.prefixes.promotion_pricing(
+            crate::prefixcache::CachePrices::for_model(family, walk.model.as_deref(), long_ttl),
+        )),
+        ledger,
+        // With the cache gone there is nothing left to keep them for.
+        left_whole: match prefix_cache {
+            PrefixCache::Warm => state.prefixes.left_whole(conversation),
+            PrefixCache::Cold => BTreeSet::new(),
+        },
+    };
+    let (messages, saved, read_decisions) = compress_with_ledger(
+        state,
+        identity,
+        messages,
+        given,
+        &RequestInfo {
+            request_id,
+            api_family: Some(family.as_str()),
+            model: walk.model.as_deref(),
+            provider: Some(provider),
+        },
         conversation,
         time_to_compress(state, proxy, conversation),
-        ledger,
+        memo,
     )
     .await?;
     walk.messages = messages;
-    Some((saved, read_decisions))
+    Some((saved, read_decisions, promoting))
 }
 
 /// How long this request may wait for compression.

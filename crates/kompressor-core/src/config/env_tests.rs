@@ -662,3 +662,49 @@ fn the_deadline_for_a_cached_conversation_is_reachable_from_the_environment() {
         Duration::from_secs(20)
     );
 }
+
+#[test]
+fn what_the_proxy_remembers_is_set_from_the_environment() {
+    let mut config = Config::default();
+    assert_eq!(config.proxy.guard_thinking_prefix, GuardMode::Observe);
+    assert_eq!(config.proxy.sibling_gate, SiblingGate::Observe);
+    assert_eq!(config.proxy.sibling_gate_max_wait, Duration::from_secs(3));
+    assert!(!config.proxy.message_memo && !config.proxy.record_tool_sizes);
+    assert_eq!(config.proxy.message_memo_bytes, 256 * 1024 * 1024);
+    let set = |config: &mut Config, pairs: &[(&str, &str)]| {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| (format!("KOMPRESSOR__PROXY__{key}"), value.to_string()))
+            .collect();
+        config.apply_env(&pairs);
+    };
+    set(
+        &mut config,
+        &[
+            ("GUARD_THINKING_PREFIX", "enforce"),
+            ("MESSAGE_MEMO", "true"),
+            ("MESSAGE_MEMO_BYTES", "1024"),
+            ("SIBLING_GATE", "on"),
+            ("SIBLING_GATE_MAX_WAIT", "500ms"),
+            ("RECORD_TOOL_SIZES", "true"),
+        ],
+    );
+    // A typo leaves each as it was.
+    set(
+        &mut config,
+        &[
+            ("GUARD_THINKING_PREFIX", "strict"),
+            ("SIBLING_GATE", "yes"),
+            ("MESSAGE_MEMO_BYTES", "lots"),
+        ],
+    );
+    assert_eq!(config.proxy.guard_thinking_prefix, GuardMode::Enforce);
+    assert_eq!(config.proxy.sibling_gate, SiblingGate::On);
+    assert_eq!(
+        config.proxy.sibling_gate_max_wait,
+        Duration::from_millis(500)
+    );
+    assert!(config.proxy.message_memo && config.proxy.record_tool_sizes);
+    assert_eq!(config.proxy.message_memo_bytes, 1024);
+    assert!(toml::from_str::<Config>("[proxy]\nsibling_gate = \"yes\"\n").is_err());
+}

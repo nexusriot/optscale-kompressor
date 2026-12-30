@@ -181,7 +181,7 @@ statistics listener (`server.stats_listen`) as well.
 | `GET /v1/stats/models?window=24h` | per API family and model: client requests and pings, billed input split by how it was billed, engine runs, reduction and latency percentiles, retrieval rounds and tokens put back, net saving, upstream failures |
 | `GET /v1/stats/activity?window=7d` | requests, pings, pass-through, billed input, cache writes and engine savings per weekday and hour (UTC), the busiest cell and the busiest eight consecutive hours |
 | `GET /v1/stats/cohorts?window=7d` | conversations bucketed by client turns, each with its billed input, cost share, net saving and median length, and the share of conversations that carries half the cost |
-| `GET /v1/stats/prefix?window=24h` | compared requests and how many moved nothing; per prompt segment the turns the client changed it and the turns only the proxy did, with the prefix-change losses, tokens and cost put down to each; losses the observations cannot explain; request composition per model; volatile values in instructions; predicted-cold precision and recall per lifetime and margin |
+| `GET /v1/stats/prefix?window=24h` | compared requests and how many moved nothing; per prompt segment the turns the client changed it and the turns only the proxy did, with the prefix-change losses, tokens and cost put down to each; losses the observations cannot explain; request composition per model; volatile values in instructions; predicted-cold precision and recall per lifetime and margin; the provider's own account of a miss, where the client asked for one |
 | `GET /v1/stats/advisor?window=24h` | one `advice` row per opt-in setting: `verdict` (`turn_on`, `not_worth_it`, `not_enough_data`), `value` to set, `enabled` now, `built`, the `measure` and `threshold` with what they are a share of, a `saving` ceiling in input-equivalent tokens, `why`, and the `facts` behind it; plus `effects`, what the settings that are on did in the window |
 | `GET /v1/stats/cursor?window=24h` | hook-mode results per agent `tools` row (results, compressed, chars and tokens in, tokens removed, shadow estimate, spilled, kept inline, conversations) and usage per Cursor conversation |
 | `GET /v1/stats/context-growth?window=7d` | context per turn: median and largest, input and cost by size band and by each conversation's largest context, context by turn of the conversation, a timeline split at 200K tokens, the 50 costliest conversations |
@@ -220,6 +220,11 @@ historical comparison, and latency/reliability tabs. Their JSON endpoints are
 `/v1/stats/analysis/retrievals`, `/v1/stats/analysis/compare`, and
 `/v1/stats/analysis/latency`, each accepting `from`/`to` and the existing tenant
 credentials. They are also available under `/v2`.
+
+`proxy.record_tool_sizes = true` files the **name** and rendered size of each
+tool a conversation carries, once per distinct tool list, for the tool table on
+`/prefix`. It is off by default because a name can reveal a private MCP server.
+Descriptions and schemas are never stored.
 
 Comparison accepts `compare_from`/`compare_to` for the baseline (default: the
 preceding equal-length window) and exact `model`, `mode`, `surface`,

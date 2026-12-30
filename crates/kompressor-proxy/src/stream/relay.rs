@@ -35,7 +35,7 @@ impl StreamRelay {
             let end = self
                 .read_round(&mut stream, &tx, outcome.rounds, &hidden, intercept)
                 .await;
-            let (turn, usage) = match end {
+            let (turn, usage, answer) = match end {
                 RoundEnd::ClientGone => {
                     outcome.client_gone = true;
                     break;
@@ -45,14 +45,30 @@ impl StreamRelay {
                     outcome.upstream_error = true;
                     break;
                 }
-                RoundEnd::Finished { usage, stop_reason } => {
+                RoundEnd::Finished {
+                    usage,
+                    stop_reason,
+                    answer,
+                } => {
+                    if outcome.rounds == 0 {
+                        outcome.answer = answer;
+                    }
                     turn::add_usage(&mut total, &usage);
                     outcome.round_usage.push(usage);
                     outcome.stop_reason = stop_reason;
                     break;
                 }
-                RoundEnd::Intercepted { turn, usage } => (turn, usage),
+                RoundEnd::Intercepted {
+                    turn,
+                    usage,
+                    answer,
+                } => (turn, usage, answer),
             };
+            // The first round carried the request the client made; the later
+            // ones carry this proxy's own additions to it.
+            if outcome.rounds == 0 {
+                outcome.answer = answer;
+            }
             turn::add_usage(&mut total, &usage);
             outcome.round_usage.push(usage.clone());
 

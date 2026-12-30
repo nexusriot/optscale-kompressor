@@ -67,6 +67,8 @@ async fn proxy_in_front_of(sim: &CacheSim) -> Harness {
         *config = packaged();
         config.proxy.upstreams = upstreams;
         config.stats.enabled = false;
+        // The installed service's own file, not this test's to read or write.
+        config.proxy.state_path.clear();
         // The one shipped setting these tests do not measure. A turn that
         // outruns the two-second deadline goes out uncompressed, which changes
         // the bytes of a history the turns before it sent compressed, and an

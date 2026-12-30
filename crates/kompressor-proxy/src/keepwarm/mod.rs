@@ -126,6 +126,7 @@ mod wait;
 
 pub(crate) use ping::PingContext;
 pub(crate) use plan::{KeepWarmPlan, keep_warm_for};
+pub(crate) use returns::ReturnsRecord;
 pub use returns::WaitKind;
 use std::time::Duration;
 pub use timer::KeepWarm;

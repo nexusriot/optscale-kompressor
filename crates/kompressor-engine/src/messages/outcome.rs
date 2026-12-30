@@ -283,11 +283,13 @@ impl CompressStats {
 
     /// Name what this run did, so a zero can be acted on.
     pub fn outcome(&self) -> Outcome {
-        if self.compressed_messages > 0 {
-            return Outcome::Compressed;
-        }
+        // First: a request out of time can still send what is remembered of
+        // its history (`recall_messages`), and is a timeout all the same.
         if self.skipped_by_reason.contains_key(TIMED_OUT) {
             return Outcome::TimedOut;
+        }
+        if self.compressed_messages > 0 {
+            return Outcome::Compressed;
         }
         let protected: u32 = self.protected_by_reason.values().sum();
         if self.frozen_messages > 0 && self.frozen_messages == self.skipped_messages {
@@ -297,6 +299,67 @@ impl CompressStats {
             return Outcome::AllProtected;
         }
         Outcome::NoCompressibleContent
+    }
+
+    /// Add another message's figures to these.
+    pub(super) fn absorb(&mut self, other: &CompressStats) {
+        fn add(into: &mut BTreeMap<String, u32>, from: &BTreeMap<String, u32>) {
+            for (name, count) in from {
+                match into.get_mut(name) {
+                    Some(held) => *held += count,
+                    None => {
+                        into.insert(name.clone(), *count);
+                    }
+                }
+            }
+        }
+        // Named one by one, so that a new field has to be thought about here.
+        let CompressStats {
+            tokens_in,
+            tokens_out,
+            chars_in,
+            chars_out,
+            compressed_messages,
+            skipped_messages,
+            by_type,
+            protected_by_reason,
+            skipped_by_reason,
+            skipped_tokens_by_reason,
+            protected_refs,
+            kept_inline_refs,
+            read_decisions,
+            gate_pins,
+            protected_ref_reasons,
+            protected_ref_messages,
+            frozen_messages,
+            // Worked out over the whole request, by `finish`.
+            ratio: _,
+            mode: _,
+            refs_emitted: _,
+            ref_bytes_emitted: _,
+            router_version: _,
+        } = other;
+        self.tokens_in += tokens_in;
+        self.tokens_out += tokens_out;
+        self.chars_in += chars_in;
+        self.chars_out += chars_out;
+        self.compressed_messages += compressed_messages;
+        self.skipped_messages += skipped_messages;
+        self.protected_ref_messages += protected_ref_messages;
+        self.frozen_messages += frozen_messages;
+        add(&mut self.by_type, by_type);
+        add(&mut self.protected_by_reason, protected_by_reason);
+        add(&mut self.skipped_by_reason, skipped_by_reason);
+        add(&mut self.skipped_tokens_by_reason, skipped_tokens_by_reason);
+        self.protected_refs.extend(protected_refs);
+        self.kept_inline_refs.extend(kept_inline_refs);
+        self.read_decisions.extend(read_decisions);
+        self.gate_pins.extend(gate_pins);
+        for reason in protected_ref_reasons {
+            if !self.protected_ref_reasons.contains(reason) {
+                self.protected_ref_reasons.insert(reason.clone());
+            }
+        }
     }
 
     pub(super) fn finish(mut self, mode: Mode, refs: &RefCollector) -> Self {

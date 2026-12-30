@@ -38,6 +38,7 @@
 mod floor;
 mod gate;
 mod identity;
+mod leftwhole;
 mod persisted;
 mod pricing;
 mod record;
@@ -175,6 +176,8 @@ pub struct PrefixTracker {
     /// conversation last pinned anything. Bounded like `retrieved`, and per
     /// conversation by [`GATE_PINS_PER_CONVERSATION`].
     gate_pins: Mutex<HashMap<u64, PinnedGate>>,
+    /// Messages sent whole when a request ran out of time: see [`leftwhole`].
+    left_whole: Mutex<HashMap<u64, leftwhole::LeftWhole>>,
     /// Extra idle time per conversation, set only by
     /// [`PrefixTracker::age_for_test`]. Empty outside tests.
     aged: Mutex<HashMap<u64, Duration>>,
@@ -200,6 +203,7 @@ impl PrefixTracker {
             turns: Mutex::new(HashMap::new()),
             prompts: Mutex::new(HashMap::new()),
             gate_pins: Mutex::new(HashMap::new()),
+            left_whole: Mutex::new(HashMap::new()),
             aged: Mutex::new(HashMap::new()),
             ahead_ms: std::sync::atomic::AtomicU64::new(0),
             ttl,

@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::policy::{
     CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, GuardMode, InterceptConfig, PromptCacheKey,
-    PromptCacheRetention, RetrieveExecution, RetrieveTool, ToolsOrder,
+    PromptCacheRetention, RetrieveExecution, RetrieveTool, SiblingGate, ToolsOrder,
 };
 use super::providers::ProviderOverrides;
 use super::upstream::Upstream;
+
+mod defaults;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -59,6 +61,19 @@ pub struct ProxyConfig {
     /// included. Headroom forwards a mutated body only behind the same
     /// fingerprint.
     pub guard_thinking: GuardMode,
+    /// Check that nothing this proxy rewrites comes before a thinking block it
+    /// already sent (Anthropic models with preserved thinking). See
+    /// [`GuardMode`]; **observe** by default.
+    ///
+    /// Such a block records the instructions, tools and messages ahead of it.
+    /// Once any of them goes out differently the provider answers 400, drops
+    /// the block, or lets a stale one reach the model. Unlike the guards beside
+    /// it, this one compares with what went upstream on the *previous* turn.
+    /// Under `enforce` it prevents rather than repairs: a conversation holding
+    /// such blocks is not recompacted on a cold turn, and a fetched fragment
+    /// keeps its marker instead of being put back inline. A rewrite with any
+    /// other cause goes out as it is, counted and logged.
+    pub guard_thinking_prefix: GuardMode,
     /// Check the Anthropic Messages body going upstream for three faults the
     /// provider answers with a 400: more than four `cache_control`
     /// breakpoints across tools, system and messages; a one-hour breakpoint
@@ -670,6 +685,27 @@ pub struct ProxyConfig {
     /// starts every process with nothing remembered, as before the file
     /// existed, and ignores what the file holds. The file is still written.
     pub state_load: bool,
+    /// Keep the compressed form of each message a conversation has sent, and
+    /// start the next turn's pass from it. **Off by default.** The bytes sent
+    /// are the ones a full pass would produce; only the time changes. When a
+    /// pass runs out of time, the remembered part still goes out as the
+    /// provider cached it. In memory only, lost on restart.
+    pub message_memo: bool,
+    /// The most memory [`Self::message_memo`] may hold, over all conversations.
+    /// Past it the least recently used are forgotten.
+    pub message_memo_bytes: usize,
+    /// Hold a conversation's first request while another with the same opening
+    /// is being answered, so that one writes the shared prefix to the
+    /// provider's cache and the rest read it (Anthropic). See [`SiblingGate`];
+    /// **observe** by default, which counts and holds nothing.
+    pub sibling_gate: SiblingGate,
+    /// The longest [`Self::sibling_gate`] may hold a request.
+    #[serde(with = "humantime_serde")]
+    pub sibling_gate_max_wait: Duration,
+    /// Record each rendered tool's name and size in the statistics, once per
+    /// distinct tool list. **Off by default**: a tool's name can reveal a
+    /// private MCP server. Never a description or a schema.
+    pub record_tool_sizes: bool,
     pub upstreams: Vec<Upstream>,
     pub default_upstream: String,
     pub allow_insecure_upstream: bool,
@@ -712,86 +748,3 @@ pub const DEFAULT_OUTPUT_SHAPING_TEXT: &str = "Keep answers concise. Do not rest
      question, repeat what a tool returned, or summarise work already shown; \
      state the result and anything the user must act on. Code, commands and \
      tool calls are as long as they need to be.";
-
-impl Default for ProxyConfig {
-    fn default() -> Self {
-        ProxyConfig {
-            enabled: true,
-            compress: true,
-            min_tokens: 512,
-            compress_timeout: Duration::from_secs(2),
-            compress_timeout_cached: Duration::from_secs(10),
-            max_body_bytes: 64 * 1024 * 1024,
-            guard_thinking: GuardMode::Observe,
-            guard_upstream_body: GuardMode::Observe,
-            upstream_connect_timeout: Duration::from_secs(10),
-            upstream_read_timeout: Duration::from_secs(600),
-            upstream_reconnect_interval: Duration::from_secs(300),
-            retrieve_tool: RetrieveTool::Auto,
-            frozen_prefix: FrozenPrefix::Marker,
-            cache_ttl: CacheTtl::Default,
-            prompt_cache_retention: PromptCacheRetention::Default,
-            prompt_cache_key: PromptCacheKey::Client,
-            tools_order: ToolsOrder::Client,
-            sticky_beta: false,
-            retrieve_replay: false,
-            reasoning_elide_models: Vec::new(),
-            tools_compact: false,
-            tools_defer: false,
-            tools_defer_min_tools: 12,
-            tools_defer_keep: DEFAULT_TOOLS_DEFER_KEEP
-                .iter()
-                .map(|name| name.to_string())
-                .collect(),
-            output_shaping: false,
-            output_shaping_holdout_pct: 50,
-            output_shaping_text: DEFAULT_OUTPUT_SHAPING_TEXT.to_string(),
-            cold_recompact: ColdRecompact::Off,
-            cold_recompact_margin: Duration::from_secs(60),
-            superseded_reads: false,
-            matured_reads: false,
-            matured_quiesce_turns: 5,
-            matured_max_hold_turns: 25,
-            matured_min_bytes: 2_048,
-            cache_keep_warm: true,
-            cache_keep_warm_zero_tokens: true,
-            cache_keep_warm_interval: Duration::from_secs(270),
-            cache_keep_warm_max_pings: 11,
-            cache_keep_warm_background_pings: 4,
-            cache_keep_warm_learned_stop: true,
-            cache_keep_warm_background_prior: false,
-            cache_keep_warm_one_hour: false,
-            cache_keep_warm_one_hour_delay: Duration::from_secs(55 * 60),
-            cache_keep_warm_max_conversations: 1_024,
-            retrieve_execution: RetrieveExecution::Server,
-            retrieve_max_rounds: 3,
-            retrieve_max_tokens_per_request: 16_384,
-            retrieve_attach_siblings: false,
-            elision_gate: ElisionGate::Fixed,
-            net_cost_gate: kompressor_engine::gate::NetCostModel::default(),
-            keep_inline_max_percent: 40,
-            stream_buffer_bytes: 256 * 1024,
-            stream_buffer_timeout: Duration::ZERO,
-            stream_intercept_bytes: 1024 * 1024,
-            stream_intercept_timeout: Duration::from_secs(90),
-            stream_keepalive: Duration::from_secs(10),
-            stream_content_grace_bytes: 8192,
-            force_usage: true,
-            stale_read: true,
-            // Off: on this costs every token of compression on the codex path.
-            websocket_relay: true,
-            // Off: an age rule is a guess, and guessing cold is the expensive
-            // mistake. The observed-zero-cache-read signal needs no config.
-            prefix_cache_ttl: Duration::ZERO,
-            // Off: a file on disk is a deployment's decision to make.
-            state_path: String::new(),
-            state_save_interval: Duration::from_secs(60),
-            state_load: true,
-            upstreams: Vec::new(),
-            default_upstream: String::new(),
-            allow_insecure_upstream: false,
-            intercept: InterceptConfig::default(),
-            providers: BTreeMap::new(),
-        }
-    }
-}

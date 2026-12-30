@@ -1,7 +1,9 @@
 # Prompt-cache savings: design
 
-**Status: proposed; nothing here is built.** This is the design for the next
-round of savings from Anthropic's prompt cache. It starts from what 14 days of
+**Status: tiers 1 to 5 are built, with every setting that changes what is sent
+off by default.** What is left needs live traffic, paid requests or a change to
+the live configuration; [§14](#14-results) has the results and that list. This
+is the design for the next round of savings from Anthropic's prompt cache. It starts from what 14 days of
 real traffic lost, not from what the API offers, and it is laid out in tiers
 that can be executed one step at a time.
 
@@ -37,8 +39,9 @@ Every claim is tagged with how it is known:
 11. [Tier 6: experiments](#11-tier-6-experiments)
 12. [Considered and not proposed](#12-considered-and-not-proposed)
 13. [Documentation](#13-documentation)
-14. [Appendix A: method](#appendix-a-method)
-15. [Appendix B: open questions](#appendix-b-open-questions)
+14. [Results](#14-results)
+15. [Appendix A: method](#appendix-a-method)
+16. [Appendix B: open questions](#appendix-b-open-questions)
 
 ## 1. Summary
 
@@ -392,12 +395,14 @@ provider's own answer.
 `diagnostics: {"previous_message_id": <id or null>}` gets back, in
 `message_start`, the first place it differs from that earlier request. The
 page's curl examples send no beta header, but it does not say none is needed
-and its SDK examples use the beta client **[unverified: step 1.7]**.
+and its SDK examples use the beta client. A request without one is accepted
+(§14.7).
 
 | `diagnostics` in the response | Cache read | Meaning | Filed as |
 |---|---|---|---|
 | `null` | high | hit | `match` |
 | `null` | low or zero | same prompt, no entry: expired or evicted | `match`, scored as a lapse |
+| `null`, and the request named no earlier message | any | nothing was compared | not filed |
 | `model_changed`, `system_changed`, `tools_changed`, `messages_changed` | low | the request changed | the type, with its token estimate |
 | `cache_miss_reason: null` | any | comparison unfinished | `pending` |
 | `previous_message_not_found` | any | no fingerprint to compare | `not_found` |
@@ -442,7 +447,7 @@ failing the check. That dropped blocks are listed too is not stated
   as `retention::Guard` does for OpenAI's fields.
 - **Not injected:** the `thinking-binding-controls` header. The set of active
   beta headers can itself affect the prompt ([diagnostics][diag-reasons]), so
-  adding one may cost a cache miss **[unverified: step 1.7]**.
+  adding one could have cost a cache miss. It does not on Opus 5.6 (§14.7).
 
 ### 6.3 Steps
 
@@ -515,12 +520,13 @@ the addition is free. Repeat with a fresh prefix for each addition.
 | `superseded_reads`, `matured_reads` | yes, on a cold turn | off |
 | `stale_read` without `first_seen` | yes | withheld under `first_seen` |
 | Inline promotion of a fetched fragment | yes, from that message on | on |
-| Retrieval with `retrieve_replay = false` | yes: the hidden rounds vanish on the next turn | **shipped default**; on in the live config |
-| Restart without `state_path` | yes: compressed history goes out as the original | **shipped default** |
+| Retrieval with `retrieve_replay = false` | yes: the hidden rounds vanish on the next turn | on in the packaged Anthropic settings since step 2.5; the built-in default is still off |
+| Restart without `state_path` | yes: compressed history goes out as the original | set in the packaged configurations since step 2.6; the built-in default is still off |
 | Compacting, deferring, shaping, tool order | decided on the first request | safe while the decision is remembered |
 
-The two in bold are inferred from the rule and the code. No failure has been
-observed **[unverified: step 2.1]**.
+The last two marked "yes" were shipped as defaults until steps 2.5 and 2.6. No
+failure has been observed in live traffic; the probe confirms both kinds of
+change are refused (§14.7).
 
 ### 7.2 Design
 
@@ -614,7 +620,7 @@ A bounded table in the proxy process, from a message to what it became.
 | Conversation scope (tenant, upstream, family, model) | no sharing between tenants |
 | Chained hash of messages `0..=i` as the client sent them | cross-turn folding makes a message depend on those **before** it |
 | Fingerprint of the effective engine options and mode | a setting change must miss |
-| Hash of per-request decisions for `0..=i`: frozen floor, inline set, read ledger, gate pins | each can change the output |
+| Hash of per-request decisions for `0..=i`: frozen floor, inline set, read ledger, gate pins, messages left whole after a timeout | each can change the output |
 
 Use a 128-bit hash. The existing 64-bit FNV chain is fit for telling
 conversations apart, but a collision here would send the wrong text. The
@@ -627,10 +633,13 @@ cross-turn fold needs to continue from here.
 **Use**
 
 1. Find the longest run of remembered messages from the start.
-2. Restore the fold's state at that point, and compress only what follows.
+2. Rebuild the fold's state from the remembered text, and compress only what
+   follows. (As designed the state was saved with each message. Rebuilding is
+   cheap, and leaves the stored results immutable.)
 3. Refresh the lifetime of every handle in the restored part. If any fragment
    is gone from the store, treat the message as not remembered.
-4. Store new results only when the body is sent, as `commit_recompaction` does.
+4. Store new results as soon as they are made. (As designed, only when the body
+   is sent. The result is a function of its key, so an unsent one is as good.)
 
 **On a timeout**, send the remembered prefix and the new tail uncompressed,
 rather than the client's whole original. The loss falls from the whole history
@@ -786,7 +795,8 @@ when it fails, or when it is dropped
 - The leader holds a guard that releases on drop, so a client that disconnects
   cannot strand anyone.
 - If a leader fails, followers go at once. No new leader is elected.
-- Headers arriving are taken as "the response has started" **[unverified: 5.5]**.
+- Headers arriving are taken as "the response has started", which the probe
+  confirms (§14.7).
 
 | Setting | Default | |
 |---|---|---|
@@ -956,6 +966,198 @@ state file), §12.11 (per-provider settings) ·
 [STATISTICS](../STATISTICS.md) ·
 [CLAUDE-DESKTOP](../CLAUDE-DESKTOP.md) (message threads)
 
+## 14. Results
+
+Built on 2026-12-30, on the next branch. Live on one machine
+since 11:00 that day, with a cap of 4 pings and a `state_path`.
+
+### 14.1 What each tier came to
+
+| Tier | Built | Default | Still open |
+|---|---|---|---|
+| 0 | nothing to build; 0.3 is live | n/a | 0.4, after seven days |
+| 1 | 1.1 to 1.7 | passive; tool names off | AC-1.3 and AC-1.4 need seven days; 1.8 only if AC-1.3 fails |
+| 2 | 2.1 to 2.6 | `observe`; `retrieve_replay` on in the packaged Anthropic settings | 2.7, now called for (§14.7) |
+| 3 | 3.1 to 3.7 | off | 3.8, seven days with the shadow check |
+| 4 | all | on wherever `state_path` is set | none |
+| 5 | 5.1, 5.3, 5.4, 5.6, and 5.5 against the provider | `observe` | 5.2, seven days; 5.5 through the gate (AC-5.6) |
+| 6 | nothing | n/a | needs tool sizes from 1.6, and paid runs |
+
+The three probes are subcommands of `scripts/bench/probe-savings.py`:
+`additions` (1.7, at most about $0.26 on Opus 5.6), `thinking` (2.1, $0.77) and
+`siblings` (5.5, $0.35). All were run once on
+2026-12-30 (§14.7).
+
+### 14.2 Tier 1
+
+**AC-1.1.** `cache-ledger.py` over the live database, 14 days to the same
+moment: 29,948 requests and $3,399.3, in 0.8 s.
+
+| Lost to | Turns | Cost |
+|---|---:|---:|
+| A compression timeout | 75 | $81.8 |
+| The turn after one | 52 | $11.7 |
+| More than an hour idle | 34 | $54.8 |
+| 5 to 60 minutes idle | 2 | $1.2 |
+| Anything else, under 5 minutes | 166 | $3.0 |
+
+### 14.3 Tier 2
+
+- Not recompacting was not enough. A cold prefix also lifts the engine's freeze,
+  so `enforce` has to treat the turn as warm.
+- There is one more cause than §7.1 lists: a retrieve round hidden from the
+  client changes what the next turn's thinking block follows, without anything
+  that was sent having changed. It is filed as `retrieve_round`.
+- Two limits. A conversation first seen part-way, with no restored state, tripped
+  once as `restart` even if nothing had changed (settled by the answer since
+  §14.9). Rounds kept for
+  `retrieve_replay` hold text, so they are not in the state file.
+- **AC-2.6:** finding the last thinking block of a 1 MB, 1,000-message body
+  takes 0.10 ms at the median and 0.17 ms at p99. The comparison itself is the
+  one the drift tracker already made for every request.
+
+### 14.4 Tier 3
+
+**AC-3.4**, engine time for one more turn, release build, median:
+
+| Conversation | Off | On | Less | Held in memory |
+|---|---:|---:|---:|---:|
+| 52K tokens | 23.95 ms | 2.24 ms | 91% | 55 KB |
+| 135K tokens | 75.8 ms | 4.47 ms | 94% | 134 KB |
+| 316K tokens | 206 ms | 13.5 ms | 93% | 339 KB |
+
+This is a synthetic conversation on an idle machine; the live figures of §8.1
+include waiting for a slot and the store.
+
+**AC-3.1:** two captured runs, replayed with the memo off and on, send the
+same bytes on every request, with no timeouts.
+
+| Run | Requests | Engine p50, off / on | p99, off / on | Total, off / on |
+|---|---:|---:|---:|---:|
+| Claude Code, bodies to 150 KB | 299 | 1.0 / 0.1 ms | 5.6 / 1.6 ms | 0.29 / 0.07 s |
+| Codex, bodies to 970 KB | 176 | 49.7 / 2.1 ms | 198 / 38 ms | 14.4 / 0.6 s |
+
+At default settings, those two runs and the committed capture (654 requests)
+also go out byte for byte as they did from the commit before this work.
+
+**AC-3.2.** Random histories, options and split points: 60 seeds in the ordinary
+tests and 4,000 in a long run kept for hand use, all identical. Removing any one
+guard from the key makes them fail.
+
+**AC-3.7.** With a forced timeout on one turn, the memo loses that turn only;
+without it the prefix breaks twice, on that turn and on the next.
+
+**AC-3.9.** The memory it says it holds is 1.6% above what an allocator counted.
+
+Three limits. Websocket frames do not use the memo. On the timeout path the
+store is not asked whether every fragment is still there. A cold or recompacting
+turn that times out still sends the original.
+
+### 14.5 Tier 5
+
+On the mock provider five parallel starts give one write and four reads, a
+failed or silent leader releases everyone, and a later turn is never held.
+`cache-ledger.py` prints what `observe` recorded, which is the figure step 5.2
+compares with $21.4.
+
+### 14.6 What to do next, in order
+
+1. Seven days after the build of §14.9 is installed, read `cache-ledger.py`, `/prefix` and the
+   Maintenance page against AC-0.1 to 0.4, 1.3, 1.4, 2.4 and 5.1.
+2. Turn on `message_memo` with its shadow check, for the seven days of 3.8.
+3. Then decide `enforce` (2.7), the sibling gate and Tier 6. Before the gate, run
+   the `siblings` probe through a Kompressor with `sibling_gate = "on"` (AC-5.6).
+
+### 14.7 The live probes
+
+One run each on Opus 5.6, 2026-12-30, straight to the provider.
+
+| Step | Question | Answer |
+|---|---|---|
+| 1.7 | Does adding `diagnostics` cost the cached prefix? | no: 7,383 tokens read with and without it |
+| 1.7 | Does adding the thinking beta header? | no: 7,379 with and without |
+| 2.1 (a) | The same compressed bytes twice | 200, nothing dropped |
+| 2.1 (b) | Compressed, then the original | **400**, bound to a different conversation |
+| 2.1 (b) | The same, with `prefix_mismatch_behavior` left out | **400**, the same |
+| 2.1 (c) | A retrieve round, kept in the history | 200, nothing dropped |
+| 2.1 (c) | A retrieve round, gone on the next turn | **400**, the same |
+| 5.5 | Four requests at once | 4 wrote the opening, 0 read it |
+| 5.5 | One, then three once its headers arrive | 1 wrote, 3 read |
+
+What follows:
+
+- **A changed prefix fails the request**, for a client that sets nothing too.
+  Claude Code's live traffic gets the blocks dropped instead (§14.8). By
+  §7's exit gate `enforce` should be the default; step 2.7 still waits for seven
+  days without a false trip.
+- **`enforce` does not cover the retrieve round.** It only withholds
+  recompaction and promotion. What prevents (c) is `retrieve_replay`, which
+  step 2.5 turned on in the packaged Anthropic settings and in what `kompressor
+  setup` writes. A process with no configuration file still has it off.
+  A restart still loses the replayed rounds (§14.3).
+- **A timeout is a refusal too**, not only a rewrite, when thinking follows the
+  changed text: it is case (b). That is a second reason for Tier 3.
+- **The gate's release point is right**, and ungated parallel starts share
+  nothing. The gate itself has not been tried against the provider.
+
+### 14.8 First look at live data, and where thinking is lost
+
+Read 37 minutes after the install: 32 Anthropic requests, too few to judge any
+criterion. What it showed is that
+the fields are being filed, and one thing that did not have to wait.
+
+Claude Code asks for `input_transformations` itself and keeps the answer in its
+transcripts, with the reason. In 27 transcripts of the last 14 days (some reach
+back to October), 2,845 requests carried a report and 845 of them had blocks
+dropped, always as `prefix_binding_mismatch`. **None was refused with a 400**,
+although the client sets no `prefix_mismatch_behavior` that the proxy can see and
+the probe of §14.7 got a 400 without one. Why they differ is not known. So for
+this client the cost is lost thinking and cache, not a failed turn.
+
+A drop repeats on every later turn, so what counts is each time the number rose:
+
+| When it rose | Times | Blocks |
+|---|---:|---:|
+| Right after Claude Code compacted the conversation | 9 | 100 |
+| Around a retrieve round, 12-14 to 12-28 | 7 | 10 |
+| The first turn after a proxy restart without `state_path` | 2 | 46 |
+| Older than the log | 1 | 50 |
+
+- The first row is the client's own doing: it rewrites what the kept messages
+  follow. The attribution of the other rows is by time, not proven.
+- The two restarts also wrote 308K and 223K tokens again. `state_path` is meant
+  to end both; no restart has tested that live yet.
+- No rise around a retrieve round is on record after 2026-12-28.
+- **The guard has tripped twice, once falsely** (AC-2.4). Both were `restart`. One
+  conversation lost 16 blocks and its cache; the other read its whole prefix back,
+  and its 21 dropped blocks date from a compaction before the restart.
+- `/prefix` added up drops over requests (516 here for 37 blocks) and did not keep
+  the reason. Fixed below.
+
+### 14.9 Two fixes before the seven days
+
+Written on 2026-12-30, so that the reading can be trusted.
+
+- **The guard settles a restart from the answer**, not when the request goes out.
+  The false alarm above had a `match` from the provider; the two real ones, one
+  more of which followed, had `not_found` and 83K to 223K tokens written again.
+  The rule is in DESIGN §12.8. It still counts an entry that merely expired, for
+  a client that asks the provider for neither report.
+- **A dropped block counts once**, on the request where its conversation's number
+  went up, with the cause and the provider's reason: on `/prefix` and as a fifth
+  table of `cache-ledger.py`. AC-2.4 and Tier 1's exit gate are to be read there.
+  Rows from before this build still carry the false alarm.
+- `record_tool_sizes = true` goes into the live configuration with this build, so
+  that step E1.1 has a week of data.
+- **Installed 2026-12-30 13:05:36 local time; the reading is due from 2027-01-06,
+  the same hour.** That restart was the first with `state_path`: 25 conversations
+  were restored. The one that was in use went on under the same id, read 341,508
+  tokens and wrote 178, lost no further block and did not trip the guard. One
+  conversation is not yet proof, and it had no retrieve round to lose.
+- Start the ledger's window before a restart, not at it: a conversation's first
+  request in a new process is not compared, so blocks it lost long ago read as
+  "first seen with them" if nothing earlier is in the window.
+
 ## Appendix A: method
 
 **Data.** A copy of the live `stats.db` made with SQLite's `.backup`. Rows of
@@ -1013,11 +1215,11 @@ tested against the live API.
 
 | # | Question | Answered by | Blocks |
 |---|---|---|---|
-| Q1 | Are thinking blocks being dropped today? | 1.5, 2.1 | Tier 2's default |
-| Q2 | Does adding a beta header or `diagnostics` cost a cache miss? | 1.7 | 1.8 |
+| Q1 | Are thinking blocks being dropped today? | 2.1: by default the request is refused, not the block dropped. Whether it happens live: 1.5 | Tier 2's default |
+| Q2 | Does adding a beta header or `diagnostics` cost a cache miss? | **no** (§14.7) | 1.8 |
 | Q3 | Which `system` block changes every turn without costing the cache? | §2.5: the billing header; confirm in 1.2 | AC-1.4, Tier 5's key |
-| Q4 | Which message id does a client hold after a retrieve round: the first round's or the last? | 1.3 | AC-1.3 on such turns |
-| Q5 | Is an entry readable when headers arrive, or at the first event? | 5.5 | Tier 5 |
+| Q4 | Which message id does a client hold after a retrieve round: the first round's or the last? | **the last**: the frames of hidden rounds are dropped **[code]** | AC-1.3 on such turns |
+| Q5 | Is an entry readable when headers arrive, or at the first event? | **when headers arrive** (§14.7) | Tier 5 |
 | Q6 | Can the client's search tool find a tool the proxy deferred? | E1.2 | §11.1 |
 | Q7 | How often is the service restarted? | `process_starts`, from 2026-12-27 on | Tier 4's value |
 
