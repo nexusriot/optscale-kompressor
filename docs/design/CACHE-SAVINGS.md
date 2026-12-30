@@ -49,13 +49,13 @@ caching rule at all: it is compression running out of time.
 | Mechanism | Tier | Worth, 14 days | Share of bill | Basis |
 |---|---|---:|---:|---|
 | Give a cached conversation longer to compress | 0 | $93.5 | 2.8% | [measured] |
-| Cap keep-warm at 4 pings | 0 | $3–25 over the learned stop, depending on restarts | 0.1–0.7% | [replayed] |
+| Cap keep-warm at 4 pings | 0 | $5–32 over the learned stop, depending on restarts | 0.2–1.0% | [replayed] |
 | Record what the provider says about the cache | 1 | none directly | n/a | [docs] |
 | Do not invalidate thinking blocks | 2 | risk, not saving | n/a | [docs] |
 | Remember compressed messages | 3 | makes the first row hold at any size; median 0.23 s off a large turn | n/a | [measured] |
-| Save the learned stop across restarts | 4 | $4–8 once the cap is 4; $9–30 at cap 11 | 0.1–0.9% | [replayed] |
+| Save the learned stop across restarts | 4 | $4–8 once the cap is 4; $19–35 at cap 11 | 0.1–1.0% | [replayed] |
 | Hold a parallel start for its sibling | 5 | $21.4 | 0.6% | [replayed], and 0.6% again in [runs] |
-| Defer tools beside a client that already defers | 6 | part of $221.6 | up to 6.5%; 7.2% before search costs in [runs] | [measured] ceiling |
+| Defer tools beside a client that already defers | 6 | part of $168 | up to 4.9%; 5.4% before search costs in [runs] | [measured] ceiling |
 | Recompact on a predicted lapse | on hold | **nothing in 23 live recompactions** | 0% | [runs] |
 
 The rows overlap and must not be added up. The tool row is a ceiling on the
@@ -149,7 +149,7 @@ answer questions the live log cannot, because it holds no bodies **[runs]**.
 | 3 | How much compression work is repeated? | 92% of the history text was already seen on the previous turn | AC-3.4 is realistic |
 | 4 | What does a restart cost? | The runs hold no restart | no information |
 | 5 | Do parallel starts miss a shared opening? | 28 of 427 starts were parallel with an **identical** opening, 17 missed it, $0.97, 0.6% of spend; waits 0.46 s at the median and 1.15 s at most | confirms the live estimate with content instead of size |
-| 6.1 | Are there large tools nobody calls? | Five tools take about 8,000 tokens per request and were called 3 times in 6,022 requests: $11.3, 7.2% | the best remaining prize |
+| 6.1 | Are there large tools nobody calls? | Five tools take about 6,000 tokens per request and were called 3 times in 6,022 requests: $8.5, 5.4% | the best remaining prize |
 | 6.1 | Does loading a deferred tool cost the cache? | 99 loads mid-conversation, none lost any | the mechanism is cache-safe |
 | 6.2 | What does recompaction remove? | 23 predicted recompactions on the real API changed no message already sent | on hold |
 
@@ -318,30 +318,39 @@ learned stop was live. 346 of them were on one-hour entries: 252 of those
 clients came back within the hour and none after it, so their pings bridged
 nothing, and since 2026-12-25 such a wait is no longer pinged at all
 **[measured]** (`keepwarm/plan.rs`).
-The replay therefore covers the other 151, the five-minute waits
-**[replayed]**. Only 21 of those clients ever came back, 16 of them between 5
+The replay therefore covers the other 148, the five-minute waits
+**[replayed]**. Only 19 of those clients ever came back, 15 of them between 5
 and 60 minutes later.
 
 | Rule | Pings | Cost | Rewrites avoided | Net |
 |---|---:|---:|---:|---:|
-| Cap 11, no learned stop | 1,511 | $77.8 | $21.1 | −$56.7 |
-| Cap 4, no learned stop | 565 | $29.7 | $15.0 | −$14.6 |
-| Learned stop, cap 11, counts reset every 24 h | 759 | $39.3 | $13.9 | −$25.3 |
-| Learned stop, cap 11, counts reset every 72 h | 386 | $18.5 | $10.0 | −$8.5 |
-| Learned stop, cap 11, counts kept | 231 | $11.9 | $11.0 | −$0.9 |
-| Learned stop, cap 4, counts reset every 24 h | 353 | $19.0 | $13.9 | −$5.0 |
-| Learned stop, cap 4, counts reset every 72 h | 218 | $11.4 | $10.0 | −$1.4 |
-| **Learned stop, cap 4, counts kept** | 175 | $9.6 | $11.0 | **+$1.5** |
+| Cap 11, no learned stop | 1,442 | $71.0 | $20.3 | −$50.7 |
+| Cap 4, no learned stop | 559 | $27.7 | $14.2 | −$13.5 |
+| Learned stop, cap 11, counts reset every 24 h | 936 | $46.5 | $10.3 | −$36.3 |
+| Learned stop, cap 11, counts reset every 72 h | 691 | $33.9 | $10.3 | −$23.6 |
+| Learned stop, cap 11, counts kept | 413 | $18.6 | $10.3 | −$8.3 |
+| Learned stop, cap 4, counts reset every 24 h | 408 | $20.5 | $10.3 | −$10.2 |
+| Learned stop, cap 4, counts reset every 72 h | 366 | $17.9 | $10.3 | −$7.6 |
+| **Learned stop, cap 4, counts kept** | 301 | $14.3 | $10.3 | **−$4.0** |
 
 On interactive traffic keep-warm about breaks even at best; what a rule decides
-is how much it wastes on clients that never return. With the learned stop on,
-cap 4 is better than cap 11 by $2.4 when the counts survive and by $20.3 when
-they are reset daily, because the cap bounds what a restart costs while the
-rule learns again. Four pings bridge about 23 minutes, and the cap loses no
-pause the learned stop would have bridged. The sample is small: one pause
-decides a row's "avoided" column by $1–2.
+is how much it wastes on clients that never return. An avoided rewrite is priced
+here at the five-minute write. Under `cache_ttl = "adaptive"` the turn after a
+lapse writes at one hour, and the best row is then +$2.3 instead of −$4.0. With
+the learned stop on, cap 4 is better than cap 11 by $4.3 when the counts survive
+and by $26.1 when they are reset daily, because the cap bounds what a restart
+costs while the rule learns again. Four pings bridge about 23 minutes, and the
+cap loses no pause the learned stop would have bridged. The sample is small: one
+pause decides a row's "avoided" column by $1–2.
 
-An earlier version of this table counted all 497 waits as five-minute ones and
+This table was redone on 2026-12-29 with `keepwarm-replay.py`. The one before it
+gave the learned stop 231 pings at cap 11 and 175 at cap 4, and the last row a
+net of +$1.5, mostly because it counted a wait's outcome before the wait had
+ended ([CACHE-SIMULATORS](CACHE-SIMULATORS.md) §13.2). Some rows between change
+places, but cap 4 beats cap 11 under every form of the learned stop, and the
+last row is the best, in both.
+
+A still earlier version counted all 497 waits as five-minute ones and
 showed $310–350 of rewrites avoided and a net of about +$230. That overstated
 the value of pinging by the one-hour waits, which need no ping.
 
@@ -690,9 +699,9 @@ coming back.
 **Why.** The counts live in memory only **[code]**. After the 2026-12-27
 restart, eight waits ran all 11 pings with no return, $5.4, before the rule
 stopped them **[measured]**. On the 11.3-day replay of five-minute waits (§5),
-keeping the counts is worth $24.4 over a restart every day and $7.6 over one
+keeping the counts is worth $28.0 over a restart every day and $15.3 over one
 every three days at cap 11 **[replayed]**. With cap 4 from Tier 0 that falls to
-$6.5 and $2.9, which is why this tier is small.
+$6.1 and $3.6, which is why this tier is small.
 
 **Design**
 
@@ -826,8 +835,8 @@ quality result before a cost one.
 
 **Size of the prize.** 24,923 requests carried at least 12 tools that were not
 deferred. All came from a client that already defers some. Their tools average
-about 45K tokens and cost **$221.6** in cache reads **[measured]**, with tokens
-estimated from bytes. `tools_defer` declines all of them, because it stops when
+about 34K tokens and cost **$168** in cache reads **[measured]**, with tokens
+estimated from bytes at 2.8 a token (Appendix A). `tools_defer` declines all of them, because it stops when
 the client defers anything (`client_defers`) **[code]**.
 
 **Why it stops there, and what has to be solved**
@@ -853,7 +862,7 @@ At `N` = 150K, `D` = 25K, `o` = 150 and Opus prices, that is about 7 requests.
 Deferring only tools that are rarely called is what makes it pay.
 
 **What the saved runs add** (§2.5). `Workflow`, `Agent`, `ReportFindings`,
-`ListAgents` and `Skill` cost 7.2% of spend and were called three times. Loading
+`ListAgents` and `Skill` cost 5.4% of spend and were called three times. Loading
 a deferred tool never cost the cache. So the open question is not caching but
 whether the model finds a tool when it needs one, and solves as many tasks.
 
@@ -966,27 +975,33 @@ rounds.
 in this window that is the only trace a timeout leaves; a wait of at least 1.9 s
 before the provider confirms it.
 
-**Keep-warm replay.** Every wait before 2026-12-27 that got at least one ping.
-From that date the learned stop hides the waits it cut short. Only waits on
-five-minute entries (`prefix_json.lifetime_s` of 300 on the request that armed
-them) are replayed, since a wait on one-hour entries is no longer pinged. A ping
-is due every 270 s until the client's next request; a pause is bridged when it
-is longer than 300 s and ends within 300 s of the last ping sent. A ping is
-priced as that wait's recorded pings were, an avoided rewrite at 1.25x less a
-read. The learned stop is `keepwarm/returns.rs` with tool and background waits
-counted together, because the log does not say which a wait was. 14-day figures
-in §1 are the 11.3-day ones times 1.24.
+**Keep-warm replay.** `scripts/harbor/keepwarm-replay.py --to-ms 1798329600000`,
+with `--max-pings` and `--counts-reset-hours` per row: every wait before
+2026-12-27 that got at least one ping. From that date the learned stop hides the
+waits it cut short. Only waits on five-minute entries (`prefix_json.lifetime_s`
+of 300 on the request that armed them, or where a row lacks it, the lifetime of
+the conversation's last write) are replayed, since a wait on one-hour entries is
+no longer pinged. A ping is due every 270 s until the client's next request; a
+pause is bridged when it is longer than 300 s and ends within 300 s of the last
+ping sent. A ping is priced as a read of the request's prompt, an avoided
+rewrite at 1.25x less a read. The learned stop is a port of `keepwarm/returns.rs`
+that prices a lapse at the one-hour write, as the service does under the adaptive
+TTL, and counts a wait when it ends. Waits whose kind the log does not say are
+counted as tool waits. 14-day figures in §1 are the 11.3-day ones times 1.24.
 
 **Sibling replay.** First requests only, grouped by model and `opening_bytes`,
 with a leader's response taken to start at `first_head_ms`.
 
-**Tokens from bytes.** 2.1 bytes per token for tools and system, fitted to one
-opening: 143,987 bytes and 68,884 tokens.
+**Tokens from bytes.** 2.8 bytes per token for tools and system: 40,580 bytes
+and 14,482 tokens on requests that read the opening and nothing else, and 2.77
+to 2.94 on the live log's models. An earlier version used 2.1, from openings
+whose token count also held the first message; the figures that rested on it (the
+tool costs of §1, §2.5 and §11.1) are corrected.
 
 **Saved runs.** Consecutive bodies of a conversation (same metadata, model and
 first message) compared message by message with `cache_control` removed. Openings
-matched on a hash of `tools` and `system` without block 0. Tool tokens use 2.1
-bytes per token, fitted to the runs' own openings (39,322 bytes, 18,579 tokens).
+matched on a hash of `tools` and `system` without block 0. Tool tokens use 2.8
+bytes per token, as above.
 Keep-warm caps compared with `scripts/harbor/keepwarm-replay.py`. Recompaction
 replayed with `a_captured_run_replayed_through_both_arms`.
 

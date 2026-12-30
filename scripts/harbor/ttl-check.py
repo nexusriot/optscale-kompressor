@@ -34,9 +34,11 @@ import statistics
 import sys
 from pathlib import Path
 
-from prices import PRICE
+from prices import price
 
 FIVE_MIN, HOUR = 300.0, 3600.0
+# The model of a step that names none: the one the runs are made with.
+UNNAMED = "claude-opus-5-5"
 
 
 def steps_with_usage(trajectory: Path):
@@ -49,7 +51,7 @@ def steps_with_usage(trajectory: Path):
         split = extra.get("cache_creation") or {}
         yield {
             "at": dt.datetime.fromisoformat(step["timestamp"].replace("Z", "+00:00")),
-            "model": step.get("model_name") or "claude-opus-5-5",
+            "model": step.get("model_name") or UNNAMED,
             "read": extra.get("cache_read_input_tokens") or 0,
             "write": extra.get("cache_creation_input_tokens") or 0,
             "w5": split.get("ephemeral_5m_input_tokens") or 0,
@@ -62,7 +64,7 @@ def steps_with_usage(trajectory: Path):
 
 
 def cost(step) -> float:
-    inp, read, w5, w1h, out = PRICE.get(step["model"], PRICE["claude-opus-5-5"])
+    inp, read, w5, w1h, out = price(step["model"], step["fresh"] + step["read"] + step["write"]) or price(UNNAMED)
     return (step["fresh"] * inp + step["read"] * read + step["w5"] * w5
             + step["w1h"] * w1h + step["out"] * out) / 1e6
 

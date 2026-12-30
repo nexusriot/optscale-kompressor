@@ -1,14 +1,18 @@
 # Cache simulators: improvements
 
-**Status: proposed; nothing here is built.** This is the design for making the
-offline cache simulators accurate enough to carry the decisions in
+**Status: S1 to S5 are built (2026-12-29) and the live probe S4.1 has been run
+(2026-12-30); S6 waits for the tiers that need it.** What came out, and where it differs
+from the design, is [§13](#13-results). Sections 1 to 3 describe the state
+before. This is the design for making the offline cache simulators accurate
+enough to carry the decisions in
 [CACHE-SAVINGS](CACHE-SAVINGS.md). It starts from what the simulators get wrong
 when compared with the real API, not from a list of features.
 
 Every claim is tagged as in CACHE-SAVINGS: **[code]** read from this repository
 at `f8cf9d4` plus the uncommitted deferred-tool fix, **[runs]** computed from
 the 46 saved Harbor runs, **[measured]** from the live `stats.db`, **[docs]**
-from Anthropic's documentation, **[unverified]** an assumption.
+from Anthropic's documentation, **[live]** asked of the real API,
+**[unverified]** an assumption.
 
 ## Contents
 
@@ -24,7 +28,8 @@ from Anthropic's documentation, **[unverified]** an assumption.
 10. [S6: provider behaviours the tiers need](#10-s6-provider-behaviours-the-tiers-need)
 11. [Order of work](#11-order-of-work)
 12. [Not proposed](#12-not-proposed)
-13. [Appendix: method](#appendix-method)
+13. [Results](#13-results)
+14. [Appendix: method](#appendix-method)
 
 ## 1. Summary
 
@@ -342,15 +347,19 @@ Each fix lands with a vector (S5) and a calibration run before and after (V3).
 
 An entry is `(expires, ttl)`, not `expires` alone. A hit sets
 `expires = now + ttl` with the entry's own `ttl`. Every entry the hit prefix
-**contains** and that is still live is renewed as well **[unverified: S4.1]**:
-the documentation says a read refreshes "the cache", and the probe in S4.1
-decides between renewing the entry read and renewing the prefix. Until then the
-model renews only the entry read (V2).
+**contains** and that is still live is renewed as well, whether or not the
+request marks it **[live: S4.1]**. One that has expired is not revived.
 
 **S4.1 probe [live], by hand:** two breakpoints, A early and B late, both five
 minutes. Write both. At 4 minutes read through B only. At 8 minutes send a
 request that can match A but not B. A read at 8 minutes means the earlier entry
-was renewed by the read of the later one.
+was renewed by the read of the later one. `scripts/bench/probe-renewal.py` does
+this, and asks the question of §13.3 in the same run, with controls for both.
+
+**Result, 2026-12-30, Opus 5.5, two repeats:** at 8 minutes A was read, 7,387
+and 7,386 tokens. An A nobody had read in between was gone in both controls. So
+a read renews the prefix, not only the entry it finds. A was one block before B;
+how far back this reaches was not asked, and the model assumes all the way.
 
 ### 8.2 An entry is readable only once the first response starts (F4)
 
@@ -388,8 +397,8 @@ meaning what they mean).
 
 | Segment | Bytes per token | Source |
 |---|---:|---|
-| `tools`, `system` | 2.1 | first requests, live and runs |
-| messages | fitted in S3 so that the whole prompt comes to 2.9 | runs |
+| `tools`, `system` | 2.8 (2.1 as proposed, see §13.2) | reads of the opening alone, live and runs |
+| messages | 2.9, fitted in S3 so that the whole prompt comes to 2.9 | runs |
 
 Both arms of every comparison change together (V4). Thresholds in tests that
 were written against bytes over four are restated in bytes, not retuned to
@@ -575,6 +584,101 @@ approval and is never part of `make check`.
 | Simulating model output, retrieval rounds or extra agent steps | behaviour, not caching; Harbor runs measure those |
 | Replaying elapsed time in `make replay-diff` | the gate needs determinism across machines; expiry belongs to S3 |
 | Toolsets that defer through `configs` | none in any capture; add with the first one |
+
+## 13. Results
+
+Built and measured on 2026-12-29 and 30, over the 46 saved runs and a read-only copy of
+the live log for the 14 days before 2026-12-29 17:19 UTC.
+
+### 13.1 The model against the real API
+
+`cachesim-calibrate.py`, all 46 runs **[runs]**:
+
+| | Before (§3.1) | Now |
+|---|---:|---:|
+| Continuing turns that agree on hit or miss | 96.2% | 99.8% |
+| First requests that agree | 87.5% | 97.0% |
+| Read share, continuing: real / simulated | 95.6% / 91.5% | 95.6% / 95.6% |
+| Read share, first: real / simulated | 63.9% / 59.0% | 63.9% / 64.5% |
+| Prompt tokens, Opus 5.5 / 5 / 4.8 | −27% / −32% / −28% | +1.9% / −3.8% / +1.8% |
+
+| | Simulated hit | Simulated miss |
+|---|---:|---:|
+| **Continuing, real hit** | 5,543 | 7 |
+| **Continuing, real miss** | 6 | 24 |
+| **First, real hit** | 314 | 14 |
+| **First, real miss** | 0 | 144 |
+
+AC-S3.3 and AC-S3.4 hold, so the first row of the §7 exit gate applies, with the
+exception in §13.3.
+
+### 13.2 What the design had wrong
+
+- **The 205 wrong misses were not the model's** (AC-S3.2). All 477 pings are in
+  the captures. A `keep-warm` line holds no body, and the port behind §3.1 did
+  not bill it. With every ping left out, the old rules give §3.1 to within one
+  turn per cell (AC-S3.1); with each billed as the body it re-sent, 7 wrong
+  misses are left of 206, before any rule is changed.
+- **Billing the pings uncovered a real fault, in renewal.** First requests then
+  missed 78 openings the provider still served: conversations that keep reading
+  past an opening kept it alive, and the model renewed only the entry it read.
+  Renewing the live entries at the request's own earlier breakpoints as well
+  leaves one. The probe then showed that every live entry inside the hit is
+  renewed (§8.1), and the model does that. No hit or miss in the runs changes,
+  but first requests now read as deep as they did: 64.5% of their prompt against
+  a real 63.9%, where the narrower rule gave 61.0%.
+- **Tools and system are 2.8 bytes per token, not 2.1.** Where only the opening
+  was cached, the provider read 14,482 tokens for 40,580 bytes; the live log
+  gives 2.77 to 2.94 on Haiku 5.5, Opus 5.5, Opus 5.6 and Fable 5.2. The 2.1 divides the bytes
+  of tools and system by `shared_read`, which also counts the first message.
+  Messages fit at 2.9. The tool costs in CACHE-SAVINGS that used 2.1 were a
+  third too high and are corrected.
+- **AC-S2.3 does not hold, and should not.** On five-minute waits before
+  2026-12-27 `learned` sends 413 pings at cap 11 and 301 at cap 4, not 231 and
+  175. Those come close (218 and 169) only if the two kinds of wait are counted
+  together, a lapse is priced at the five-minute write, and each wait's end is
+  counted when it *starts*. The last is hindsight, which §6.2 rules out; the
+  first two are not what the service does. The table in CACHE-SAVINGS §5
+  overstated the learned stop for the same reason and has been redone. Its
+  conclusion stands: cap 4 still beats cap 11.
+- **A sixth difference between the two models:** Python sorted object keys and
+  Rust did not. The order sent is what is cached, so both now keep it.
+
+### 13.3 What to be careful with
+
+**One rule now carries most of the saving on the committed capture.** The
+simulated saving of the shipped settings went from 1.99% to 10.56% with no change
+to the proxy or the bytes. All of it is F3: the opening is written at one hour
+after a pause and keeps its hour when other conversations read it at five
+minutes. With the old rule it is 0.42%. The documentation states the rule for a
+five-minute entry read under a one-hour marker, and no saved run holds the
+reverse, so `scripts/bench/probe-renewal.py` asked for it: a prefix written at
+one hour, read at minute 1 under a five-minute marker, was still read at minute
+11, in both repeats, while one written at five minutes was gone **[live]**. The
+rule holds on Opus 5.5, the one model asked. The 10.56% remains one capture's
+figure.
+
+### 13.4 Acceptance criteria
+
+| Criterion | Result |
+|---|---|
+| AC-S1.1 | holds for prices; `ttl-check.py` and `probe-zero-ping.sh` still name the model as a default, not as a price |
+| AC-S1.2 | holds, one test in each crate |
+| AC-S1.3 | $3,399.27 against $3,399.2, no row unpriced |
+| AC-S1.4 | $168.55 against $168.6 |
+| AC-S2.1 | holds, 12 cases |
+| AC-S2.2 | holds: only the token and dollar columns that S1 reprices moved |
+| AC-S2.3 | does not hold, see §13.2 |
+| AC-S2.4 | 88 pings predicted, 88 recorded, eight waits run to the cap |
+| AC-S2.5 | holds |
+| AC-S3.1 to AC-S3.5 | hold |
+| AC-S4.1 | holds: §8.1 has the result, and both models follow it |
+| AC-S4.2 to AC-S4.8 | hold |
+| AC-S5.1, AC-S5.2 | hold, 35 cases; each rule changed alone in Python fails a named case |
+| AC-S5.3, AC-S5.4 | no upstream body of 179 differs before and after; the reduction stays 0.72% |
+
+On the committed capture the two models agree to the token over all 179 requests.
+No saved run has `retrieve_round_usage`, so S3.3 is covered by its self-test only.
 
 ## Appendix: method
 

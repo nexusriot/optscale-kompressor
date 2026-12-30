@@ -10,10 +10,14 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import tomllib
 from types import SimpleNamespace
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import promptcache  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("replay", Path(__file__).with_name("replay-bodies.py"))
 replay = importlib.util.module_from_spec(spec)
@@ -198,8 +202,8 @@ class PromptCacheTests(unittest.TestCase):
         body = lambda *texts: {"model": "gpt", "input": [{"role": "user", "content": t} for t in texts]}
         cache.usage("/v1/responses", body("x" * 8000))
         _, read, write = cache.usage("/v1/responses", body("x" * 8000, "more"))
-        self.assertGreaterEqual(read, replay.OPENAI_MIN_CACHED)
-        self.assertEqual((read % replay.OPENAI_STEP, write), (0, 0))
+        self.assertGreaterEqual(read, promptcache.OPENAI_MIN_CACHED)
+        self.assertEqual((read % promptcache.OPENAI_STEP, write), (0, 0))
         small = replay.PromptCache()
         small.usage("/v1/responses", body("x"))
         self.assertEqual(small.usage("/v1/responses", body("x", "y"))[1], 0)
