@@ -61,6 +61,7 @@ import time
 import urllib.error
 import urllib.request
 
+import leftover
 from prices import row_dollars
 
 
@@ -752,6 +753,45 @@ def harbor_run(krs, cfg):
     subprocess.run(cmd, env=run_env, check=False)
     end = int(time.time())
     return cfg.out_dir, start, end, cmd_str
+
+
+def refuse_leftover_agents(cfg, find=leftover.aimed_at):
+    """Stop before an earlier run's agents can bill into this one."""
+    address = f"{cfg.advertise_host}:{cfg.port}"
+    aimed, unknown = find(address)
+    if unknown:
+        print(f"  !! could not look inside {len(unknown)} Harbor container(s): "
+              f"{', '.join(unknown)}")
+    if not aimed:
+        return
+    text = (f"{len(aimed)} container(s) of an earlier Harbor run still have an agent "
+            f"calling {address}:\n    " + "\n    ".join(aimed)
+            + "\n  Its requests would be answered, billed and recorded as this run's.")
+    if os.environ.get("ALLOW_LEFTOVER") == "1":
+        print(f"  !! {text}\n  Going on: ALLOW_LEFTOVER=1.")
+        return
+    sys.exit(f"{text}\n  If that run is over, remove them (this deletes what is in "
+             f"them):\n    docker rm -f {' '.join(aimed)}\n"
+             "  ALLOW_LEFTOVER=1 starts all the same.")
+
+
+def leftover_summary(rows):
+    """What the conversations left out of the figures came to, or None."""
+    if not rows:
+        return None
+    cost = full_cost(rows)
+    return {"conversations": len({r.get("conversation") for r in rows}),
+            "requests": sum(not is_keepwarm_ping(r) for r in rows),
+            "pings": sum(map(is_keepwarm_ping, rows)),
+            "usd": cost["usd"], "models": sorted({r.get("model") or "unknown" for r in rows})}
+
+
+def leftover_line(left):
+    dollars = "unpriced" if left["usd"] is None else fmt_usd(left["usd"])
+    return (f"  left out         {dollars}: {left['requests']} request(s) and "
+            f"{left['pings']} ping(s) in {left['conversations']} conversation(s) already "
+            f"under way when the run began ({', '.join(left['models'])})  <- an earlier "
+            "run's agents; in none of the figures here")
 
 
 # ------------------------------------------------------------------ efficiency
@@ -1645,6 +1685,8 @@ def report(cfg, krs, acc, eff, selftest, effective, window):
         add(f"  harbor cost      {fmt_usd(hstats['cost_usd'])}")
     if eff.get("full_cost"):
         add(full_cost_line(eff["full_cost"]))
+    if eff.get("leftover"):
+        add(leftover_line(eff["leftover"]))
     if hstats.get("n_errored_trials"):
         add(f"  errored trials   {hstats['n_errored_trials']}")
     if hstats.get("n_input_tokens") is not None:
@@ -2055,6 +2097,8 @@ def main():
     print(f"  effective config verified (mode={cfg.mode}, api_family={cfg.provider}, "
           f"upstream={cfg.upstream})")
 
+    refuse_leftover_agents(cfg)
+
     print("\n--- proxy ---")
     krs.start()
     try:
@@ -2098,7 +2142,13 @@ def main():
     rows = per_request_rows(krs.stats_db, start_ms, end_ms)
     retrievals = retrieval_rows(krs.stats_db, start_ms, end_ms)
     abandoned = abandoned_rows(krs.stats_db, start_ms, end_ms)
+    under_way = leftover.requests_under_way(krs.bodies)
+    all_rows = rows
+    rows, left = leftover.split(rows, under_way)
+    retrievals, _ = leftover.split(retrievals, under_way)
+    abandoned, _ = leftover.split(abandoned, under_way)
     eff = efficiency(rows, retrievals, abandoned, cfg.provider)
+    eff["leftover"] = leftover_summary(left)
     acc = read_harbor_result(cfg.out_dir, since_ts=start_ts)
     window = {"start": start_ts, "end": end_ts,
               "start_iso": dt.datetime.fromtimestamp(start_ts).isoformat(timespec="seconds"),
@@ -2128,7 +2178,10 @@ def main():
         "validity_flags": validity_flags(eff, acc, selftest, cfg.mode),
         "report": text,
     }
-    write_dump(cfg, krs, summary, rows, retrievals, abandoned)
+    # Every row the proxy wrote stays in the dump, the ones left out marked.
+    marked = {id(row) for row in left}
+    all_rows = [dict(row, leftover=True) if id(row) in marked else row for row in all_rows]
+    write_dump(cfg, krs, summary, all_rows, retrievals, abandoned)
     print(f"\n  dump: {cfg.out_dir}")
 
 
