@@ -3,20 +3,19 @@
 Three synthetic runs, each with one thing in it the model has to get right: a
 hit, an expiry a ping bridged, and a parallel start. No provider.
 """
-import contextlib
 import importlib.util
-import io
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-spec = importlib.util.spec_from_file_location(
-    "cachesim_calibrate", Path(__file__).with_name("cachesim-calibrate.py"))
+SCRIPT = Path(__file__).with_name("cachesim-calibrate.py")
+spec = importlib.util.spec_from_file_location("cachesim_calibrate", SCRIPT)
 calibrate = importlib.util.module_from_spec(spec)
-# By name, so that a worker process can find it again.
+# Its dataclasses look their module up by name.
 sys.modules["cachesim_calibrate"] = calibrate
 spec.loader.exec_module(calibrate)
 
@@ -144,11 +143,14 @@ class Calibrate(unittest.TestCase):
             return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in path.iterdir()}
 
         before = held()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = calibrate.main(["--run", str(path), "--run", str(path), "--json", "--jobs", "2"])
-        self.assertEqual((code, held()), (0, before))
-        self.assertEqual(json.loads(out.getvalue())["total"]["groups"]["first"]["turns"], 2)
+        # As a command: a worker process that is not forked (the default from
+        # Python 3.14) finds the script by its path, and not a module loaded here.
+        ran = subprocess.run(
+            [sys.executable, str(SCRIPT), "--run", str(path), "--run", str(path),
+             "--json", "--jobs", "2"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual((ran.returncode, held()), (0, before), ran.stderr)
+        self.assertEqual(json.loads(ran.stdout)["total"]["groups"]["first"]["turns"], 2)
 
 
 if __name__ == "__main__":

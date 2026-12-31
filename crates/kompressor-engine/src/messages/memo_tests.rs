@@ -362,7 +362,13 @@ fn each_input_that_changes_is_a_miss() {
         ..RequestOptions::default()
     };
     assert_eq!(kept.run("a", &left_whole).0, 4, "a message left whole");
+}
 
+/// Without the grammars no source is elided, and there is nothing to ask for.
+#[cfg(feature = "code-aware")]
+#[test]
+fn a_fragment_kept_inline_is_a_miss_once() {
+    let kept = self::kept();
     let (elided, _) = kept.remembered[1].handles().next().expect("source, elided");
     let asked = [(elided, u32::MAX)];
     let inline = RequestOptions {
@@ -412,6 +418,7 @@ fn a_gate_pin_that_changes_is_a_miss() {
 }
 
 /// The same function printed twice, with something else around it.
+#[cfg(feature = "code-aware")]
 #[test]
 fn a_fragment_an_earlier_run_stashed_is_stashed_once() {
     let window = |note: &str| Message::text("tool", format!("# {note}\n{}", payload(4, 41)) + note);
