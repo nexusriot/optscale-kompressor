@@ -217,6 +217,11 @@ If the hooks are already installed ([below](#editor-and-every-session-kompressor
 `wrap` adds nothing and says so: the CLI reads `~/.cursor/hooks.json` too, and
 two sets would run every hook twice.
 
+Cursor's updater can point `cursor-agent` at Grok Build, a different program
+with its own login that does not run these hooks. `wrap` warns when it finds
+that and starts it anyway. To use the Cursor CLI, put its directory under
+`~/.local/share/cursor-agent/versions/` first on `PATH`.
+
 ## Editor, and every session: `kompressor hook install cursor`
 
 The editor is not started by `kompressor`, so the hooks have to be registered
