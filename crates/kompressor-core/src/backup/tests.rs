@@ -937,7 +937,10 @@ fn an_older_database_restores_and_says_it_will_be_migrated() {
         .execute_batch(
             "DROP TABLE backups; DROP TABLE maintenance_events; DROP TABLE process_starts;
                  DROP TABLE retrieve_round_usage; DROP TABLE elisions; \
-                 ALTER TABLE proxy_requests DROP COLUMN output_shaping; PRAGMA user_version = 15;",
+                 ALTER TABLE proxy_requests DROP COLUMN output_shaping; \
+                 DROP TABLE agent_sources; DROP TABLE agent_results; DROP TABLE agent_turns; \
+                 DROP TABLE agent_retrievals; DROP TABLE forward_state; DROP INDEX oe_hook; \
+                 PRAGMA user_version = 15;",
         )
         .unwrap();
     let archive = dir.path().join("old.tar.gz");

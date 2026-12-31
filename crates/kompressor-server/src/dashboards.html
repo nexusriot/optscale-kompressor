@@ -176,6 +176,8 @@ if (SETTINGS.refs) {
   $("refs-link").hidden = false;
 }
 for (const v of VIEWS) {
+  // Most deployments have no Cursor hooks; the page still opens by address.
+  if (v.id === "cursor" && v !== view && !(SETTINGS.cursor || {}).tab) continue;
   const a = document.createElement("a");
   a.textContent = v.title;
   a.href = withTenant(pagePath(v));
@@ -213,6 +215,8 @@ function windowMs(label) {
   return Number(m[1]) * unit;
 }
 
+// The Cursor view: one sender's rows, or everybody's.
+let cursorSource = "";
 function query(format) {
   const params = new URLSearchParams();
   if (tenant) params.set("tenant", tenant);
@@ -229,6 +233,7 @@ function query(format) {
     params.set("window", windowSelect.value);
   }
   if (view.id === "trends") params.set("bucket", $("bucket").value);
+  if (view.id === "cursor" && cursorSource) params.set("source", cursorSource);
   params.set("format", format);
   return params;
 }
@@ -824,14 +829,38 @@ RENDER.cursor = d => {
   const sum = (rows, k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
   const tools = d.tools || [];
   const conversations = d.conversations || [];
+  const sources = d.sources || [];
+  const fetched = d.fetched || { asks: 0, found: 0, tokens: 0 };
+  const removed = sum(tools, "tokens_removed");
+  const name = s => s.label || s.source.slice(0, 8);
+  const picker = sources.length > 1 && el("p", {}, el("label", {}, "Sent by ",
+    el("select", { onchange: event => { cursorSource = event.target.value; load(); } },
+      el("option", { value: "" }, "everybody"),
+      sources.map(s => el("option", { value: s.source, selected: s.source === cursorSource }, name(s))))));
+  const senders = sources.length > 0 && section("Sources", table([
+    ["Source", name, { text: true }],
+    ["Results in this window", s => n(s.results)],
+    ["Last received", s => ago(s.last_ms), { text: true }],
+    ["First received", s => time(s.first_ms), { text: true }],
+    ["Version", s => s.build || "–", { text: true }],
+  ], sources), note("Accounts on this machine whose hooks send their statistics here, about every 30 seconds while Cursor is open."));
   if (!tools.length && !conversations.length) {
-    return [note("No Cursor hook-mode results in this window. Install the hooks with `kompressor hook install cursor` (add --shadow to measure first), or run a console session with `kompressor wrap cursor-agent`; `kompressor hook status cursor` says whether Cursor is calling them.")];
+    const install = "Install the hooks with `kompressor hook install cursor` (add --shadow to measure first); `kompressor hook status cursor` says whether Cursor is calling them.";
+    const empty = sources.length
+      ? "Nothing from Cursor in this window. The last statistics arrived " + ago(sources[0].last_ms) + "."
+      : (SETTINGS.cursor || {}).ingest
+        ? "This service takes Cursor statistics, and none have arrived yet. Hooks keep them in the user's own database until that user sends them here: `kompressor hook install cursor --forward URL`, with this page's address as the URL. `kompressor hook status cursor` shows the last attempt."
+        : "No Cursor results in this service's database. Hooks installed for a user record in that user's own database: `kompressor stats by-tool` reads it. To see them here, set stats.ingest.enabled for this service and reinstall the hooks with --forward. " + install;
+    return [picker, note(empty), senders];
   }
   return [
+    picker,
     tiles([
       ["Tool results seen", n(sum(tools, "results")), n(sum(tools, "conversations")) + " conversations"],
       ["Compressed", n(sum(tools, "compressed_results")), "results the model received smaller"],
-      ["Tokens removed", tok(sum(tools, "tokens_removed")), "estimated, at entry"],
+      ["Tokens removed", tok(removed), "estimated, at entry"],
+      ["Fetched back", tok(fetched.tokens), n(fetched.found) + " of " + n(fetched.asks) + " asks found"],
+      ["Net removed", tok(removed - fetched.tokens), "removed less fetched back", removed < fetched.tokens ? "warn" : ""],
       ["Shadow would remove", tok(sum(tools, "shadow_would_remove")), "measured, nothing changed"],
       ["Kept inline", n(sum(tools, "kept_inline")), "over 40 KB, so Cursor would have written them to a file; no tokens claimed"],
       ["Spilled MCP results", n(sum(tools, "spilled")), "Cursor wrote them to a file; front those servers", sum(tools, "spilled") ? "warn" : ""],
@@ -846,7 +875,7 @@ RENDER.cursor = d => {
       ["Kept inline", r => n(r.kept_inline)],
       ["Spilled", r => n(r.spilled)],
     ], tools, { empty: "No tool results in this window." }),
-      note("Gross removal at entry, not money: a removed token is paid for once per later turn, at a price Cursor sets and a hook cannot see. Only what would have been inline is counted: a result over 40 KB would have been written to a file, so it claims no tokens and is counted under Kept inline. Read, Grep and Fetch are sized but cannot be compressed by any hook.")),
+      note("Gross removal at entry, not money: a removed token is paid for once per later turn, at a price Cursor sets and a hook cannot see. Only what would have been inline is counted: a result over 40 KB would have been written to a file, so it claims no tokens and is counted under Kept inline. Read, Grep and Fetch are sized but cannot be compressed by any hook. Fetched back counts the retrieval tool; a fetch made by running `kompressor retrieve` in a shell is not recorded.")),
     section("Usage per conversation (desktop)", table([
       ["Conversation", r => el("code", {}, r.conversation.slice(0, 12)), { text: true }],
       ["Model", r => r.model || "–", { text: true }],
@@ -858,6 +887,7 @@ RENDER.cursor = d => {
       ["Last", r => ago(r.last_ms), { text: true }],
     ], conversations, { empty: "No stop events: the CLI does not fire them under --print." }),
       note("As Cursor's desktop reports each turn to its stop hook. Not a bill; the honest saving is an on/off comparison of these figures, or of Cursor's own usage export.")),
+    senders,
   ];
 };
 

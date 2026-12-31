@@ -257,7 +257,8 @@ kompressor hook status cursor
 MCP tool results are compressed; shell output is opt-in; built-in Read and Grep
 output cannot be. How much this saves on Cursor has not been measured yet —
 Cursor already keeps any tool result over ~40 KB out of the conversation, and
-shadow mode is how to find out on your own work. [docs/CURSOR.md](docs/CURSOR.md).
+shadow mode is how to find out on your own work. `--forward URL` shows the
+results on a packaged service's dashboard. [docs/CURSOR.md](docs/CURSOR.md).
 
 <a id="quick-start-claude-code"></a>
 ### Claude Code

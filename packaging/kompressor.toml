@@ -108,6 +108,13 @@ path = "/var/lib/kompressor/stats.db"
 # breakdown stay. 0 keeps it as long as the request.
 # context_retention_days = 14
 
+# Show what users' Cursor hooks did on this service's dashboard: each user
+# sends it with `kompressor hook install cursor --forward URL`, the URL being
+# server.stats_listen. This database is readable by every account on the
+# machine, so what they send is too (tool names, sizes and times, never output).
+# [stats.ingest]
+# enabled = true
+
 # Reach the internet through a SOCKS5 proxy, for a network with no direct
 # route out: every provider request, the websocket relay, the intercept
 # listener's tunnels and S3 uploads go through it. socks5h:// lets the proxy

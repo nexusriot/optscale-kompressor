@@ -89,6 +89,28 @@ pub struct StatsFileConfig {
     /// no breakdown loses a request. Zero, the default, keeps it as long as
     /// the request; a value no shorter than `retention_days` changes nothing.
     pub context_retention_days: u32,
+    pub ingest: StatsIngestConfig,
+}
+
+/// `[stats.ingest]`: take the statistics of other accounts' hooks
+/// (docs/CURSOR.md). A page any local user can post to, so off until asked
+/// for, like the other routes that change something.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatsIngestConfig {
+    /// Serve `POST /v1/stats/ingest`.
+    pub enabled: bool,
+    /// New rows one source may add per day.
+    pub max_rows_per_day: u32,
+}
+
+impl Default for StatsIngestConfig {
+    fn default() -> Self {
+        StatsIngestConfig {
+            enabled: false,
+            max_rows_per_day: 50_000,
+        }
+    }
 }
 
 impl Default for StatsFileConfig {
@@ -102,6 +124,7 @@ impl Default for StatsFileConfig {
             flush_interval: Duration::from_millis(100),
             retention_days: 90,
             context_retention_days: 0,
+            ingest: StatsIngestConfig::default(),
         }
     }
 }

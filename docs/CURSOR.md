@@ -12,8 +12,8 @@ Cursor agent ── a tool returns ──▶ postToolUse hook ──▶ kompress
 
 Built from [design/CURSOR.md](design/CURSOR.md), which has the measurements
 behind every statement here. Measured on Linux against Cursor CLI
-2026.09.26-dd393fe and Cursor desktop 3.28.7. **Not yet measured:** macOS,
-current Cursor builds, and whether the saving is worth having on real work —
+2026.09.26-dd393fe (shell approval on 2026.11.22-e9042b2) and Cursor desktop
+3.28.7. **Not yet measured:** macOS, newer Cursor builds, and whether the saving is worth having on real work —
 see [Limits](#limits).
 
 ## Why hooks, and not the proxy
@@ -56,6 +56,9 @@ Cursor has two clients, and both are covered. Pick the row that fits:
   kompressor version
   ```
 
+  Showing it on a service's dashboard needs a build that has
+  `kompressor stats forward`.
+
 - Cursor desktop, and/or the Cursor CLI logged in (`cursor-agent status` says
   *Logged in*). A subscription is fine: nothing here needs an API key.
 - `~/.cursor/hooks.json` either absent or without another tool's `preToolUse`
@@ -74,6 +77,11 @@ path = "/home/you/.local/share/kompressor/refs.db"
 [stats]
 path = "/home/you/.local/share/kompressor/stats.db"
 ```
+
+With another name, such as `~/.config/kompressor/cursor.toml`, pass `--config`
+to **every** command below that takes it. `hook install` without it looks only in
+the usual places and would move the hooks to a different file.
+`kompressor hook status cursor` shows the file in use.
 
 Without a file, `hook install` writes a pinned copy under
 `~/.kompressor/installed/` with the store in `~/.kompressor/data/`, which also
@@ -139,8 +147,10 @@ kompressor hook status cursor
 Expect `installed yes`, every entry `ok`, `store … (reachable)`, and after one
 session, `last call` with a time. Then ask the agent for something that
 produces a large MCP result and look for a marker like
-`[×280 similar ref:k_…]` in it; `kompressor stats by-tool` should count the
-result, and the dashboard (`kompressor serve`, then `/cursor`) shows the same.
+`[×280 similar ref:k_…]` in it; `kompressor stats by-tool` should
+count the result. The dashboard's `/cursor` page shows the same when the service
+uses the same database; a packaged service does not, and
+[has to be sent the numbers](#see-it-in-the-services-dashboard).
 After `wrap`, the summary it prints on exit is the check: `hook status` reports
 installs, and `wrap` installs nothing.
 
@@ -233,9 +243,10 @@ kompressor hook install cursor
 
 | Writes | What |
 |---|---|
-| `~/.cursor/hooks.json` | four entries: `sessionStart`, `preToolUse` on `Shell`, `postToolUse` on `MCP:`, `stop` |
+| `~/.cursor/hooks.json` | four entries: `sessionStart`, `preToolUse` on `Shell`, `postToolUse` on `MCP:` (on every tool with `--shadow`), `stop` |
 | `~/.cursor/mcp.json` | one server, `optscale_kompressor` (`kompressor mcp serve`) |
 | `~/.kompressor/installed/cursor.json` | what was written, so uninstall removes exactly that |
+| `<config name>.d/90-hooks-forward.toml` beside your configuration | only with `--forward`: the service's address. Your own file is not edited |
 
 Cursor reloads `hooks.json` on its own. In the editor, enable the
 `optscale_kompressor` server under Settings → MCP if it is not enabled for you.
@@ -246,10 +257,11 @@ Options:
 |---|---|
 | `--shadow` | measure only: every tool's output is run through the engine and what would have been removed is recorded; nothing the model sees changes, and no MCP server is registered. Start here. |
 | `--project` | install into `<workspace>/.cursor` instead of `~/.cursor` |
-| `--config PATH` | the configuration the hooks run under |
+| `--config PATH` | the configuration the hooks run under. Pass it on a reinstall too |
 | `--print` | print the entries as JSON and write nothing — for `/etc/cursor/hooks.json` on managed machines |
 | `--force` | install beside another tool's `preToolUse` hook on `Shell` (RTK, lean-ctx). Without it, install refuses: two hooks rewriting one command overwrite each other |
 | `--allow-list` | add `Shell(kompressor)`, `Shell(<absolute path>)` and `Mcp(*:optscale_kompressor_retrieve)` to the CLI's allow-list in `~/.cursor/cli-config.json`; uninstall removes exactly what it added |
+| `--forward URL` | send the hooks' statistics to a service on this machine, so its dashboard shows them ([below](#see-it-in-the-services-dashboard)) |
 
 Remove it again, exactly:
 
@@ -306,8 +318,11 @@ rewrites the command before it runs. For `cargo build`:
 ```sh
 {
 cargo build
-} > '/tmp/kompressor-cursor-<id>.out' 2>&1; '/usr/bin/kompressor' hook emit --config '…' --status "$?" '/tmp/kompressor-cursor-<id>.out'
+} > '/tmp/kompressor-cursor-<id>.out' 2>&1; kompressor hook emit --config '…' --request '…' --conversation '…' --model '…' --status "$?" '/tmp/kompressor-cursor-<id>.out'
 ```
+
+The file is in `$TMPDIR` when that is set, readable by you only, and deleted by
+`emit`.
 
 The command runs in the same shell as before, so `cd` and `export` carry over;
 its exit status is passed through; and if anything goes wrong, `emit` prints
@@ -357,7 +372,8 @@ entries for `/etc/cursor/hooks.json` instead.
 kompressor stats by-tool
 ```
 
-lists results per tool: seen, compressed, tokens removed, what shadow mode
+reads the database the installed hooks write, unless `--config`, `--stats` or
+`KOMPRESSOR_CONFIG` names another. It lists results per tool: seen, compressed, tokens removed, what shadow mode
 says would have been removed, results *kept inline*, and MCP results Cursor had
 already spilled to a file.
 
@@ -366,8 +382,86 @@ compression. Cursor writes any tool result over 40 KB to a file and gives the
 model a reference instead, so for such a result no tokens are claimed — the
 row keeps its real size in `chars_in`, and it is counted under *kept inline*:
 the model read it directly, compressed, instead of opening a file. What that
-saves is the follow-up reads, which a hook cannot see. The dashboard has the same on its **Cursor** page, with the token usage
-the desktop reports for each turn.
+saves is the follow-up reads, which a hook cannot see.
+
+The dashboard has the same on its **Cursor** page, with the token usage Cursor
+reports for each turn, when it reports any.
+
+## See it in the service's dashboard
+
+A packaged service runs as its own user. Your hooks write to a database in
+your home directory, which the service is not allowed to read, so its Cursor
+page stays empty until you send it the statistics. Both sides have to agree.
+The page is on the service's `server.stats_listen` address, which is off until
+one is set; the examples use `127.0.0.1:8818`.
+
+1. The service, as an administrator. Put this in
+   `/etc/kompressor/config.d/60-cursor.toml`:
+
+   ```toml
+   [stats.ingest]
+   enabled = true
+   ```
+
+   and restart it:
+
+   ```bash
+   sudo systemctl restart kompressor
+   ```
+
+2. You, naming the service's `server.stats_listen` address and the
+   configuration your hooks already use:
+
+   ```bash
+   kompressor hook install cursor --config ~/.config/kompressor/cursor.toml --forward http://127.0.0.1:8818
+   ```
+
+   It asks the service first and changes nothing if the answer is no. To send
+   what is already recorded without waiting for Cursor:
+
+   ```bash
+   kompressor stats forward
+   ```
+
+3. Restart Cursor, so that its `optscale_kompressor` server runs this version.
+   That server sends what is new every 30 seconds, and the `stop` hook sends at
+   the end of a turn. `kompressor hook status cursor` shows what is waiting and
+   the last error. The page is `http://127.0.0.1:8818/cursor`.
+
+**What is sent:** per result, the time, tool, model, sizes in characters and
+tokens, and whether it was compressed; per turn, the token usage; per fetch,
+the tokens put back. A conversation is a salted hash. Commands, output, paths,
+handles and your e-mail are never sent. To see it for yourself:
+
+```bash
+kompressor stats forward --dry-run
+```
+
+**Who can read it:** the packaged service's database is readable by every
+account on the machine, so on a shared one they can see which tools you used
+and when. `tool_names = "kind"` sends `MCP` in place of `MCP:<name>`.
+
+```toml
+[hooks.forward]
+url = ""               # what --forward sets; loopback only, empty is off
+key = ""               # when the service has auth.mode = "api_keys"
+label = ""             # your name on the page; empty shows a short id
+interval = "30s"
+tool_names = "full"    # or "kind"
+```
+
+Your own database stays the record. A service that is down misses nothing:
+the rows wait and arrive later, once. `kompressor stats forward` sends now,
+and `--from-start` sends everything again, for a service whose statistics were
+erased. A reinstall keeps the address; `--forward ""` stops sending.
+
+These rows appear on the Cursor page only. They are not in the proxy's totals,
+where an estimate at entry would sit beside a provider's bill.
+
+**Going back to a version without this:** remove both settings first,
+`[hooks.forward]` (`--forward ""` does) and the service's `[stats.ingest]`. An
+older version refuses a setting it does not know: its hooks then change
+nothing, and its service does not start.
 
 ## Measuring it
 
@@ -417,8 +511,11 @@ path and stops if that fails, so an expired login costs nothing.
 | `install` refuses: *already installed in …* | Cursor reads the user's and the workspace's hooks files both; two installs would run every hook twice and count every result twice. Uninstall one |
 | A shell rewriter from another tool (RTK, lean-ctx) | Only one rewrite of a command survives — measured: a workspace hook's reply beat a user-level one. `install` refuses beside one in any hooks file Cursor reads; `--force` installs anyway, and then shell compression depends on which file wins |
 | `hook status` says *last call: never* | Cursor is not running the hooks: a managed account, or (reported on macOS CLI 2026.11.05) the CLI not loading `~/.cursor/hooks.json`. Try `--project`. |
+| `stats by-tool` says *no hook-mode results*, but `hook status` shows a last call | It read another database: `KOMPRESSOR_CONFIG` names one, or this version does not look for the hooks' own. Pass `--config` with the file `hook status` shows |
 | MCP results never get smaller | They are under `min_compress_chars`, over Cursor's ~40 KB spill threshold (`stats by-tool` counts them as *spilled*), or from a tool on `skip_tools` |
 | Shell output never gets smaller | `[hooks.cursor.shell] enabled` is false, or the CLI would refuse the rewrite: add `kompressor` to its allow-list (`--allow-list`). `hook status cursor` says which |
+| The service's Cursor page is empty | The hooks write to your own database: [send it to the service](#see-it-in-the-services-dashboard). `hook status cursor` shows the last attempt |
+| No usage per conversation | Cursor's `stop` event carried no token counts. The hook says so, with the fields it did have, in Cursor's hook log |
 | Every shell command is refused | `only_when_approved = false` under an allow-list without a `kompressor` entry: add it, or set the option back to true |
 | The model cannot retrieve | The `optscale_kompressor` server is disabled or unapproved; it can run `kompressor retrieve`, which the session-start context names |
 

@@ -130,14 +130,14 @@ pub(super) fn by_type(query: Query<'_>) -> CliResult {
 pub(super) fn by_tool(query: Query<'_>) -> CliResult {
     let Query {
         source,
+        tenant,
         from,
         to,
         json,
-        ..
     } = query;
     let rows = source
         .only_local("by-tool")?
-        .by_tool(from, to)
+        .by_tool(tenant, from, to, None)
         .map_err(|e| CliError::runtime("reading hook-mode results", e))?;
     if json {
         print_json(&rows)?;

@@ -12,7 +12,13 @@ pub(crate) fn uninstall(project: bool) -> CliResult {
         );
         return Ok(());
     }
-    Changes::run(|changes| remove(&scope, false, changes))
+    let overlay = load_sidecar(&scope.sidecar)?.and_then(|s| s.forward_overlay);
+    Changes::run(|changes| remove(&scope, false, changes))?;
+    // The directory was made for the one file; with others in it this fails.
+    if let Some(dir) = overlay.as_deref().and_then(Path::parent) {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
 }
 
 /// Undo what the sidecar records. `quiet` for a reinstall.
@@ -61,6 +67,9 @@ pub(super) fn remove(scope: &Scope, quiet: bool, changes: &mut Changes) -> CliRe
         && let Some(config) = &sidecar.config
     {
         changes.delete(config, true)?;
+    }
+    if let Some(overlay) = &sidecar.forward_overlay {
+        changes.delete(overlay, true)?;
     }
     changes.delete(&scope.sidecar, true)?;
     if !quiet {

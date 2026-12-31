@@ -1416,6 +1416,7 @@ no v18 writer has opened yet they answer `available: false` with zeros.
 | `POST /v1/maintenance/databases/{name}/vacuum` | `VACUUM`, then a checkpoint so the file itself shrinks: answers with the size on disk (write-ahead log included) before and after, and `folded: false` when a reader kept the rebuilt pages in the log until the next checkpoint. Refused with 507 when the filesystem has less than twice the file's size free. For `stats.db` it runs while the statistics writer stands aside (`StatsSink::exclusive`), so events wait in the queue instead of failing against a locked file; one backup, vacuum or erase at a time, a second is 409. Same gate as `check` |
 | `POST /v1/maintenance/databases/{name}/optimize` | `ANALYZE` under `analysis_limit = 1000`: the statistics the query planner chooses indexes by, sampled rather than read in full. Answers with how many tables and indexes are described. Same gate |
 | `GET /v1/maintenance/databases/{name}/space` | where the bytes are: every table and index with its bytes, the bytes unused inside its pages and its rows, largest first (`dbstat`). Reads every page, so the page asks only on request. No setting; under API keys it needs `auth.secret` |
+| `POST /v1/stats/ingest` | hook statistics from other accounts on the machine (§14.1b), filed in tables only the Cursor page reads. 404 unless `stats.ingest.enabled`; the tenant is the credential's; refused from another site's page. Answers `accepted`, `duplicate` and `refused` once they are committed; 409 when the rows come from this service's own database, 429 over `max_rows_per_day`, 503 when the writer is busy. Also on the statistics listener |
 | `POST /v1/maintenance/statistics/delete` | the scalpel to erase's hammer (`kompressor_stats::purge`). Body `{"kind": "rows" \| "context", "scope": {"before_ms", "tenant", "run_id", "experiment_id"}, "dry_run", "confirm"}`; at least one scope field, `before_ms` rounded down to UTC midnight, a run or experiment matched by the label in `request_context`. `rows` scoped by a day alone is retention brought forward — each day rolled up and the analysis archived before its rows go; scoped by tenant, run or experiment it deletes those requests' rows from every event table and keeps only aggregates already archived. `context` empties `request_context.context` (the per-request settings copy, most of a busy file) after archiving the analysis history, so no breakdown changes. A dry run does the work in a transaction and rolls it back, so its per-table counts are exact; `freed_bytes` is whole pages freed, `content_bytes` the settings emptied (reached by a vacuum). `rows` needs `maintenance.erase` and, unless a dry run, `"confirm": "delete statistics"`; `context` needs `maintenance.actions`. One heavy job at a time (409), run while the writer stands aside; recorded as `delete` / `trim` |
 | `POST /v1/maintenance/backups/{name}/verify` | checks a scheduled archive as `kompressor restore` would — the `.sha256` written beside it (`matches` \| `differs` \| `absent`), the manifest and its format, and every database unpacked into a scratch directory beside it and put through `PRAGMA integrity_check` against the size and schema the manifest records — and answers with the verdict; a damaged archive is a 200 with `ok: false`. Needs `maintenance.actions`; recorded as `verify`, and the status shows the last verdict per archive |
 | `GET /v1/maintenance/config` | the effective configuration as `Config::redacted_toml` renders it, for the page's build panel; to the callers a space breakdown is for |
@@ -2460,6 +2461,10 @@ flush_interval = "100ms"
 retention_days = 90
 context_retention_days = 0          # empty request_context.context after N days, request kept; 0 = never
 
+[stats.ingest]                      # take the statistics of other accounts' hooks (§14.1b, docs/CURSOR.md)
+enabled = false                     # serve POST /v1/stats/ingest; with auth.mode = "none", loopback listeners only
+max_rows_per_day = 50000            # new rows per source
+
 [retrieve]
 max_retrieve_chars = 32768
 
@@ -2592,6 +2597,13 @@ enabled = false                     # rewrite shell commands so their output is 
 only_when_approved = true           # only when the CLI would run the rewrite: unrestricted, or kompressor allow-listed
 skip = ["cd", "pwd", "echo", "export", "mkdir", "touch", "rm", "mv", "cp", "chmod", "which", "git add", "git commit", "git checkout", "git switch", "git push"]
 max_capture_bytes = 67108864        # larger captured output is printed uncompressed
+
+[hooks.forward]                     # send hook statistics to a service on this machine (§14.1b)
+url = ""                            # its statistics listener, http://127.0.0.1:8818; empty = off; loopback only
+key = ""                            # its API key, if it asks for one; redacted wherever the configuration is shown
+label = ""                          # what the page calls this account; empty = a short id
+interval = "30s"                    # how often `mcp serve` sends what is new
+tool_names = "full"                 # full | kind: send MCP:<name> as MCP
 
 [network]                           # how outbound connections leave the machine (QUICKSTART §8)
 socks5 = ""                         # socks5h://host:port (the proxy resolves names) or socks5://; empty = direct
@@ -2779,6 +2791,9 @@ Statistics: hook rows carry `surface = 'hook'` (schema v20, which rebuilds
 `stop` event, which reports the turn's token usage, is filed as one with
 `api_family = 'cursor'`. What is reported is gross removal at entry, never
 money. `kompressor stats by-tool` and the dashboard's Cursor page read them.
+Hooks of an account other than the service's record in that account's own
+database; `[hooks.forward]` copies the rows to the service, which files them
+in the `agent_*` tables of schema v22 (§14.1b).
 
 What it cannot reach: built-in Read, Grep, List and Fetch output (no hook can
 change it); MCP results over Cursor's ~40 KB spill threshold (the hook is
@@ -2789,6 +2804,113 @@ the brace group is still refused (measured on CLI 2026.11.22); the rewrite
 names this binary as an allow-list can match it — bare when `PATH` finds it,
 otherwise its absolute path unquoted — and is offered only when the CLI would
 run it: `approvalMode: unrestricted`, or `kompressor` on the allow-list.
+
+#### 14.1b Showing hook statistics on a service's dashboard
+
+A packaged service and Cursor's hooks run as two accounts with two databases:
+`/var/lib/kompressor/stats.db`, and one in the user's home. The dashboard reads
+the first, so its Cursor page was empty with the hooks at work. Neither side can
+reach the other's file. The unit sets `ProtectHome=true`, and the service's
+database is writable by `kompressor` alone. Both are deliberate, so the rows are
+sent.
+
+```text
+user account                                    service account
+Cursor ─► hook / emit ─► stats.db
+                           │ rows after a watermark
+                           ▼
+          `mcp serve`, every 30 s     ──POST──► /v1/stats/ingest, loopback
+          `stop` hook, after its reply              │ one transaction
+          `stats forward`, when asked ◄── counts ───┴─► agent_* tables ─► Cursor page
+```
+
+Three choices carry it:
+
+- **Copied from the database, not sent by the hook as it works.** Statistics
+  are committed before the model gets its answer, so a network call there would
+  delay every tool result. `postToolUse`, `preToolUse` and `emit` never connect.
+  An outage needs no queue: the rows are already on disk.
+- **Sent as often as needed, applied once.** The key is `(tenant, source,
+  row id, time)` and the insert is `INSERT OR IGNORE`, so a lost
+  acknowledgement, a crash or two senders at once are harmless. The time is in
+  the key because SQLite gives the id of a deleted last row out again.
+- **Tables of their own.** A hook row in `optimization_events` counts as a
+  request in `summary`, `by-type`, `skips` and `by-provider`. No other report
+  reads `agent_*`, so none of them moves. An estimate at entry does not belong
+  beside a provider's bill.
+
+**What is sent** is a type of its own (`kompressor_stats::agents::Document`),
+not a serialized event, so a field added to an event later is not sent by
+accident. Per result: row id, time, tool, model, mode, tokens and characters in
+and out, compressed, spilled, outcome, engine time, content type. Per turn: the
+token usage. Per retrieval: found, expired, tokens returned, and only for a
+handle a hook minted (through `elisions`), since the database may hold a proxy's
+too. A conversation is a BLAKE2b hash under a random salt that never leaves the
+user's database. Never sent: commands, output, paths, handles, request ids,
+settings, or the e-mail Cursor puts in its events. `stats forward --dry-run`
+prints the document.
+
+**The sender** (`crates/kompressor-cli/src/forward.rs`) keeps its place in
+`forward_state`, in the database it describes: erase that and the next pass is a
+new source. Retention and deletes lower the watermark to `MAX(id)`. A pass takes
+a file lock, reads up to 500 rows of each kind, posts them, and advances past
+every row the service answered for, refused ones included: a row wrong today is
+wrong tomorrow and would hold up the rest. Failures back off from 30 s to
+15 minutes. In the `stop` hook a pass has 300 ms, disk included, after the reply
+is out. The client uses no proxy, because a Claude Code setup exports
+`HTTPS_PROXY` pointing at Kompressor itself, and follows no redirect.
+
+**The receiver** (`crates/kompressor-server/src/ingest.rs`) checks in this
+order: another site's page, `stats.ingest.enabled`, the credential, the body
+(JSON, 1 MiB), then each row (no older than retention, at most five minutes
+ahead, counts and names within bounds). The tenant is the credential's, never
+the document's. The writer thread commits the document in a transaction apart
+from the proxy's batches, so a bad row cannot take those down, and only then is
+it answered. A full queue is a 503, not a silent drop.
+
+| Status | Meaning | The sender |
+|---|---|---|
+| 200 | committed; refused rows are listed with a reason | advances |
+| 400, 422 | not a valid document | backs off, reports it |
+| 401, 403 | wrong key, or another site's page | backs off, reports it |
+| 404 | an older service, or ingestion is off | waits 15 minutes |
+| 409 | the rows came from this service's own database | waits 15 minutes; it is not needed |
+| 413 | too large | halves the batch |
+| 429, 503 | over a limit, or the writer is busy | backs off |
+
+Unknown fields are ignored within `v: 1`, and a changed meaning is a new
+version. A package upgrade restarts the service while an open Cursor still runs
+the old `mcp serve`, so the receiver has to keep reading the version before.
+
+**Consent and exposure.** Both ends are off by default: `[stats.ingest]` is the
+administrator's, `[hooks.forward]` the user's. The address has to be loopback,
+because the request is not encrypted. The packaged database is 0644, so **every
+account on the machine can read what is sent**; `tool_names = "kind"` sends
+`MCP:<name>` as `MCP`. With `auth.mode = "none"` another local account can post
+forged rows, which reach the Cursor page only, and validation refuses ingestion
+if a listener is not loopback. A source may add `max_rows_per_day` new rows and
+a tenant may have 100 sources; the source is not a metric label, since callers
+choose it.
+
+**Lifetime.** `stats.retention_days` applies, with no rollup: the page shows
+nothing older. Backup, erase and a delete by day or tenant cover the tables; a
+delete by run or experiment does not, as these rows carry neither. After the
+service's statistics are erased, `stats forward --from-start` sends them again.
+A binary from before v22 refuses both settings as unknown keys, so remove them
+before a downgrade: its hooks answer `{}` and its service does not start.
+
+Measured on copies of real databases: v22 applied to 463 MB (39,613 events) in
+0.6 s; the 17 other reports were the same before and after; the `stop` hook took
+61 ms with a send against 34 ms before, and `postToolUse` did not change.
+**Open:** a `stop` event of a real session (Cursor 3.34.23) left no usage row, so
+usage per conversation stays empty there. The hook now names the fields such an
+event had in Cursor's hook log.
+
+Not chosen: opening the home directory to the service, which handles API
+traffic; making its database writable by users, who could then erase the proxy's
+rows; and a second dashboard run by the user, which works without any of this
+(`kompressor serve` with the hooks' configuration) but is a second address and
+shows one person only.
 
 **A wrapped agent that pins its whole prompt compresses nothing.** Claude Code
 puts a `cache_control` breakpoint on its final message, so every wrapped session
@@ -2949,7 +3071,9 @@ Two correctness details:
   `kompressor_ref_bytes_emitted_total`, `kompressor_refs_live`,
   `kompressor_refs_bytes_live`,
   `kompressor_retrievals_total{outcome=hit|miss|expired,ranged}`,
-  `kompressor_retrieved_tokens_total`, `kompressor_engine_saturated_total`.
+  `kompressor_retrieved_tokens_total`, `kompressor_engine_saturated_total`,
+  `kompressor_ingest_requests_total{status}`,
+  `kompressor_ingest_rows_total{result=accepted|duplicate|refused}`.
 
   **Not built**: `kompressor_engine_ms_per_kb`, `kompressor_engine_panics_total`,
   `kompressor_proxy_requests_total`, `kompressor_proxy_retrieve_rounds`,
@@ -4149,6 +4273,44 @@ CREATE INDEX IF NOT EXISTS oe_tenant_time ON optimization_events (tenant, time_m
 CREATE INDEX IF NOT EXISTS oe_request ON optimization_events (request_id);
 CREATE INDEX IF NOT EXISTS oe_outcome ON optimization_events (tenant, outcome);
 CREATE INDEX IF NOT EXISTS oe_tool ON optimization_events (provider, tool);
+-- v21: `oe_request` made again, as the newest index: between two that cost the
+-- same the planner takes the newer, and after v20 that was `oe_outcome`.
+DROP INDEX IF EXISTS oe_request;
+CREATE INDEX oe_request ON optimization_events (request_id);
+-- v22: statistics other accounts' hooks send (§14.1b), and how far this
+-- database's own were sent.
+CREATE TABLE agent_sources (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, agent TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '', build TEXT NOT NULL DEFAULT '',
+  first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+  day INTEGER NOT NULL, day_rows INTEGER NOT NULL,
+  PRIMARY KEY (tenant, source)) WITHOUT ROWID;
+CREATE TABLE agent_results (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, row_id INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+  tool TEXT NOT NULL, model TEXT, mode TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
+  chars_in INTEGER NOT NULL, chars_out INTEGER NOT NULL,
+  compressed INTEGER NOT NULL, spilled INTEGER NOT NULL,
+  outcome TEXT, engine_ms REAL NOT NULL, content_type TEXT, conversation TEXT,
+  PRIMARY KEY (tenant, source, row_id, time_ms)) WITHOUT ROWID;
+CREATE INDEX agent_results_time ON agent_results (tenant, time_ms);
+CREATE TABLE agent_turns (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, row_id INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+  model TEXT, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+  cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, conversation TEXT,
+  PRIMARY KEY (tenant, source, row_id, time_ms)) WITHOUT ROWID;
+CREATE INDEX agent_turns_time ON agent_turns (tenant, time_ms);
+CREATE TABLE agent_retrievals (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, row_id INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+  found INTEGER NOT NULL, expired INTEGER NOT NULL, returned_tokens INTEGER NOT NULL,
+  PRIMARY KEY (tenant, source, row_id, time_ms)) WITHOUT ROWID;
+CREATE INDEX agent_retrievals_time ON agent_retrievals (tenant, time_ms);
+CREATE TABLE forward_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL, salt BLOB NOT NULL,
+  result_id INTEGER NOT NULL DEFAULT 0, turn_id INTEGER NOT NULL DEFAULT 0,
+  retrieval_id INTEGER NOT NULL DEFAULT 0, last_ok_ms INTEGER, last_error TEXT,
+  last_error_ms INTEGER, retry_after_ms INTEGER, failures INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX oe_hook ON optimization_events (tenant, time_ms) WHERE surface = 'hook';
 ```
 
 ## C. Configuration reference — flat environment mapping
@@ -4180,7 +4342,8 @@ be filled in.
 | `server` | `listen`, `api_listen`, `mcp_listen`, `proxy_listen`, `stats_listen` |
 | `auth` | `mode` (`api_keys` only), `secret` |
 | `refs` | `path`, `backend` (`memory` only) |
-| `stats` | `path`, `enabled` |
+| `stats` | `path`, `enabled`, `ingest__enabled`, `ingest__max_rows_per_day` |
+| `hooks` | `cursor__enabled`, `cursor__shadow`, `cursor__deadline`, `cursor__mcp__enabled`, `cursor__mcp__skip_tools`, `cursor__shell__enabled`, `cursor__shell__only_when_approved`, `cursor__shell__skip`, `cursor__shell__max_capture_bytes`, `forward__url`, `forward__key`, `forward__label`, `forward__interval`, `forward__tool_names` |
 | `log` | `level`, `format`, `payloads` |
 | `proxy` | `enabled`, `compress`, `websocket_relay`, `min_tokens`, `frozen_prefix`, `retrieve_tool`, `retrieve_execution`, `retrieve_max_rounds` |
 
@@ -4460,6 +4623,23 @@ The writer accepts `Event::StoreSample` and the `INSERT OR REPLACE` is deliberat
 Written by `StatsWriter::rollup` before `StatsWriter::prune` deletes raw events, so the long-run numbers survive the pruning. Recomputing a day is safe: the job deletes that day's rollups first.
 
 **Neither is scheduled.** `stats.retention_days` (default 90) is plumbed into the writer's config and `prune`/`rollup` are implemented and tested, but no timer calls them, so today `stats.db` grows without bound and this table stays empty. Run them by hand, or treat the raw event tables as the only source and prune the file yourself. Retrievals are attributed to the mode of the compression sharing their `request_id`, and to `unknown` when there is none — dropping the unattributable ones would quietly delete debits and leave only credits, making the preserved aggregate flattering rather than merely incomplete. Empty until the job has run once.
+
+#### `agent_sources`, `agent_results`, `agent_turns`, `agent_retrievals` — sent by users' hooks
+
+Filled only by `POST /v1/stats/ingest`, and read only by the Cursor page (§14.1b).
+
+| Table | One row per | Holds |
+|---|---|---|
+| `agent_sources` | sending database | agent, label, build, first and last received, and the count behind the daily limit |
+| `agent_results` | tool result | tool, model, mode, tokens and characters in and out, `compressed`, `spilled`, outcome, content type, conversation hash |
+| `agent_turns` | agent turn | input, output and cache tokens as the agent reported them |
+| `agent_retrievals` | fetch of a hook's handle | `found`, `expired`, `returned_tokens` |
+
+The last three are keyed `(tenant, source, row_id, time_ms)`, where `row_id` is the row's id in the sender's database.
+
+#### `forward_state` — the sender's side
+
+One row, in the database of the account that sends: its random `source` and `salt`, the last id sent of each kind, and the last success, error and back-off. Empty in a service's own database.
 
 ---
 

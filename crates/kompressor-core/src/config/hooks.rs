@@ -10,6 +10,82 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct HooksConfig {
     pub cursor: CursorHooksConfig,
+    pub forward: ForwardConfig,
+}
+
+/// `[hooks.forward]`: send what the hooks recorded to a service on this
+/// machine, so its dashboard shows it (docs/DESIGN.md §14.1b).
+///
+/// Sent are counts, times, tool and model names. Never what a tool printed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForwardConfig {
+    /// The service's statistics listener, `http://127.0.0.1:8818`. Empty is
+    /// off. Only a loopback address is accepted.
+    pub url: String,
+    /// The API key, when the service has `auth.mode = "api_keys"`.
+    pub key: String,
+    /// What the service's page calls this account; empty shows a short id.
+    pub label: String,
+    /// How often `mcp serve` sends what is new.
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+    pub tool_names: ForwardToolNames,
+}
+
+/// How much of a tool's name is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardToolNames {
+    #[default]
+    Full,
+    /// `MCP:<name>` is sent as `MCP`.
+    Kind,
+}
+
+impl Default for ForwardConfig {
+    fn default() -> Self {
+        ForwardConfig {
+            url: String::new(),
+            key: String::new(),
+            label: String::new(),
+            interval: Duration::from_secs(30),
+            tool_names: ForwardToolNames::Full,
+        }
+    }
+}
+
+impl ForwardConfig {
+    /// What is wrong with it, if anything.
+    pub(super) fn problem(&self) -> Option<String> {
+        if self.interval < Duration::from_secs(1) {
+            return Some("hooks.forward.interval must be at least 1s".into());
+        }
+        if self.label.chars().count() > 64 || self.label.chars().any(char::is_control) {
+            return Some(
+                "hooks.forward.label may hold 64 characters and no control characters".into(),
+            );
+        }
+        if self.url.is_empty() {
+            return None;
+        }
+        // Loopback only: the request is not encrypted, and what it carries is
+        // about a person's work.
+        let ok = url::Url::parse(&self.url).is_ok_and(|url| {
+            url.scheme() == "http"
+                && super::validate::is_loopback(&url)
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+        (!ok).then(|| {
+            "hooks.forward.url must be a loopback address with nothing after the port, like \
+             http://127.0.0.1:8818"
+                .into()
+        })
+    }
 }
 
 /// `[hooks.cursor]`: what `kompressor hook cursor` does with Cursor's events.

@@ -214,6 +214,8 @@ fn upgrading_does_not_mark_rows_the_old_rollup_never_counted() {
                      DROP TABLE retrieve_round_usage;
                      DROP TABLE elisions;
                      ALTER TABLE proxy_requests DROP COLUMN output_shaping;
+                     DROP TABLE agent_sources; DROP TABLE agent_results; DROP TABLE agent_turns;
+                     DROP TABLE agent_retrievals; DROP TABLE forward_state; DROP INDEX oe_hook;
                      PRAGMA user_version = 5;",
             )
             .unwrap();
@@ -274,6 +276,8 @@ fn upgrading_existing_manual_rollups_prevents_retention_double_counting() {
                      DROP TABLE retrieve_round_usage;
                      DROP TABLE elisions;
                      ALTER TABLE proxy_requests DROP COLUMN output_shaping;
+                     DROP TABLE agent_sources; DROP TABLE agent_results; DROP TABLE agent_turns;
+                     DROP TABLE agent_retrievals; DROP TABLE forward_state; DROP INDEX oe_hook;
                      PRAGMA user_version = 5;",
             )
             .unwrap();

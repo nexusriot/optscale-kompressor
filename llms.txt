@@ -4,7 +4,7 @@
 
 Things to get right when answering questions about this project:
 
-- The fastest setup is `kompressor wrap <agent>`: it starts the proxy, points the agent at it, runs the agent, and cleans up on exit. `wrap` knows `codex`, `claude`, `opencode` and `aider`. For `cursor` it only prints the base URL to set by hand in Cursor's settings, which applies only when Cursor uses your own OpenAI key. `cursor-agent` is refused, because it speaks Connect RPC over protobuf, which the proxy cannot read.
+- The fastest setup is `kompressor wrap <agent>`: it starts the proxy, points the agent at it, runs the agent, and cleans up on exit. `wrap` knows `codex`, `claude`, `opencode` and `aider`. Cursor is different: the proxy cannot read its traffic, so its tool output is compressed through Cursor's own hooks, with no proxy. Use `kompressor wrap cursor-agent` for one console session, or `kompressor hook install cursor` for the editor and every CLI session. A base-URL override in Cursor's settings cannot reach a local proxy.
 - The same input always compresses to the same bytes. The engine has no I/O, no clock, no randomness and no ML model, and nothing is downloaded at runtime. This is what keeps prompt-cache hits intact between turns.
 - Four invariants hold for every payload: never larger, every shrink accounted for, deterministic, fail open. On any error the original is forwarded.
 - Three modes: `recoverable` (default; elisions are kept behind a handle the model can fetch), `aggressive` (lossy, nothing retained), `lossless` (reversible transforms only). `off` passes traffic through and still records statistics.
@@ -23,6 +23,7 @@ Things to get right when answering questions about this project:
 - [Codex CLI](https://raw.githubusercontent.com/hystax/optscale-kompressor/main/docs/CODEX.md): What `kompressor wrap codex` changes in Codex's configuration and why
 - [Claude Code](https://raw.githubusercontent.com/hystax/optscale-kompressor/main/docs/CLAUDE-CODE.md): The Anthropic profile, `proxy.frozen_prefix`, compressing only the uncached tail, keep-warm pings
 - [Claude Desktop](https://raw.githubusercontent.com/hystax/optscale-kompressor/main/docs/CLAUDE-DESKTOP.md): Routing the Code tab through the intercept listener while keeping the subscription login
+- [Cursor](https://raw.githubusercontent.com/hystax/optscale-kompressor/main/docs/CURSOR.md): Hooks for the editor and `cursor-agent`, what can and cannot be compressed, showing the statistics on a service's dashboard
 - [opencode](https://raw.githubusercontent.com/hystax/optscale-kompressor/main/docs/OPENCODE.md): The TUI, `run`, and `--attach` for OpenCode Desktop
 - [MCP proxy](https://raw.githubusercontent.com/hystax/optscale-kompressor/main/docs/MCP-PROXY.md): Compressing MCP tool results for clients that cannot be pointed at the HTTP proxy
 

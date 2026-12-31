@@ -1,5 +1,6 @@
 //! `KOMPRESSOR__…` variables over what the files said.
 
+mod hooks;
 mod memory;
 
 use std::path::PathBuf;
@@ -112,58 +113,6 @@ impl Config {
                     apply(self, name, &|config| config.apply_structured(rest, value));
                 }
             }
-        }
-    }
-
-    /// `KOMPRESSOR__HOOKS__CURSOR__*`.
-    fn apply_hooks_field(&mut self, field: &str, value: &str) {
-        let Some(field) = field.strip_prefix("cursor__") else {
-            return;
-        };
-        let cursor = &mut self.hooks.cursor;
-        let list = |value: &str| -> Vec<String> {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(String::from)
-                .collect()
-        };
-        match field {
-            "enabled" => {
-                cursor.enabled = parse_bool_setting("hooks.cursor.enabled", value, cursor.enabled)
-            }
-            "shadow" => {
-                cursor.shadow = parse_bool_setting("hooks.cursor.shadow", value, cursor.shadow)
-            }
-            "deadline" => {
-                if let Some(d) = parse_duration(value) {
-                    cursor.deadline = d;
-                }
-            }
-            "mcp__enabled" => {
-                cursor.mcp.enabled =
-                    parse_bool_setting("hooks.cursor.mcp.enabled", value, cursor.mcp.enabled)
-            }
-            "mcp__skip_tools" => cursor.mcp.skip_tools = list(value),
-            "shell__enabled" => {
-                cursor.shell.enabled =
-                    parse_bool_setting("hooks.cursor.shell.enabled", value, cursor.shell.enabled)
-            }
-            "shell__only_when_approved" => {
-                cursor.shell.only_when_approved = parse_bool_setting(
-                    "hooks.cursor.shell.only_when_approved",
-                    value,
-                    cursor.shell.only_when_approved,
-                )
-            }
-            "shell__skip" => cursor.shell.skip = list(value),
-            "shell__max_capture_bytes" => {
-                if let Ok(bytes) = value.parse() {
-                    cursor.shell.max_capture_bytes = bytes;
-                }
-            }
-            _ => {}
         }
     }
 
@@ -316,6 +265,7 @@ impl Config {
                 }
                 _ => {}
             },
+            "stats" if field.starts_with("ingest__") => self.apply_ingest_field(field, value),
             "stats" => match field {
                 "path" => self.stats.path = PathBuf::from(value),
                 "retention_days" => {

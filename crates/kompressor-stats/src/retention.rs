@@ -331,6 +331,10 @@ const DAY: i64 = 86_400_000;
 pub(crate) const EVENT_TABLES: [&str; 3] =
     ["optimization_events", "retrieval_events", "proxy_requests"];
 
+/// What users' hooks sent; each has a `(tenant, time_ms)` index, and every
+/// tenant in them has a row in `agent_sources`.
+pub(crate) const AGENT_TABLES: [&str; 3] = ["agent_results", "agent_turns", "agent_retrievals"];
+
 /// Every tenant with a row in any of `tables`, in order.
 ///
 /// One seek per tenant on each table's `(tenant, time_ms)` index — "the next
@@ -465,6 +469,24 @@ pub(crate) fn prune_on(
             )?;
         }
     }
+    // What users' hooks sent: no archive either, and a source goes once
+    // nothing has come from it for as long as a row is kept.
+    if crate::schema::has_table(conn, "agent_sources")? {
+        for table in AGENT_TABLES {
+            conn.execute(
+                &format!(
+                    "DELETE FROM {table}
+                      WHERE tenant IN (SELECT tenant FROM agent_sources) AND time_ms < ?1"
+                ),
+                params![older_than_ms],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM agent_sources WHERE last_ms < ?1",
+            params![older_than_ms],
+        )?;
+    }
+    crate::agents::outbox::clamp(conn)?;
     Ok(counts)
 }
 

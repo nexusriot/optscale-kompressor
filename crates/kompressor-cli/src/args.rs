@@ -268,6 +268,11 @@ pub(crate) struct HookInstallCursorCmd {
     /// Add Shell(kompressor) to the Cursor CLI's allow-list.
     #[arg(long)]
     pub(crate) allow_list: bool,
+    /// Send what the hooks record to a service on this machine, so its
+    /// dashboard shows it: http://127.0.0.1:PORT of its statistics listener.
+    /// A reinstall keeps the address; an empty one stops sending.
+    #[arg(long, value_name = "URL", conflicts_with = "print")]
+    pub(crate) forward: Option<String>,
     /// Configuration the hooks run under.
     #[arg(long, value_name = "PATH")]
     pub(crate) config: Option<PathBuf>,
@@ -464,7 +469,19 @@ pub(crate) enum StatsReport {
     /// Messages per detected content type.
     ByType,
     /// Hook mode (Cursor): results per agent tool, removed and shadow-measured.
+    ///
+    /// Reads the database the installed hooks write, unless --config, --stats or
+    /// KOMPRESSOR_CONFIG names another.
     ByTool,
+    /// Send what the hooks recorded to the service in hooks.forward.url now.
+    Forward {
+        /// Print what would be sent, and send nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Send everything again; what the service already has is not counted twice.
+        #[arg(long, conflicts_with = "dry_run")]
+        from_start: bool,
+    },
     /// Requests and savings per upstream mount, and the hosts it sent to.
     ByProvider,
     /// The retrieval side: hits, expiries, tokens put back.

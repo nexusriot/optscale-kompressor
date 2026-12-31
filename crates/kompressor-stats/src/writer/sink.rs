@@ -5,6 +5,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, mpsc};
 
 use super::{Msg, UPKEEP_INTERVAL};
+use crate::agents::ingest::{self, IngestError, Limits};
+use crate::agents::{Answer, Document};
 use crate::error::StatsError;
 use crate::events::Event;
 
@@ -148,6 +150,37 @@ impl StatsSink {
             })))
             .map_err(|_| StatsError::WriterGone)?;
         done_rx.recv().map_err(|_| StatsError::WriterGone)
+    }
+
+    /// File statistics a user's hooks sent, on the writer thread and in a
+    /// transaction of their own, and return once they are committed.
+    ///
+    /// Unlike [`StatsSink::send`], nothing is dropped in silence: the sender
+    /// forgets what is acknowledged. So a full queue, or a writer that is not
+    /// done within `wait`, is [`IngestError::Busy`] and the rows come again;
+    /// if the job then runs after all, they are duplicates.
+    pub fn ingest(
+        &self,
+        path: std::path::PathBuf,
+        tenant: String,
+        document: Document,
+        limits: Limits,
+        now_ms: i64,
+        wait: std::time::Duration,
+    ) -> Result<Answer, IngestError> {
+        let Some(inner) = &self.inner else {
+            return Err(IngestError::Busy);
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let job = move || {
+            let done = ingest::ingest(&path, &tenant, &document, limits, now_ms);
+            let _ = done_tx.send(done);
+        };
+        inner
+            .tx
+            .try_send(Msg::Exclusive(Box::new(job)))
+            .map_err(|_| IngestError::Busy)?;
+        done_rx.recv_timeout(wait).map_err(|_| IngestError::Busy)?
     }
 
     /// Whether an [`StatsSink::exclusive`] job holds the writer right now: it is

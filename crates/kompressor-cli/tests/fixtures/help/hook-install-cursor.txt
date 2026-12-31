@@ -8,5 +8,6 @@ Options:
       --shadow         Measure only: record what would be removed, change nothing
       --force          Install beside another tool's preToolUse hook on Shell
       --allow-list     Add Shell(kompressor) to the Cursor CLI's allow-list
+      --forward <URL>  Send what the hooks record to a service on this machine, so its dashboard shows it: http://127.0.0.1:PORT of its statistics listener. A reinstall keeps the address; an empty one stops sending
       --config <PATH>  Configuration the hooks run under
   -h, --help           Print help

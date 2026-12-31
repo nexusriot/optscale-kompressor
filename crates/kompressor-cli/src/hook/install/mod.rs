@@ -27,10 +27,12 @@ use serde_json::{Map, Value, json};
 use crate::error::{CliError, CliResult};
 
 mod changes;
+mod forward;
 mod remove;
 mod status;
 
 use self::changes::Changes;
+pub(crate) use self::forward::installed_config;
 use self::remove::remove;
 #[cfg(test)]
 use self::remove::remove_entry;
@@ -60,6 +62,9 @@ pub(crate) struct InstallArgs {
     pub(crate) shadow: bool,
     pub(crate) force: bool,
     pub(crate) allow_list: bool,
+    /// The service to send statistics to; empty for none, `None` for what the
+    /// install before this one said.
+    pub(crate) forward: Option<String>,
     pub(crate) config: Option<PathBuf>,
 }
 
@@ -126,6 +131,13 @@ struct Sidecar {
     #[serde(default)]
     allow_entries: Vec<String>,
     shadow: bool,
+    /// The service `--forward` named.
+    #[serde(default)]
+    forward: Option<String>,
+    /// The file that says so, when the configuration is the user's own: an
+    /// overlay beside it, so the user's file is not edited.
+    #[serde(default)]
+    forward_overlay: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -321,7 +333,8 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
     let scope = scope(args.project)?;
     let exe =
         super::exe().ok_or_else(|| CliError::Runtime("could not find this executable".into()))?;
-    let (config, source) = resolve_config(args.config.as_deref())?;
+    let (mut config, source) = resolve_config(args.config.as_deref())?;
+    let forward = forward::resolve(args.forward.as_deref(), &scope, &mut config)?;
 
     if args.print {
         // Nothing written. A configuration that would need pinning is named
@@ -342,7 +355,7 @@ pub(crate) fn install(args: InstallArgs) -> CliResult {
         return Ok(());
     }
 
-    Changes::run(|changes| install_files(args, scope, exe, config, source, changes))
+    Changes::run(|changes| install_files(args, scope, exe, config, source, forward, changes))
 }
 
 fn install_files(
@@ -351,6 +364,7 @@ fn install_files(
     exe: PathBuf,
     config: Config,
     source: Option<PathBuf>,
+    forward: Option<String>,
     changes: &mut Changes,
 ) -> CliResult {
     let needs_copy = source.is_none();
@@ -409,6 +423,7 @@ fn install_files(
     } else {
         source.clone()
     };
+    let forward_overlay = forward::write_overlay(source.as_deref(), forward.as_deref(), changes)?;
     std::fs::create_dir_all(&scope.cursor_dir).map_err(|e| {
         CliError::runtime(
             &format!("could not create {}", scope.cursor_dir.display()),
@@ -429,6 +444,8 @@ fn install_files(
         allow_list: None,
         allow_entries: Vec::new(),
         shadow: args.shadow,
+        forward,
+        forward_overlay,
     };
 
     changes.write(&hooks_path, &hooks_written)?;
@@ -503,6 +520,7 @@ fn report_install(scope: &Scope, sidecar: &Sidecar, config: &Config, exe: &Path)
     if let Some(config) = &sidecar.config {
         eprintln!("  configuration: {}", config.display());
     }
+    forward::report(sidecar);
     if config.hooks.cursor.shell.enabled
         && config.hooks.cursor.shell.only_when_approved
         && !shell_would_run(exe)

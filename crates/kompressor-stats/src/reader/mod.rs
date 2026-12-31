@@ -60,7 +60,7 @@ use crate::error::StatsError;
 use crate::schema;
 
 pub use buckets::{Bucket, BucketRow, DailyRollup};
-pub use cursor::{CursorConversation, CursorReport, SPILL_CHARS, ToolRow};
+pub use cursor::{CursorConversation, CursorReport, CursorSource, Fetched, SPILL_CHARS, ToolRow};
 pub use proxy_rows::{ProviderCoverage, ProxyRow, RequestEconomy};
 pub use retrievals::{RefAsk, RefCount, RefHistory, RetrievalSummary, TOP_REFS_LIMIT};
 pub use sessions::SessionOutcome;
@@ -119,92 +119,9 @@ impl StatsReader {
         )?)
     }
 
-    /// Hook-mode results per agent tool in a window: what was seen, what was
-    /// removed, and what shadow mode says would have been: gross removal at
-    /// entry, never a bill (docs/design/CURSOR.md, "What gets reported").
-    pub fn by_tool(&self, from_ms: i64, to_ms: i64) -> Result<Vec<ToolRow>, StatsError> {
-        if !self.has_column("optimization_events", "tool")? {
-            return Ok(Vec::new());
-        }
-        let mut statement = self.conn.prepare(
-            "SELECT COALESCE(tool, '(unknown)'),
-                    COUNT(*),
-                    SUM(CASE WHEN mode <> 'off' THEN 1 ELSE 0 END),
-                    COALESCE(SUM(chars_in), 0),
-                    COALESCE(SUM(tokens_in), 0),
-                    COALESCE(SUM(CASE WHEN mode <> 'off' THEN tokens_in - tokens_out ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN mode = 'off' THEN tokens_in - tokens_out ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN json_extract(skipped_by_reason, '$.spilled') > 0
-                                 THEN 1 ELSE 0 END), 0),
-                    COUNT(DISTINCT conversation),
-                    COALESCE(SUM(CASE WHEN COALESCE(tool, '') NOT IN ('Read', 'Grep', 'Fetch')
-                                       AND chars_in > ?3 AND chars_out <= ?3
-                                       AND messages_compressed > 0
-                                 THEN 1 ELSE 0 END), 0)
-             FROM optimization_events
-             WHERE surface = 'hook' AND time_ms >= ?1 AND time_ms < ?2
-             GROUP BY 1 ORDER BY 5 DESC",
-        )?;
-        let rows = statement
-            .query_map([from_ms, to_ms, SPILL_CHARS], |row| {
-                Ok(ToolRow {
-                    tool: row.get(0)?,
-                    results: row.get(1)?,
-                    compressed_results: row.get(2)?,
-                    chars_in: row.get(3)?,
-                    tokens_in: row.get(4)?,
-                    tokens_removed: row.get(5)?,
-                    shadow_would_remove: row.get(6)?,
-                    spilled: row.get(7)?,
-                    conversations: row.get(8)?,
-                    kept_inline: row.get(9)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(rows)
-    }
-
-    /// The Cursor dashboard: hook-mode results by tool, and the usage the
-    /// desktop's `stop` event reported, per conversation.
-    pub fn cursor(
-        &self,
-        tenant: &str,
-        from_ms: i64,
-        to_ms: i64,
-    ) -> Result<CursorReport, StatsError> {
-        let tools = self.by_tool(from_ms, to_ms)?;
-        let mut statement = self.conn.prepare(
-            "SELECT COALESCE(conversation, '(unknown)'), COUNT(*), MIN(model),
-                    COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-                    MAX(time_ms)
-             FROM proxy_requests
-             WHERE api_family = 'cursor' AND tenant = ?1 AND time_ms >= ?2 AND time_ms < ?3
-             GROUP BY 1 ORDER BY 8 DESC LIMIT 200",
-        )?;
-        let conversations = statement
-            .query_map(rusqlite::params![tenant, from_ms, to_ms], |row| {
-                Ok(CursorConversation {
-                    conversation: row.get(0)?,
-                    turns: row.get(1)?,
-                    model: row.get(2)?,
-                    input_tokens: row.get(3)?,
-                    output_tokens: row.get(4)?,
-                    cache_read_tokens: row.get(5)?,
-                    cache_write_tokens: row.get(6)?,
-                    last_ms: row.get(7)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(CursorReport {
-            tools,
-            conversations,
-        })
-    }
-
     /// Whether `table` has `column`: the reader never migrates, so a file no
     /// current writer has opened yet has the older shape.
-    fn has_column(&self, table: &str, column: &str) -> Result<bool, StatsError> {
+    pub(super) fn has_column(&self, table: &str, column: &str) -> Result<bool, StatsError> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
             [table, column],

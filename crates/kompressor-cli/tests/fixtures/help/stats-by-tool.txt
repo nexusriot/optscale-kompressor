@@ -1,12 +1,30 @@
-Hook mode (Cursor): results per agent tool, removed and shadow-measured
+Hook mode (Cursor): results per agent tool, removed and shadow-measured.
+
+Reads the database the installed hooks write, unless --config, --stats or KOMPRESSOR_CONFIG names another.
 
 Usage: kompressor stats by-tool [OPTIONS]
 
 Options:
-      --stats <STATS_PATH>  Statistics database to read. Defaults to the configured stats path
-      --config <CONFIG>     Configuration to take the stats path from. Without it the usual search path and `KOMPRESSOR__*` environment apply, so this reads the database the server it is asked about is writing
-      --tenant <TENANT>     [default: ""]
-      --from <FROM>         Window start: epoch milliseconds, YYYY-MM-DD, or a span like 7d
-      --to <TO>             Window end, same spellings. The default window is all of time
-      --format <FORMAT>     table or json [default: table] [possible values: table, json]
-  -h, --help                Print help
+      --stats <STATS_PATH>
+          Statistics database to read. Defaults to the configured stats path
+
+      --config <CONFIG>
+          Configuration to take the stats path from. Without it the usual search path and `KOMPRESSOR__*` environment apply, so this reads the database the server it is asked about is writing
+
+      --tenant <TENANT>
+          [default: ""]
+
+      --from <FROM>
+          Window start: epoch milliseconds, YYYY-MM-DD, or a span like 7d
+
+      --to <TO>
+          Window end, same spellings. The default window is all of time
+
+      --format <FORMAT>
+          table or json
+          
+          [default: table]
+          [possible values: table, json]
+
+  -h, --help
+          Print help (see a summary with '-h')

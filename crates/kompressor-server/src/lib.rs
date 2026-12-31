@@ -42,6 +42,7 @@ mod api;
 pub mod cache;
 pub mod dashboards;
 pub mod export;
+mod ingest;
 pub mod live;
 pub mod maintenance;
 mod measurements;

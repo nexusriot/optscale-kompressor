@@ -50,6 +50,7 @@
 #![forbid(unsafe_code)]
 
 pub mod advisor;
+pub mod agents;
 pub mod analysis;
 pub mod breakdown;
 pub mod cache;
@@ -86,9 +87,9 @@ pub use events::{
     RoundUsage, StoreSample, Surface,
 };
 pub use reader::{
-    Bucket, BucketRow, CursorConversation, CursorReport, DailyRollup, ModeTotals, ProviderCoverage,
-    ProxyRow, RefCount, RequestEconomy, RetrievalSummary, SessionOutcome, StatsReader, Summary,
-    SurfaceTotals, ToolRow, TypeCoverage,
+    Bucket, BucketRow, CursorConversation, CursorReport, CursorSource, DailyRollup, Fetched,
+    ModeTotals, ProviderCoverage, ProxyRow, RefCount, RequestEconomy, RetrievalSummary,
+    SessionOutcome, StatsReader, Summary, SurfaceTotals, ToolRow, TypeCoverage,
 };
 pub use retention::PruneCounts;
 pub use writer::{StatsHandle, StatsSink, StatsWriter, Upkeep, null_sink, spawn};

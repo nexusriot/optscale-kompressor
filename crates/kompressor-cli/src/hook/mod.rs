@@ -102,6 +102,13 @@ pub(crate) fn run_cursor(args: CursorArgs) -> CliResult {
         .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()))
         .or_else(|| config.source.clone());
 
+    // The turn is over once `stop` is answered, and nothing waits on this
+    // process: the one event where sending costs nobody anything.
+    let forward = (crate::forward::is_on(&config)
+        && config.hooks.cursor.enabled
+        && cursor::ends_turn(&input))
+    .then(|| config.clone());
+
     let (tx, rx) = std::sync::mpsc::channel();
     let shadow = args.shadow;
     std::thread::Builder::new()
@@ -125,6 +132,11 @@ pub(crate) fn run_cursor(args: CursorArgs) -> CliResult {
             std::process::exit(0);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => reply(&nothing()),
+    }
+    if let Some(config) = forward
+        && let Err(error) = crate::forward::after_reply(config)
+    {
+        note(&format!("statistics were not sent: {error}"));
     }
     Ok(())
 }
