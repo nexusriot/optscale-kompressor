@@ -28,7 +28,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::StatusCode;
 use kompressor_core::auth::Identity;
-use kompressor_core::config::{ProxyConfig, Upstream};
+use kompressor_core::config::{ProxyConfig, SiblingGate, Upstream};
 use kompressor_engine::read_lifecycle::ReadDecision;
 use kompressor_wire::{ApiFamily, detect_family};
 use serde_json::Value;
@@ -121,11 +121,7 @@ async fn run(state: ProxyState, request: axum::extract::Request, request_id: Str
         );
     };
 
-    let family = if upstream.api_family.eq_ignore_ascii_case("passthrough") {
-        None
-    } else {
-        detect_family(&route.path)
-    };
+    let family = family_of(upstream, &route);
     // Kept apart from `arrived.decoded`, so a renamed model reads as a rewritten body and
     // is re-encoded rather than forwarded as the bytes that arrived.
     let body = model_for_upstream(arrived.decoded.clone(), family, route.origin());
@@ -188,15 +184,7 @@ async fn run(state: ProxyState, request: axum::extract::Request, request_id: Str
     );
     let outbound = outbound.with_retention(retention).with_started(started);
 
-    if config.log.payloads {
-        tracing::debug!(
-            injected = prepared.injected,
-            stream = prepared.stream,
-            saved_tokens = prepared.saved_tokens,
-            execution = ?proxy.retrieve_execution,
-            "prepared"
-        );
-    }
+    log_prepared(config, &prepared);
     let mut recorder = Recorder::new(
         &state,
         &identity,
@@ -209,11 +197,96 @@ async fn run(state: ProxyState, request: axum::extract::Request, request_id: Str
     );
     recorder.timing = Some(outbound.timing());
     recorder.keep_warm = keep_warm;
+    let lead = wait_for_a_sibling(
+        &state,
+        family,
+        sibling_scope(&identity, upstream, &route, &prepared, &parts.headers),
+        &prepared,
+        &mut recorder,
+    )
+    .await;
 
     send(
-        &state, proxy, identity, family, mode, outbound, prepared, recorder, request_id, started,
+        &state, proxy, identity, family, mode, outbound, prepared, recorder, lead, request_id,
+        started,
     )
     .await
+}
+
+/// The API the request speaks, unless its mount only passes requests through.
+fn family_of(upstream: &Upstream, route: &route::Route<'_>) -> Option<ApiFamily> {
+    if upstream.api_family.eq_ignore_ascii_case("passthrough") {
+        None
+    } else {
+        detect_family(&route.path)
+    }
+}
+
+fn log_prepared(config: &kompressor_core::Config, prepared: &Prepared) {
+    if !config.log.payloads {
+        return;
+    }
+    tracing::debug!(
+        injected = prepared.injected,
+        stream = prepared.stream,
+        saved_tokens = prepared.saved_tokens,
+        execution = ?config.proxy.retrieve_execution,
+        "prepared"
+    );
+}
+
+/// What two requests must share for one to read the cache entry the other
+/// writes.
+fn sibling_scope<'a>(
+    identity: &'a Identity,
+    upstream: &'a Upstream,
+    route: &'a route::Route<'_>,
+    prepared: &'a Prepared,
+    headers: &'a axum::http::HeaderMap,
+) -> crate::siblings::Scope<'a> {
+    crate::siblings::Scope {
+        tenant: identity.tenant.as_str(),
+        upstream: (upstream.name.as_str(), route.origin()),
+        model: prepared.model.as_deref().unwrap_or(""),
+        headers,
+    }
+}
+
+/// Under `proxy.sibling_gate`, wait while another conversation writes the
+/// opening this one starts with. Returns the hold others have on this request
+/// when it is the one writing. See [`crate::siblings`].
+async fn wait_for_a_sibling(
+    state: &ProxyState,
+    family: Option<ApiFamily>,
+    scope: crate::siblings::Scope<'_>,
+    prepared: &Prepared,
+    recorder: &mut Recorder,
+) -> Option<crate::siblings::Lead> {
+    if family != Some(ApiFamily::AnthropicMessages) || !prepared.starts {
+        return None;
+    }
+    let proxy = &state.core.config_for(family.map(ApiFamily::provider)).proxy;
+    let (gate, longest) = (proxy.sibling_gate, proxy.sibling_gate_max_wait);
+    if gate == SiblingGate::Off {
+        return None;
+    }
+    // What goes upstream, not what arrived: that is what is cached.
+    let opening = match prepared.json.as_ref() {
+        Some(value) => crate::siblings::Opening::of(value),
+        None => serde_json::from_slice::<Value>(&prepared.body)
+            .ok()
+            .and_then(|value| crate::siblings::Opening::of(&value)),
+    }?;
+    match state.siblings.enter(&scope, opening)? {
+        crate::siblings::Place::First(lead) => Some(lead),
+        crate::siblings::Place::Behind(mut behind) => {
+            if gate == SiblingGate::On {
+                behind.hold(&state.siblings, longest).await;
+            }
+            recorder.behind = Some(behind);
+            None
+        }
+    }
 }
 
 /// Send the request, and answer the client with what came back.
@@ -227,6 +300,7 @@ async fn send(
     outbound: Outbound,
     prepared: Prepared,
     recorder: Recorder,
+    lead: Option<crate::siblings::Lead>,
     request_id: String,
     started: Instant,
 ) -> Response {
@@ -260,6 +334,12 @@ async fn send(
             );
         }
     };
+
+    // The response has begun, so what this request wrote can be read. On every
+    // other way out of here the hold is dropped, which lets them go as well.
+    if let Some(lead) = lead {
+        lead.answered(upstream.status().is_success());
+    }
 
     // An endpoint of no family this proxy walks is piped, whatever it
     // answers with. There is no turn in it to intercept, so reading it whole
@@ -337,6 +417,9 @@ pub(crate) struct Prepared {
     /// What was observed of the request's cacheable prefix, stamped by
     /// `prepare` for the statistics row. Never read to decide anything.
     observation: Option<kompressor_stats::context::PrefixObservation>,
+    /// Set when this may be the request on which a restart shows, for the
+    /// answer to settle: `thinkingprefix::forgot` has what the size is for.
+    may_have_forgotten: Option<u64>,
     /// The conversation's opening, for `prompt_cache_key`.
     opening: Option<u64>,
     /// This turn found the provider's cache gone and was recompacted, with
@@ -352,6 +435,11 @@ pub(crate) struct Prepared {
     /// turn was found cold. Committed with it, and released by being dropped
     /// on every other way out of the request.
     reservation: Option<crate::recompact::Reservation>,
+    /// A fragment sent behind a marker so far was to go back inline.
+    promoting: bool,
+    /// The first request seen of its conversation, and one this proxy may
+    /// touch: what `proxy.sibling_gate` looks at.
+    starts: bool,
     /// This request's place among all requests, by arrival
     /// ([`crate::recompact::Recompact::ticket`]).
     ticket: u64,
@@ -385,11 +473,14 @@ impl Prepared {
             messages: None,
             one_hour: false,
             observation: None,
+            may_have_forgotten: None,
             opening: None,
             recompacted: None,
             betas: None,
             pending_recompaction: None,
             reservation: None,
+            promoting: false,
+            starts: false,
             ticket: 0,
             tools_compacted_bytes: 0,
             tools_deferred: Default::default(),
@@ -417,6 +508,13 @@ struct Identified {
     messages: usize,
     /// The request as the client sent it, reduced for the drift comparison.
     incoming: crate::drift::Segments,
+    /// The model checks what stands in front of a thinking block.
+    binds_thinking: bool,
+    /// What the client asked the provider to report on.
+    asked: crate::diagnostics::Asked,
+    /// Its tools and their sizes, when this list is recorded for the first
+    /// time (`proxy.record_tool_sizes`).
+    tool_sizes: Vec<kompressor_stats::context::ToolSize>,
     /// Conversation text the engine can see, in bytes.
     text_bytes: u64,
     /// How long the conversation had been idle as this request arrived.

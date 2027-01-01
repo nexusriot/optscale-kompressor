@@ -560,6 +560,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (19, V19),
     (20, V20),
     (21, V21),
+    (22, crate::agents::V22),
 ];
 
 /// The version a freshly migrated database reports in `PRAGMA user_version`.

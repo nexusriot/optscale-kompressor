@@ -114,6 +114,8 @@ def proxy_costs(run: str, tasks: dict) -> tuple[dict, float]:
     by_opening = {key: votes.most_common(1)[0][0] for key, votes in opening_votes.items()}
     rows = load_json(os.path.join(run, "proxy_requests.json"), []) or []
     rows = rows if isinstance(rows, list) else rows.get("requests", [])
+    # An earlier run's agents, marked by bench.py: no trial of this run's.
+    rows = [row for row in rows if not row.get("leftover")]
     by_conversation = {}
     for row in rows:
         if row["request_id"] in task_of and row.get("conversation") is not None:

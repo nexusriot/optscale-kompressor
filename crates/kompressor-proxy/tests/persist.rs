@@ -18,6 +18,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, ResponseTemplate};
 
 use kompressor_core::config::{ColdRecompact, Config, FrozenPrefix, ToolsOrder};
+use kompressor_proxy::keepwarm::WaitKind;
 use kompressor_proxy::persist::{Loaded, VERSION};
 use kompressor_proxy::prefixcache::{
     REMEMBER, RETRIEVED_CONVERSATIONS, RETRIEVED_PER_CONVERSATION,
@@ -333,8 +334,19 @@ async fn saved(path: &Path) -> Harness {
         .await;
     for n in 1..=3 {
         harness
-            .post_with(MESSAGES, &turn(n), &[("anthropic-beta", betas(n))])
+            .post_with(
+                MESSAGES,
+                &turn(n),
+                &[("anthropic-beta", betas(n)), ("x-api-key", "sk-zebra")],
+            )
             .await;
+    }
+    let interval = Config::default().proxy.cache_keep_warm_interval;
+    for _ in 0..9 {
+        harness
+            .state
+            .keepwarm()
+            .record_wait(WaitKind::Tool, interval, None);
     }
     harness.state.save_state().unwrap();
     harness
@@ -421,6 +433,43 @@ async fn with_loading_off_the_file_is_ignored() {
     assert!(matches!(harness.state.loaded(), Loaded::Restored { .. }));
 }
 
+/// A file as an older build writes it loads, and a damaged or outdated record
+/// of the returns costs itself and none of the conversations.
+#[tokio::test]
+async fn the_returns_come_back_and_a_bad_record_of_them_costs_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    saved(&path).await;
+    let good: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(good["version"], 1);
+
+    let restored = Harness::with(with_state(&path, everything_on)).await;
+    assert_eq!(restored.state.keepwarm().counted().0, 9);
+
+    for bad in [
+        None,
+        Some(serde_json::json!("nonsense")),
+        Some(serde_json::json!({"interval_ms": 1, "age_ms": 0,
+            "tool": good["keep_warm_returns"]["tool"],
+            "background": good["keep_warm_returns"]["background"]})),
+    ] {
+        let mut file = good.clone();
+        match bad {
+            Some(bad) => file["keep_warm_returns"] = bad,
+            None => {
+                file.as_object_mut().unwrap().remove("keep_warm_returns");
+            }
+        }
+        std::fs::write(&path, file.to_string()).unwrap();
+        let harness = Harness::with(with_state(&path, everything_on)).await;
+        assert_eq!(
+            harness.state.loaded(),
+            &Loaded::Restored { conversations: 1 }
+        );
+        assert_eq!(harness.state.keepwarm().counted().0, 0);
+    }
+}
+
 #[tokio::test]
 async fn the_file_holds_no_conversation_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -440,9 +489,15 @@ async fn the_file_holds_no_conversation_text() {
         "the conversation was saved: {written}"
     );
     assert!(
+        written.contains("\"keep_warm_returns\":{"),
+        "so were the returns: {written}"
+    );
+    assert!(
         !written.contains(MARKER),
         "message text reached the state file"
     );
+    assert!(!written.contains("http"), "a URL reached it");
+    assert!(!written.contains("sk-"), "a credential reached it");
     assert!(
         !written.contains("worker heartbeat"),
         "tool output reached it"

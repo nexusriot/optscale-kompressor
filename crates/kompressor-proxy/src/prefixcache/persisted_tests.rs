@@ -31,3 +31,20 @@ fn gate_pins_and_the_last_prompt_survive_a_restart() {
     after.restore(old, &clock);
     assert!(after.gate_pins(Some(7)).is_empty());
 }
+
+/// A message the provider holds whole is compressed after a restart otherwise,
+/// and everything from it on is written again.
+#[test]
+fn messages_left_whole_survive_a_restart_until_the_cache_is_gone() {
+    let before = PrefixTracker::new(Duration::from_secs(0));
+    before.leave_whole(7, [11, 12]);
+    let clock = crate::persist::Clock::writing();
+    let record = before.snapshot(&clock, &std::collections::HashSet::new());
+    let json = serde_json::to_string(&record).unwrap();
+    let after = PrefixTracker::new(Duration::from_secs(0));
+    after.restore(serde_json::from_str(&json).unwrap(), &clock);
+    assert_eq!(after.left_whole(Some(7)), [11, 12].into());
+    assert!(after.left_whole(Some(8)).is_empty());
+    after.compress_again(Some(7));
+    assert!(after.left_whole(Some(7)).is_empty());
+}

@@ -216,6 +216,7 @@ pub(crate) fn status(project: bool, config: Option<&Path>) -> CliResult {
                 ),
             }
             println!("  statistics    {}", config.stats.path.display());
+            crate::forward::print_status(&config);
         }
     }
     print_last_call();

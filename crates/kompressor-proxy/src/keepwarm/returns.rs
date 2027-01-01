@@ -22,7 +22,13 @@
 //! stopped being sent from never being tried again. A wait on a tool and a
 //! wait on a background task are counted apart; they end differently.
 
+//!
+//! They are kept across a restart where `proxy.state_path` is set: learning
+//! them again costs a few waits pinged to their cap every time.
+
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 /// How many pings into a wait the returns are counted for. A ping past this
 /// has no evidence for or against it and is not sent while the rule is on:
@@ -81,7 +87,98 @@ pub(super) struct Returns {
     background: Counts,
 }
 
+/// [`Counts`] as the state file holds it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CountsRecord {
+    outlived: Vec<u32>,
+    returned: Vec<u32>,
+}
+
+impl CountsRecord {
+    /// The counts, every one divided by `1 << halvings`; `None` for a record
+    /// no [`Counts`] could have written.
+    fn faded(&self, halvings: u32) -> Option<Counts> {
+        let fade = |counts: &[u32]| -> Option<[u32; TRACKED]> {
+            let counts: [u32; TRACKED] = counts.try_into().ok()?;
+            Some(counts.map(|count| count.checked_shr(halvings).unwrap_or(0)))
+        };
+        // Nobody comes back from a wait that was not open.
+        let possible = self
+            .returned
+            .iter()
+            .zip(&self.outlived)
+            .all(|(returned, outlived)| returned <= outlived);
+        let counts = Counts {
+            outlived: fade(&self.outlived)?,
+            returned: fade(&self.returned)?,
+        };
+        possible.then_some(counts)
+    }
+}
+
+/// [`Returns`] as the state file holds it: counts, and nothing about whose
+/// waits they were.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReturnsRecord {
+    /// `proxy.cache_keep_warm_interval` when they were counted. A count's
+    /// place in its array means "this many intervals", so counts taken at
+    /// another interval say nothing here.
+    interval_ms: u64,
+    /// How long the counts have gone without being halved.
+    age_ms: u64,
+    tool: CountsRecord,
+    background: CountsRecord,
+}
+
+/// How long until counts carried over a restart weigh half as much.
+const HALF_LIFE: Duration = Duration::from_secs(14 * 24 * 3600);
+
+impl ReturnsRecord {
+    /// The counts for a process pinging every `interval`, read `behind` after
+    /// they were written, with the age left once whole half-lives have been
+    /// taken off; or why they cannot be used.
+    pub(super) fn restore(
+        &self,
+        interval: Duration,
+        behind: Duration,
+    ) -> Result<(Returns, Duration), &'static str> {
+        if u128::from(self.interval_ms) != interval.as_millis() {
+            return Err("counted at another cache_keep_warm_interval");
+        }
+        let age = Duration::from_millis(self.age_ms).saturating_add(behind);
+        let halvings = u32::try_from(age.as_secs() / HALF_LIFE.as_secs()).unwrap_or(u32::MAX);
+        let (Some(tool), Some(background)) =
+            (self.tool.faded(halvings), self.background.faded(halvings))
+        else {
+            return Err("malformed");
+        };
+        let left = Duration::from_secs(age.as_secs() % HALF_LIFE.as_secs());
+        Ok((Returns { tool, background }, left))
+    }
+}
+
 impl Returns {
+    /// What the state file keeps of these counts, `age` old and taken with
+    /// pings due every `interval`.
+    pub(super) fn record_of(&self, interval: Duration, age: Duration) -> ReturnsRecord {
+        let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let counts = |counts: &Counts| CountsRecord {
+            outlived: counts.outlived.to_vec(),
+            returned: counts.returned.to_vec(),
+        };
+        ReturnsRecord {
+            interval_ms: millis(interval),
+            age_ms: millis(age),
+            tool: counts(&self.tool),
+            background: counts(&self.background),
+        }
+    }
+
+    /// The waits counted that were long enough for a ping.
+    pub(super) fn waits(&self) -> u64 {
+        u64::from(self.tool.outlived[0]) + u64::from(self.background.outlived[0])
+    }
+
     fn counts(&self, kind: WaitKind) -> &Counts {
         match kind {
             WaitKind::Tool => &self.tool,

@@ -238,12 +238,23 @@ pub(crate) async fn run_stdio(config: Config) -> CliResult {
     let (core, running) = build_core(config)?;
     let (stop, rx) = tokio::sync::watch::channel(false);
     let upkeep = maintenance(core.clone(), rx);
+    // Cursor starts this server and keeps it for as long as it is open, which
+    // makes it the one process of ours that can send what its hooks record.
+    let forwarding = crate::forward::Background::start(core.config());
+    let recorded = core.stats().clone();
     let result = kompressor_mcp::serve_stdio(core)
         .await
         .map_err(|e| CliError::runtime("the stdio tool server stopped", e));
 
     let _ = stop.send(true);
     let _ = upkeep.await;
+    if let Some(forwarding) = forwarding {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = recorded.flush();
+            forwarding.finish();
+        })
+        .await;
+    }
 
     // Retrievals are recorded like any other work, and this process owns the
     // queue they are written from. Exiting the moment the pipe closes would

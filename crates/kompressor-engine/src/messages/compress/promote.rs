@@ -1,15 +1,18 @@
 //! Keeping a fetched or re-read fragment inline: what it costs, what it
 //! saves, and what ships either way.
 
+use super::super::memo::Weighed;
 use super::super::pricing::{
     KEEP_INLINE_MAX_FORFEIT, billed_tokens, fetches_to_repay_a_break,
     keeping_it_inline_is_worth_it, tokens_a_rewrite_rereads,
 };
 use super::super::{Message, MessageContent};
-use super::{Pass, Work, compress_preserving_code, count_tokens};
+use super::super::{PrefixCache, Protection, RequestOptions};
+use super::{Pass, Work, count_tokens};
 use crate::options::EngineOptions;
+use crate::pipeline::compress_content;
 use crate::refs::{RefCollector, RefId};
-use crate::types::Kind;
+use crate::types::{Context, Kind};
 
 /// How badly the fragments a message would re-elide are wanted.
 struct Demand {
@@ -113,14 +116,25 @@ impl Pass<'_> {
             forfeited,
             selective: selective.is_some(),
         };
-        if keeping_it_inline_is_worth_it(
+        let worth_it = keeping_it_inline_is_worth_it(
             forfeited,
             protected,
             rewrite.break_cost,
             rewrite.whole,
             fetches,
             self.req.pricing(),
-        ) {
+        );
+        self.made.weighed = Some(Weighed {
+            pinned: demand.pinned.clone(),
+            unpinned: demanded
+                .iter()
+                .filter(|id| !demand.pinned.contains(id))
+                .copied()
+                .collect(),
+            kept: worth_it,
+            too_large: forfeited > protected.saturating_mul(KEEP_INLINE_MAX_FORFEIT),
+        });
+        if worth_it {
             log_kept(&demanded, &demand, &rewrite, &growth);
             self.report_kept(&demanded, work);
             self.ship(&mut messages[index], original, selective, work);
@@ -260,7 +274,7 @@ impl Pass<'_> {
         // what it reads there across the conversation, and a body read
         // twice is demand for the later copy, not the first.
         let req = self.req;
-        self.kept_inline_ids.extend(
+        self.made.stats.kept_inline_refs.extend(
             ids.iter()
                 .copied()
                 .filter(|id| req.keep_inline.contains(id) && !work.read_again.contains(id)),
@@ -371,4 +385,51 @@ fn log_kept(demanded: &[RefId], demand: &Demand, rewrite: &Rewrite, growth: &Gro
             "keeping demanded fragments inline"
         );
     }
+}
+
+/// Build a recovery candidate with the source bodies in `keep` held inline. Callers
+/// can price it in a scratch collector before accepting the promotion. A
+/// fallback route must not hide a demanded body again; otherwise the caller
+/// must price and retain the original message instead.
+fn compress_preserving_code(
+    original: &MessageContent,
+    role: &str,
+    opts: &EngineOptions,
+    req: &RequestOptions,
+    keep: &[RefId],
+    refs: &mut RefCollector,
+) -> Option<(MessageContent, Vec<Kind>)> {
+    let mut candidate = original.clone();
+    let mut scratch = refs.scratch();
+    scratch.preserve_code(keep);
+    let mut applied = Vec::new();
+    let mut changed = false;
+    let mut compress = |text: &mut String| {
+        let ctx = Context::for_role(role);
+        let (out, kind) =
+            compress_content(text, role, opts, None, &mut scratch, &ctx, &mut applied);
+        if let Some(kind) = kind {
+            *text = out.into_owned();
+            applied.push(kind);
+            changed = true;
+        }
+    };
+    match &mut candidate {
+        MessageContent::Text(text) => compress(text),
+        MessageContent::Blocks(slots) => {
+            for slot in slots {
+                let lifted = slot.protection == Protection::WhileCached
+                    && req.prefix_cache == PrefixCache::Cold;
+                if !slot.protected || lifted {
+                    compress(&mut slot.text);
+                }
+            }
+        }
+        MessageContent::Opaque => return None,
+    }
+    if !changed || scratch.pairs().iter().any(|(id, _)| keep.contains(id)) {
+        return None;
+    }
+    refs.adopt(scratch);
+    Some((candidate, applied))
 }

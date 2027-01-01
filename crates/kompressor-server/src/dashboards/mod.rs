@@ -218,6 +218,8 @@ pub(crate) struct DashboardQuery {
     conversations: Option<usize>,
     /// Timeline only: the conversation to draw.
     conversation: Option<String>,
+    /// Cursor only: one sender's rows.
+    source: Option<String>,
     format: Option<String>,
     refresh: Option<u32>,
 }
@@ -437,6 +439,7 @@ async fn respond(
     let bucket = query.bucket()?;
     let conversations = query.conversations()?;
     let conversation = query.conversation()?;
+    let source = enabled::source(query.source.as_deref())?;
 
     if format == Format::Html {
         let settings = serde_json::json!({
@@ -448,6 +451,7 @@ async fn respond(
             "bucket": bucket.as_str(),
             "conversation": conversation,
             "refs": state.core.config().refs.browse,
+            "cursor": enabled::cursor_settings(&state).await,
         });
         return Ok(page(&settings));
     }
@@ -472,6 +476,15 @@ async fn respond(
         label
     };
 
+    if view == View::Cursor {
+        let asked = enabled::CursorAsked {
+            tenant,
+            from_ms,
+            to_ms,
+            source,
+        };
+        return enabled::cursor(&state, asked, format, now, window).await;
+    }
     report(Asked {
         view,
         state,
@@ -541,7 +554,6 @@ async fn report(asked: Asked) -> Result<Response, ApiError> {
             enabled::mark_enabled(&state, &mut report);
             Ok(answer(format, view, now, window, report))
         }
-        View::Cursor => enabled::cursor(&state, tenant, from_ms, to_ms, format, now, window).await,
         View::Prefix => {
             let report: PrefixReport = state
                 .with_stats(move |r| r.prefix(&tenant, from_ms, to_ms))
@@ -649,7 +661,7 @@ async fn report(asked: Asked) -> Result<Response, ApiError> {
                 .await?;
             Ok(answer(format, view, now, window, report))
         }
-        View::Timeline => unreachable!("answered above"),
+        View::Timeline | View::Cursor => unreachable!("answered above"),
     }
 }
 

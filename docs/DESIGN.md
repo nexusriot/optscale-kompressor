@@ -1299,7 +1299,7 @@ which kind of nothing it was. Every optimization event therefore carries an
 | `all_protected` | every message was withheld for a role or an explicit flag | check `engine.protected_roles` |
 | `discarded` | the engine shrank it and the serialized body still came out larger, so the original was forwarded | the markers cost more than the elision saved |
 | `no_compressible_content` | messages were eligible and no compressor took anything | the one worth chasing |
-| `timed_out` | the proxy's compression deadline passed and the original was forwarded; `engine_ms` is how long the request waited | raise `proxy.compress_timeout`, or `proxy.compress_timeout_cached` for conversations already going out compressed |
+| `timed_out` | the proxy's compression deadline passed and the original was forwarded, or, under `proxy.message_memo`, the history already compressed with the new messages as they came; `engine_ms` is how long the request waited | raise `proxy.compress_timeout`, or `proxy.compress_timeout_cached` for conversations already going out compressed |
 
 `discarded` is the proxy's, not the engine's: the optimization row is written
 when the engine finishes, and the decision to keep the rewritten body happens
@@ -1399,7 +1399,7 @@ no v18 writer has opened yet they answer `available: false` with zeros.
 | `GET /v1/stats/models?window&from&to&tenant&format` | one card per `(api_family, model)`: billing from `stats cache`'s grouped query over `proxy_requests`, upstream failures and retrieval from a second grouped query (classified by the traffic report's rules), and the engine columns from the newest 200,000 `optimization_events` rows, read rather than grouped because a percentile needs the samples. Discarded rewrites are runs and latency samples but earn no credit. No table, column or view is added |
 | `GET /v1/stats/activity?window&from&to&tenant&format` | `proxy_requests` and `optimization_events` grouped by `strftime('%w')` and `strftime('%H')` in UTC — at most 168 cells — with billed input normalised per API family as everywhere else. The page shifts the cells to the browser's zone, to the hour |
 | `GET /v1/stats/cohorts?window&from&to&tenant&format` | `stats conversations` (costliest 50,000) bucketed by client turns in the window: 1, 2–4, 5–19, 20–99, 100–499, 500+. Every cohort is listed, empty or not, with the smallest share of conversations carrying half the input-equivalent cost |
-| `GET /v1/stats/prefix?window&from&to&tenant&format` | what the proxy observed of each request's cacheable prefix (`proxy_requests.prefix_json`, schema v15), newest 200,000 rows: compared requests and how many moved nothing; per segment — beta headers, tool set, tool order, tool definitions, system prompt, earlier messages, in the order a provider renders them — the turns the client changed it and the turns only the proxy did; every `prefix_change` loss of the cache walk joined to its request's observation and put down to the earliest changed segment and its side, or to `none_seen`, `not_compared` or `unobserved`; request composition per model in bytes (tools, system, reasoning, opaque conversation, deferral); volatile values in instructions and tool descriptions; and predicted-cold precision and recall per lifetime and margin. `available` is false on a database no build with v15 has written |
+| `GET /v1/stats/prefix?window&from&to&tenant&format` | what the proxy observed of each request's cacheable prefix (`proxy_requests.prefix_json`, schema v15), newest 200,000 rows: compared requests and how many moved nothing; per segment — beta headers, tool set, tool order, tool definitions, system prompt, earlier messages, in the order a provider renders them — the turns the client changed it and the turns only the proxy did; every `prefix_change` loss of the cache walk joined to its request's observation and put down to the earliest changed segment and its side, or to `none_seen`, `not_compared` or `unobserved`; request composition per model in bytes (tools, system, reasoning, opaque conversation, deferral); volatile values in instructions and tool descriptions; and predicted-cold precision and recall per lifetime and margin. `available` is false on a database no build with v15 has written; what the provider said of each turn (`diagnostics` and `input_transformations`, read when the client asked for them, never requested by the proxy) beside the proxy's own verdict; thinking blocks lost, each counted once on the request that lost it, by cause and by the provider's reason |
 | `GET /v1/stats/advisor?window&from&to&tenant&format` | the prefix report turned into a verdict per opt-in setting (`advisor::AdvisorReport`): for `tools_order` and `sticky_beta`, the losses the prefix report puts down to that client drift as a share of input cost, against 1%; for `prompt_cache_key`, how much less of their prompt unkeyed OpenAI requests read from cache than keyed ones, against 5 points; for `tools_compact`, what compaction would remove as a share of tool-definition bytes, against 3%; for `cold_recompact`, what expiry cost as a share of input cost, against 1%, with `predicted` and a margin named only where a margin shows 99.5% precision over twenty predictions; for the read decisions, superseded and quiet reads as a share of conversation text on lapsed turns, against 20%; for `reasoning_elide_models`, re-sent reasoning per OpenAI Chat model, against 5%; and for `tools_defer`, the share of Anthropic requests carrying twelve or more tools with none deferred (by the client or by this proxy), against 10%. Below a hundred compared requests every verdict is `not_enough_data`. Three inputs are measured on every request without being acted on (`tools_compactable_bytes`, the `*_read_bytes` a recompaction would rewrite, `client_cache_key`); rows from before read as zero, which understates. `enabled` is filled in by the server from the configuration, on if the setting is on for any provider. The thresholds are constants in `advisor.rs`, are the design's proposals rather than measured optima, and are returned with each row; savings are ceilings |
 | `GET /v1/stats/restarts?window&from&to&experiment_id&tenant` | each process start in the window (`process_starts`, v18) against the tenant's conversations: how many had a client turn in the hour before it, in the hour after, and both; for those open across it, what the last turn before had cached (`cache_read + cache_write`, `cached_before`), what the first turn after read (`read_after`), the share, the tokens lost per conversation where positive, how many first turns read under half (`cold_after`), and the same three figures for the pairs at most five minutes apart, where expiry cannot explain a miss; plus their sums (`totals`). Conversations are `proxy_requests.conversation`, which is stable across restarts. The default window is `7d`; `experiment_id` keeps turns whose `request_context` carries it. The response's `query` is the SQL (`measured::RESTARTS_SQL`, also in `scripts/db/queries.sql`) |
 | `GET /v1/stats/retrieve-rounds?window&from&to&experiment_id&tenant` | the retrieve loop's extra rounds, measured per round (`retrieve_round_usage`, v18) and grouped per family and model with `totals`: client turns, requests with rounds and the rounds `proxy_requests` counted, the requests and extra rounds measured and the share measured (`coverage`; rows from before v18 have none), the extra rounds' input, fresh part, cache reads, writes and output, round 0's read for comparison, `cache_read_per_extra_round`, their input-equivalent cost (fresh at 1, reads and five-minute writes at the Cache page's rates, output excluded) per extra round and per 1,000 client turns, and `assumed_extra_cache_read` — the estimate this replaces, each request's summed read split evenly across its rounds. `query` is `measured::RETRIEVE_ROUNDS_SQL` |
@@ -1410,12 +1410,13 @@ no v18 writer has opened yet they answer `available: false` with zeros.
 | `GET /v1/refs?q&kind&request_id&expired&order&offset&limit&preview&tenant&format` | the ref browser (§8.3.1): one page of the tenant's fragments with a preview each, the match total, a count per kind and what the tenant holds live. JSON, or a page for `?format=html` or a browser's `Accept`. Off — 404 — unless `refs.browse = true` |
 | `GET /v1/refs/{handle}?history&tenant` | one fragment in full, read without touching it, with its retention and every recorded ask for it (`retrieval_events`) |
 | `DELETE /v1/refs/{handle}?tenant` | remove a fragment from the store and the recent-write cache; a later retrieval is a miss |
-| `GET /v1/maintenance?format` | the Maintenance page, or as JSON: each database (`stats.db`, `refs.db`) as SQLite sees it — path, size on disk and how much of it is write-ahead log, the schema version it holds against the one this build expects, the bytes a `VACUUM` would reclaim (`freelist_count × page_size`), for the statistics the times of its first and last row, and what the last integrity check since start found; the backup schedule with the archives in `maintenance.backup_dir`, newest first, and when the next is due; `last_backup` — when the last one that worked was taken (the newest on record in the `backups` table, schema v16, or in the directory), a failure since, the age it may reach (`maintenance.backup_max_age`, else twice `backup_every`, else none), whether it is `stale`, and the ten newest on record with what took each (`schedule`, `http`, `cli`); `restore` — the configuration file the service was started with and whether it runs under systemd, which is what the page's restore steps are written from; `retention` — for the statistics the window (`stats.retention_days`), the cutoff, the hourly pass's last run in this process with the rows it removed per table or its error, and the days of requests past the cutoff still to archive; for the ref store the sweep interval, its last run and what it removed, and the live fragments and bytes against `refs.max_bytes`; `storage` — free and total bytes of the filesystem under the databases and, when it is another one, under `maintenance.backup_dir`, whether the backups share the databases' disk, and an estimate of `stats.db`'s growth per day, the size of a full retention window and the days of room left; whether each database holds planner statistics (`analyzed`); whether each uses incremental auto-vacuum (`auto_vacuum`); each database's newest check, checkpoint, vacuum, optimize, trim, delete and erase on record (`last`), and the twenty newest pieces of work (`history`), from `maintenance_events` (v17) — an integrity check on record stands in for one this process has not run; `build` — version, commit (`KOMPRESSOR_GIT_COMMIT` at build time, else `git rev-parse`), start time and uptime, the binary and whether it has been replaced since start (`restart_pending`), the configuration file, the build profile, target, whether the code-aware grammars are compiled in, and when it was built (`built_at_ms`: `SOURCE_DATE_EPOCH`, else the clock at the first build of that commit, since the build script reruns when `HEAD` moves and not on every build), and under `running` what else is true of the process — the addresses it is bound to and what each serves (recorded by `serve` as it binds, on `AppCore::runtime`), the engine mode, the authentication mode with a count of keys and never a key, each upstream with any credentials taken out of its address, the opt-in proxy settings that differ from what ships (deployment-wide, then per provider with that provider's engine overrides), the process's pid, user, memory and open files where the platform offers them, and its load: proxied requests under way and how many are streams (counted from the moment the proxy takes a request until its answer has been sent or abandoned), engine slots busy, and whether a backup is being written; `env` — every `KOMPRESSOR_*` variable the process was started with, by name and never by value, each `applied` (it changed a setting), `no_effect` (an unknown name, an unreadable value or the value already in force: read off the configuration before and after, so the three are not told apart) or `elsewhere` (not a setting: `KOMPRESSOR_CONFIG` and the like); `opened` — for each database `serve` opened, the schema version it found (none for a file it created), the one it left, and how long opening took, which is whether this start migrated; and `memory`, present where the proxy runs — conversations remembered, how many hold a frozen prefix and how many are on one-hour entries, keep-warm timers running, conversations recompacted, and `prediction` (`unused`, `on`, or `off` once three wrong predictions in an hour ended it until restart) with the count of wrong predictions, all of which a restart forgets unless `proxy.state_path` keeps the per-conversation part (§12.10; keep-warm timers and wrong predictions are never kept); for the statistics also `context_retention_days` and its cutoff and `optimize_every_s`; each archive's `sha256` from the file beside it and its last verification (`schedule.verified`); and whether this caller may take a backup (`backup`), run an action (`actions`), erase the statistics (`erase`) or read a space breakdown (`space`). Describing reads file headers and two rows, and needs no setting. The same answer is the `last_backup` check on `/v1/stats/health`: `info` where no backups are expected, `warn` past the age or after a failed attempt, `bad` past three times it |
+| `GET /v1/maintenance?format` | the Maintenance page, or as JSON: each database (`stats.db`, `refs.db`) as SQLite sees it — path, size on disk and how much of it is write-ahead log, the schema version it holds against the one this build expects, the bytes a `VACUUM` would reclaim (`freelist_count × page_size`), for the statistics the times of its first and last row, and what the last integrity check since start found; the backup schedule with the archives in `maintenance.backup_dir`, newest first, and when the next is due; `last_backup` — when the last one that worked was taken (the newest on record in the `backups` table, schema v16, or in the directory), a failure since, the age it may reach (`maintenance.backup_max_age`, else twice `backup_every`, else none), whether it is `stale`, and the ten newest on record with what took each (`schedule`, `http`, `cli`); `restore` — the configuration file the service was started with and whether it runs under systemd, which is what the page's restore steps are written from; `retention` — for the statistics the window (`stats.retention_days`), the cutoff, the hourly pass's last run in this process with the rows it removed per table or its error, and the days of requests past the cutoff still to archive; for the ref store the sweep interval, its last run and what it removed, and the live fragments and bytes against `refs.max_bytes`; `storage` — free and total bytes of the filesystem under the databases and, when it is another one, under `maintenance.backup_dir`, whether the backups share the databases' disk, and an estimate of `stats.db`'s growth per day, the size of a full retention window and the days of room left; whether each database holds planner statistics (`analyzed`); whether each uses incremental auto-vacuum (`auto_vacuum`); each database's newest check, checkpoint, vacuum, optimize, trim, delete and erase on record (`last`), and the twenty newest pieces of work (`history`), from `maintenance_events` (v17) — an integrity check on record stands in for one this process has not run; `build` — version, commit (`KOMPRESSOR_GIT_COMMIT` at build time, else `git rev-parse`), start time and uptime, the binary and whether it has been replaced since start (`restart_pending`), the configuration file, the build profile, target, whether the code-aware grammars are compiled in, and when it was built (`built_at_ms`: `SOURCE_DATE_EPOCH`, else the clock at the first build of that commit, since the build script reruns when `HEAD` moves and not on every build), and under `running` what else is true of the process — the addresses it is bound to and what each serves (recorded by `serve` as it binds, on `AppCore::runtime`), the engine mode, the authentication mode with a count of keys and never a key, each upstream with any credentials taken out of its address, the opt-in proxy settings that differ from what ships (deployment-wide, then per provider with that provider's engine overrides), the process's pid, user, memory and open files where the platform offers them, and its load: proxied requests under way and how many are streams (counted from the moment the proxy takes a request until its answer has been sent or abandoned), engine slots busy, and whether a backup is being written; `env` — every `KOMPRESSOR_*` variable the process was started with, by name and never by value, each `applied` (it changed a setting), `no_effect` (an unknown name, an unreadable value or the value already in force: read off the configuration before and after, so the three are not told apart) or `elsewhere` (not a setting: `KOMPRESSOR_CONFIG` and the like); `opened` — for each database `serve` opened, the schema version it found (none for a file it created), the one it left, and how long opening took, which is whether this start migrated; and `memory`, present where the proxy runs — conversations remembered, how many hold a frozen prefix and how many are on one-hour entries, keep-warm timers running, conversations recompacted, and `prediction` (`unused`, `on`, or `off` once three wrong predictions in an hour ended it until restart) with the count of wrong predictions, all of which a restart forgets unless `proxy.state_path` keeps the per-conversation part (§12.10; keep-warm timers and wrong predictions are never kept); for the statistics also `context_retention_days` and its cutoff and `optimize_every_s`; each archive's `sha256` from the file beside it and its last verification (`schedule.verified`); and whether this caller may take a backup (`backup`), run an action (`actions`), erase the statistics (`erase`) or read a space breakdown (`space`). Describing reads file headers and two rows, and needs no setting. The same answer is the `last_backup` check on `/v1/stats/health`: `info` where no backups are expected, `warn` past the age or after a failed attempt, `bad` past three times it; the thinking-prefix guard's trips by cause, the sibling gate's waits and releases, and the message memo's conversations, bytes, hits, rescued timeouts and full checks |
 | `POST /v1/maintenance/databases/{name}/check` | `PRAGMA integrity_check` on a read-only connection: every page and every index. A damaged file — or one SQLite cannot read at all — is a 200 with `ok: false` and SQLite's own account, logged at `error` and kept on the status until restart. 404 unless `maintenance.actions = true`; 403 under API keys without `auth.secret`. `kompressor db check` does the same from the host and exits 1 on damage |
 | `POST /v1/maintenance/databases/{name}/checkpoint` | `PRAGMA wal_checkpoint(TRUNCATE)`: folds the write-ahead log into the file and truncates it, waiting at most two seconds for readers and reporting `complete: false` rather than holding writers. Same gate; `kompressor db checkpoint` from the host |
 | `POST /v1/maintenance/databases/{name}/vacuum` | `VACUUM`, then a checkpoint so the file itself shrinks: answers with the size on disk (write-ahead log included) before and after, and `folded: false` when a reader kept the rebuilt pages in the log until the next checkpoint. Refused with 507 when the filesystem has less than twice the file's size free. For `stats.db` it runs while the statistics writer stands aside (`StatsSink::exclusive`), so events wait in the queue instead of failing against a locked file; one backup, vacuum or erase at a time, a second is 409. Same gate as `check` |
 | `POST /v1/maintenance/databases/{name}/optimize` | `ANALYZE` under `analysis_limit = 1000`: the statistics the query planner chooses indexes by, sampled rather than read in full. Answers with how many tables and indexes are described. Same gate |
 | `GET /v1/maintenance/databases/{name}/space` | where the bytes are: every table and index with its bytes, the bytes unused inside its pages and its rows, largest first (`dbstat`). Reads every page, so the page asks only on request. No setting; under API keys it needs `auth.secret` |
+| `POST /v1/stats/ingest` | hook statistics from other accounts on the machine (§14.1b), filed in tables only the Cursor page reads. 404 unless `stats.ingest.enabled`; the tenant is the credential's; refused from another site's page. Answers `accepted`, `duplicate` and `refused` once they are committed; 409 when the rows come from this service's own database, 429 over `max_rows_per_day`, 503 when the writer is busy. Also on the statistics listener |
 | `POST /v1/maintenance/statistics/delete` | the scalpel to erase's hammer (`kompressor_stats::purge`). Body `{"kind": "rows" \| "context", "scope": {"before_ms", "tenant", "run_id", "experiment_id"}, "dry_run", "confirm"}`; at least one scope field, `before_ms` rounded down to UTC midnight, a run or experiment matched by the label in `request_context`. `rows` scoped by a day alone is retention brought forward — each day rolled up and the analysis archived before its rows go; scoped by tenant, run or experiment it deletes those requests' rows from every event table and keeps only aggregates already archived. `context` empties `request_context.context` (the per-request settings copy, most of a busy file) after archiving the analysis history, so no breakdown changes. A dry run does the work in a transaction and rolls it back, so its per-table counts are exact; `freed_bytes` is whole pages freed, `content_bytes` the settings emptied (reached by a vacuum). `rows` needs `maintenance.erase` and, unless a dry run, `"confirm": "delete statistics"`; `context` needs `maintenance.actions`. One heavy job at a time (409), run while the writer stands aside; recorded as `delete` / `trim` |
 | `POST /v1/maintenance/backups/{name}/verify` | checks a scheduled archive as `kompressor restore` would — the `.sha256` written beside it (`matches` \| `differs` \| `absent`), the manifest and its format, and every database unpacked into a scratch directory beside it and put through `PRAGMA integrity_check` against the size and schema the manifest records — and answers with the verdict; a damaged archive is a 200 with `ok: false`. Needs `maintenance.actions`; recorded as `verify`, and the status shows the last verdict per archive |
 | `GET /v1/maintenance/config` | the effective configuration as `Config::redacted_toml` renders it, for the page's build panel; to the callers a space breakdown is for |
@@ -1880,13 +1881,17 @@ Two things make the rewrite hold on the turns after it. The conversation's freez
 
 A matured read is not replaced. It is put through the ordinary source compressor with `enable_code_aware` forced on for that one message — signatures stay, bodies go behind handles — whatever the provider's profile says. The Anthropic profile turns code elision off because a body elided from a file in use is fetched straight back (§12.11); a file the conversation has finished with is the case that argument does not cover. A read the pass cannot shrink is left whole and nothing is recorded. The thresholds are Headroom's, from an audit of its own traffic (the next touch of a file a median of four turns later), and are unmeasured here. `a_read_left_alone_is_compressed_as_source_on_the_cold_turn_and_stays_so` and its superseded counterpart drive each through a lapse and three warm turns and require the bytes to hold.
 
-**A restart no longer has to forget the conversations it interrupts** (`proxy.state_path`, default empty: off; `persist.rs`). Everything above that decides what is sent — the watermark, cache evidence and `was_warm`, the long-TTL flag, the learned identities, the fetch history and inline promotions, the measured cache blend promotions are priced against, the cold-turn read ledger, the pinned tool order and beta tokens, and the tool-compaction decision — lives in this process. This section first recorded losing it as accepted: one lost prefix per open conversation. That stops being small for a service upgraded while sessions are open, and the cost is not only the one turn. A conversation new to a restarted proxy is frozen to the client's marker, so it goes out as the client's original bytes where the provider holds them compressed — the read stops at the first compressed message, about $2 per open conversation at 250K tokens and one-hour prices — and because the floor never rises again, its history is never compressed for the rest of the session, which is a plausible share of the `protected:frozen` skips. The fix needs no content: the engine is deterministic and handles are content-addressed, so the watermark and the decisions reproduce the bytes, and every key is FNV-1a, the same in every process.
+**A restart no longer has to forget the conversations it interrupts** (`proxy.state_path`, default empty: off, and set in the packaged configurations; `persist.rs`). Everything above that decides what is sent — the watermark, cache evidence and `was_warm`, the long-TTL flag, the learned identities, the fetch history and inline promotions, the measured cache blend promotions are priced against, the cold-turn read ledger, the pinned tool order and beta tokens, and the tool-compaction decision — lives in this process. This section first recorded losing it as accepted: one lost prefix per open conversation. That stops being small for a service upgraded while sessions are open, and the cost is not only the one turn. A conversation new to a restarted proxy is frozen to the client's marker, so it goes out as the client's original bytes where the provider holds them compressed — the read stops at the first compressed message, about $2 per open conversation at 250K tokens and one-hour prices — and because the floor never rises again, its history is never compressed for the rest of the session, which is a plausible share of the `protected:frozen` skips. The fix needs no content: the engine is deterministic and handles are content-addressed, so the watermark and the decisions reproduce the bytes, and every key is FNV-1a, the same in every process.
 
-With a path set, the proxy writes one JSON file — `format`, `version`, the wall-clock time it was written, then each table as a list — atomically (a temporary file beside it, flushed, renamed over it, mode 0600) every `proxy.state_save_interval` (60 s; `0s` = only at shutdown) and once more after the listeners have drained on a graceful shutdown, and reads it once at start, before the state serves anything. **No message text is written**: identity-chain and `read_key` hashes, floors, flags, counts, fragment handles, request ids, model names, tool names and beta tokens; `the_file_holds_no_conversation_text` puts a marker in every message and the system prompt and greps the file for it. Not written: keep-warm timers (they hold the client's credentials and end with the process), recompaction reservations (their request ended with it), the wrong-prediction count (prediction switches off "until restart" on purpose), the retention refusals (per upstream, relearned by one refused request), the drift observer (observation only) and the tool-compaction measurements (taken again). `serve` builds one proxy state for every listener that serves the proxy, so the intercept listener and the ordinary one share one set of memories and one file, and builds none — reads and writes no file — in a process that serves no proxy. Two processes must not share one path.
+With a path set, the proxy writes one JSON file — `format`, `version`, the wall-clock time it was written, then each table as a list — atomically (a temporary file beside it, flushed, renamed over it, mode 0600) every `proxy.state_save_interval` (60 s; `0s` = only at shutdown) and once more after the listeners have drained on a graceful shutdown, and reads it once at start, before the state serves anything. **No message text is written**: identity-chain and `read_key` hashes, floors, flags, counts, fragment handles, request ids, model names, tool names and beta tokens; `the_file_holds_no_conversation_text` puts a marker in every message and the system prompt and greps the file for it. Also written: how long clients waited before they came back, which the learned stop is made of, with the ping interval it was counted at (counts taken at another interval are dropped, and every count halves for each 14 days of age), and which messages went out whole after a timeout. Not written: the message memo (it is message text), keep-warm timers (they hold the client's credentials and end with the process), recompaction reservations (their request ended with it), the wrong-prediction count (prediction switches off "until restart" on purpose), the retention refusals (per upstream, relearned by one refused request), the drift observer (observation only) and the tool-compaction measurements (taken again). `serve` builds one proxy state for every listener that serves the proxy, so the intercept listener and the ordinary one share one set of memories and one file, and builds none — reads and writes no file — in a process that serves no proxy. Two processes must not share one path.
 
 Loading never blocks startup. A missing file starts empty with an `info` line; one that is unreadable, cut short, not JSON, of another `format`, or of another `version` (older or newer: there is no migration, and the next save writes the current one) starts empty with a `warn`, and so does one whose body does not parse — all or nothing, because a ledger restored without its lowered floor would replay replaced reads into a conversation frozen to its marker. `ProxyState::loaded` says which happened. The rollback is `proxy.state_load = false`: the file is ignored and every conversation is new, as before; it is still written, so turning load back on resumes from the last process's state.
 
 Instants are written as ages and placed back that far before the moment of loading, plus the time the file sat on disk; a host that rebooted cannot place an instant before its boot, and such an entry lands at the moment of loading, which reads as recently used — the side that never calls a live cache cold. **Entries are not dropped for having aged past the provider's cache lifetime**, because the tables never expire by age in memory either and an old watermark is still the right one: a conversation whose cache lapsed during the restart is written again whatever is sent, but with its floor restored it is written in the compressed form every later turn sends, where forgotten it would be frozen to the marker for good. Each table is written as it stands and cut again to its cap on load, newest first — 4,096 conversations, openings, histories (64 hashes each) and lineages, 1,024 fetch histories of at most 64 handles, ledgers, pins and tool decisions at 4,096 — so the file is bounded by the caps the tables already keep — about 15 MB with every table full, most of it fetch histories and identity chains, and kilobytes for a typical deployment; the one per-conversation table with no cap, a read ledger, is written only up to 4,096 reads, and a conversation past that is left out whole. Strings over 256 bytes are left out with what they belong to (a request id is hashed instead). A save takes each table's lock in turn, so a timed save can catch a request between two tables; the shutdown save runs after the listeners drain, when nothing is in flight.
+
+**A message is compressed once** (`proxy.message_memo`, default off; `memo.rs`, and `messages/memo.rs` in the engine). Without it every turn compresses the whole history after the freeze again, to the same bytes, and a long conversation can run out of time on work already done. The memo keeps each message's result under a 128-bit hash of the conversation's scope, the engine options, every message up to that one and the decisions that bear on them; the next turn takes the longest remembered run from the start and compresses the rest. The state cross-turn folding needs is rebuilt from the remembered text. Every fragment a remembered message names is touched and checked in the store first, and a missing one means the message is compressed again. One hit in 100 is also compressed in full and compared, with differences counted on the Maintenance page. On a timeout the remembered history goes out with the new messages as they came, and those messages then stay whole for good, or the next turn would rewrite them; the store is not asked on that path, since waiting for it may be what ran out the time. Websocket frames do not use the memo. It holds message text in memory only, up to `proxy.message_memo_bytes`.
+
+**Parallel starts can share one write** (`proxy.sibling_gate`, default `observe`; `siblings.rs`, Anthropic only). An entry is readable only once the first response has begun, so agents started together each write the same tools and instructions. Under `on`, a conversation's first request with an opening of at least 4,096 tokens waits while another with the same opening is being answered, at most `proxy.sibling_gate_max_wait`, and all waiters go together when the first response's headers arrive, or when that request fails or is dropped. The key holds the tenant, a hash of the credential, the upstream, model, betas, lifetime and the opening without its billing line. `observe` holds nothing and records what `on` would have done. Later turns, retrieve rounds and pings never wait.
 
 `a_restart_with_saved_state_sends_what_a_process_that_never_stopped_sends` drives three turns under `first_seen` with pinned tools, sticky betas and compacted tools, restarts, and requires turn four's upstream bytes and beta header to equal an uninterrupted run's; `a_recompacted_conversation_keeps_its_ledger_and_floor_across_a_restart` does the same across a cold-turn recompaction. Each runs a third arm restarted without the file and requires it to differ, which is what shows the scenario exercises what a restart loses. Built ahead of the measurement meant to gate it: how many conversations are open across a restart here, and what they lose, is Tier 0's to count, and the setting stays off until it does.
 
@@ -1899,6 +1904,7 @@ The settings that pay are not the same on every provider. On Claude Code against
 cache_ttl = "adaptive"
 frozen_prefix = "first_seen"
 retrieve_tool = "always"
+retrieve_replay = true
 
 [proxy.providers.anthropic.engine]
 enable_code_aware = false
@@ -2043,7 +2049,7 @@ The MCP surface was never affected: its schema is derived from the same enum by
 - **Sibling attachment** (`proxy.retrieve_attach_siblings`, default off). On every round the proxy builds — the second upstream call of a request onward, never the client's own — each answered call also carries the other handles of the same tool output, in the order they appear there, as a `siblings` array on its tool result. A tool output is one string of the submission. A sibling is read with `peek`, so it files no `retrieval_events` row and feeds no keep-inline demand; one already answered or attached in the request is never sent again; and each is reserved against `retrieve_max_tokens_per_request` like an answer, a fragment that does not fit being skipped rather than ending the search. Nothing the first call sent moves: the round is appended after the model's call. Counts land in `proxy_requests.timing_json` as `retrieval_siblings_attached` and `retrieval_sibling_tokens`. The case for it is §20 item 13; whether the rule would have attached what the next round asked for is measured on a capture by `scripts/bench/sibling-rounds.py`, which reads the rounds from the capture's `retrieve-round` lines (each hidden round's submission, recorded since this setting exists) or infers them from `retrieval_events`, and prices the setting per provider.
 - **A fragment fetched back in two different requests stops being elided.** The round that answers a retrieval re-sends the whole prompt upstream, and the fetched bytes live only in that hidden round — they never reach the client's history, so the next turn re-compresses the same content to the same handle and the model asks again. Measured before this existed (2026-10-02, 56 requests): 12 retrieval events over only **5 distinct fragments**, the same three handles fetched on three consecutive turns, each spending the full `retrieve_max_rounds` budget; the four retrieve-round requests carried 69K/77K/87K/130K prompt tokens against ~31K for their neighbours — roughly **274,000 prompt tokens to deliver 3,815 tokens of fragment**, about 9% of that run's billed prompt. `PrefixTracker::record_retrieved` files each hit against `(conversation, handle)` with the request it arrived in, and `RequestOptions::keep_inline` carries the promoted handles back into the engine, which compresses the message, sees that a handle it would mint is on that list, rolls the compression back and ships the message whole (`skipped_by_reason: retrieved_before`).
 
-  **Or the hidden round is put back (`proxy.retrieve_replay`, off by default, Anthropic Messages).** Promotion re-inlines a fragment where it was elided, which rewrites everything after that message; the engine prices that against the fetches it would save (`keeping_it_inline_is_worth_it`), and deep in a long conversation at Opus 5.5 prices (reads 0.05x, one-hour writes 2x) it takes about thirty fetches to pay. Measured over 30 days of Claude Code traffic (2026-11-16 to 2026-12-16): 62% of `(request, ref)` fetches were of a handle an earlier request had already fetched, one handle in 67 requests, and 994 of 1,783 requests that fetched fetched nothing new, spending 1,249 rounds. With the setting on, the messages a request's loop appended are remembered per conversation (`replay::ReplayLedger`), exactly as they went upstream, anchored on the client's message count at the time and a hash of the message they followed (`drift::message_hash`, `cache_control` ignored). A later request whose message at that place still hashes the same and holds the model's answer after it gets them spliced back in front of that answer, after every rewrite the engine makes and before the drift observation. The prompt is then the one the provider was shown during the round followed by what came after, the fragment stays in context, and the splice is the same on every later turn, so it is cached like any history. Nothing is spliced into a body whose message count is not the client's, nor one that does not declare the retrieve tool, nor a history rewound or rewritten before the anchor: those go without, which is the behaviour before the setting existed. The ledger is per process (64 exchanges and 2 MiB a conversation, 256 conversations); a restart forgets it. A conversation that reaches its allowance stops recording rather than dropping its oldest exchange: that exchange sits early in the cached prefix, and taking it out would re-write the whole history after it. What is spliced in is charged to the request that carries it: `Event::Replayed` adds its estimated tokens to that request's `tokens_out`, so `saved_gross` and `saved_net` both fall by it on every turn, and no `retrieval_events` row is written, because nothing was fetched. The outgoing drift chain is marked at the previous request's *outgoing* count (`DriftTracker::previous_outgoing_messages`), or a spliced conversation past 256 messages would report history drift of ours on every turn.
+  **Or the hidden round is put back (`proxy.retrieve_replay`, off by default and on for Anthropic in the packaged configurations, Anthropic Messages).** Promotion re-inlines a fragment where it was elided, which rewrites everything after that message; the engine prices that against the fetches it would save (`keeping_it_inline_is_worth_it`), and deep in a long conversation at Opus 5.5 prices (reads 0.05x, one-hour writes 2x) it takes about thirty fetches to pay. Measured over 30 days of Claude Code traffic (2026-11-16 to 2026-12-16): 62% of `(request, ref)` fetches were of a handle an earlier request had already fetched, one handle in 67 requests, and 994 of 1,783 requests that fetched fetched nothing new, spending 1,249 rounds. With the setting on, the messages a request's loop appended are remembered per conversation (`replay::ReplayLedger`), exactly as they went upstream, anchored on the client's message count at the time and a hash of the message they followed (`drift::message_hash`, `cache_control` ignored). A later request whose message at that place still hashes the same and holds the model's answer after it gets them spliced back in front of that answer, after every rewrite the engine makes and before the drift observation. The prompt is then the one the provider was shown during the round followed by what came after, the fragment stays in context, and the splice is the same on every later turn, so it is cached like any history. Nothing is spliced into a body whose message count is not the client's, nor one that does not declare the retrieve tool, nor a history rewound or rewritten before the anchor: those go without, which is the behaviour before the setting existed. The ledger is per process (64 exchanges and 2 MiB a conversation, 256 conversations); a restart forgets it. A conversation that reaches its allowance stops recording rather than dropping its oldest exchange: that exchange sits early in the cached prefix, and taking it out would re-write the whole history after it. What is spliced in is charged to the request that carries it: `Event::Replayed` adds its estimated tokens to that request's `tokens_out`, so `saved_gross` and `saved_net` both fall by it on every turn, and no `retrieval_events` row is written, because nothing was fetched. The outgoing drift chain is marked at the previous request's *outgoing* count (`DriftTracker::previous_outgoing_messages`), or a spliced conversation past 256 messages would report history drift of ours on every turn.
 
   **Two requests, not one, and that threshold is load-bearing.** The loop's signature is the same handle asked for across *different* turns; a model narrowing twice inside one request is reading, not looping, and `keep_inline` could not help it anyway because it applies from the next request onward. Acting on the first fetch was tried and measured (2026-10-02, 39 requests): **all eleven** fetched handles turned out to be one-offs, and keeping them inline anyway cost 503,355 tokens — **24% of everything the engine looked at** — for nothing, dropping removal from 53.5% to 43.6%. Waiting for a second request costs one extra round on a handle that really is looping and costs nothing at all on the common case.
 
@@ -2254,6 +2260,8 @@ Any failure between steps 2–5 (parse, walk, compress, timeout) ⇒ forward the
 
 **Stability guards check the body going upstream against the client's, after every rewrite** (`kompressor-proxy::guard`). Each rewrite is tested on its own; the guards assert that their sum, serialisation included, still keeps what the provider refuses a request over. `proxy.guard_thinking` holds every Anthropic `thinking` and `redacted_thinking` block, signature included, and every Responses `reasoning` item carrying `encrypted_content`, to the canonical JSON of the client's, in order, none added or dropped: the walker never offers those blocks to the engine, so this is the assertion that no later step touched them. `proxy.guard_upstream_body` checks an Anthropic Messages body for more than four `cache_control` breakpoints (tools, system, message blocks, blocks inside a `tool_result`, and a top-level marker), a one-hour breakpoint after a five-minute one in that order, and a `tool_result` whose `tool_use_id` names no `tool_use` in the assistant message directly before it. A guard trips only on a fault the rewrite **introduced**: a client that sent five breakpoints gets the provider's 400 whether or not the proxy touched the body, so forwarding its original would only throw the compression away; such a request is counted as `client_invalid` and goes out rewritten. Each guard is `off | observe | enforce`, **`observe` by default**: a trip is counted and logged at `warn` and the rewritten body still goes out, so a guard that is wrong cannot turn a request the provider would have accepted into a fail-open. Under `enforce` a trip sends the client's own bytes (the model renamed for its upstream where it would have been), claims no saving, and is a fail-open at stage `guard`. A body the proxy did not change is not parsed again. Requests relayed over the websocket transport (§12.5b) are not checked, and their give-ups are not counted as `after_compressed` either: both live on the HTTP request path. With both guards set to `enforce`, every proxy test in the suite passes unchanged, which is the evidence so far that the existing rewrites trip neither; the plan is one window of `observe` with no trip on a request the provider accepted before `enforce` is considered. The trip counts are on `ProxyState::guards()` and the Maintenance page's memory section (`guard_trips`, `guard_enforced`). Tests: `tests/guards.rs`, which produces a trip with `ProxyState::corrupt_next_rewrite_for_test` — a hook in the manner of `fail_next_encode_for_test`, since no input makes a correct rewrite break these rules.
 
+**A third guard compares with the previous turn** (`proxy.guard_thinking_prefix`, `thinkingprefix.rs`, default `observe`). On models with preserved thinking a signed block is bound to the instructions, tools and messages it was given behind, so a rewrite of any of them can cost the block or the request. The guard trips when the proxy, not the client, changed something ahead of the last thinking block since the last turn, and files the cause: a recompaction, a timeout, a promotion, a retrieve round the client never saw, a restart, the tools, the instructions, or `other`. A block with empty text counts, since the signature is what is checked. `enforce` prevents what the proxy decides itself: such a conversation is not recompacted on a cold turn and a fetched fragment keeps its marker. Not recompacting alone is not enough, because a cold prefix also lifts the engine's freeze, so an enforced turn is treated as warm throughout. Any other cause goes out as it is, counted and logged; the proxy never asks the provider to drop blocks. A restart is only suspected when the request goes out and is settled by the answer (`thinkingprefix::forgot`): it is not counted where the provider's diagnostics find the prompt it had, where its report shows no block dropped or let through, or where it read everything in front of the last thinking block from its cache; a request that got no verdict is not counted either. Two limits: an entry that merely expired looks like a changed prompt to a client that asks for neither report, and is counted; and retrieve rounds kept for `retrieve_replay` hold text, so they are not in the state file and a restart loses them.
+
 **A give-up after a compressed turn is counted apart** (stage `after_compressed`). A conversation whose history has been going out compressed may have outgrown the model's context window in its original form, and the one turn that falls open is then refused by the provider rather than merely billed in full. The counter is a second count of a request already counted at the stage that gave up, taken when that request's body goes out as the client sent it and the prefix tracker holds that an earlier turn of the conversation went out compressed (`PrefixTracker::was_compressed`, set as each compressed request is filed). A request whose conversation could not be identified — a body that did not parse, an unknown credential — is never counted. Counting only: whether more is needed (Headroom refuses large WebSocket frames in this case) is for the rate to decide. Shown as `failopen_after_compressed` on the Maintenance page.
 
 **A stream is complete only when it says so.** Socket end-of-stream is not success: a relayed stream must reach its family's terminal event — Anthropic `message_stop`, Responses `response.completed`/`response.incomplete`, Chat `[DONE]` or a choice with a non-null `finish_reason` (OpenAI-compatible servers that never send `[DONE]` still end a choice) — or the round is recorded as failed with the reason (`upstream stream ended without a terminal event`), and the client receives a stream error rather than a manufactured clean end. A partial retrieve call is never executed. A provider error event (`type: error`, `response.failed`) is forwarded as the provider sent it and recorded as `upstream provider error event`. Body-read failures keep their nested cause in the error and the log, and a failed send logs its phase and whether it was a connect or a timeout. Measured reason: one HTTP-200 request in an 89-task run had ended early, and the run had counted it a success with no usage.
@@ -2453,6 +2461,10 @@ flush_interval = "100ms"
 retention_days = 90
 context_retention_days = 0          # empty request_context.context after N days, request kept; 0 = never
 
+[stats.ingest]                      # take the statistics of other accounts' hooks (§14.1b, docs/CURSOR.md)
+enabled = false                     # serve POST /v1/stats/ingest; with auth.mode = "none", loopback listeners only
+max_rows_per_day = 50000            # new rows per source
+
 [retrieve]
 max_retrieve_chars = 32768
 
@@ -2474,6 +2486,7 @@ compress_timeout_cached = "10s"     # the same, once a turn of the conversation 
 max_body_bytes = 67108864
 guard_thinking = "observe"          # off | observe | enforce: signed reasoning goes out as it came, §12.8
 guard_upstream_body = "observe"     # off | observe | enforce: breakpoints, TTL order, tool pairing (Anthropic), §12.8
+guard_thinking_prefix = "observe"   # off | observe | enforce: what a signed thinking block was given behind stays as sent, §12.8
 upstream_connect_timeout = "10s"
 upstream_read_timeout = "10m"
 upstream_reconnect_interval = "5m"  # replace the upstream client (new connections) this often; "0s" = only
@@ -2490,7 +2503,7 @@ prompt_cache_retention = "default"  # default | 24h (OpenAI, gpt-5.5 and earlier
 prompt_cache_key = "client"         # client | conversation (OpenAI: name the conversation where the client named none)
 tools_order = "client"              # client | pinned (keep each conversation's first-seen tool order)
 sticky_beta = false                 # keep sending the anthropic-beta tokens a conversation already sent
-retrieve_replay = false             # splice answered retrieve rounds back into later turns
+retrieve_replay = false             # splice answered retrieve rounds back into later turns; packaged on for Anthropic, §12.10
 tools_compact = false               # drop schema bookkeeping from tool definitions ($comment, restated titles, a $schema no keyword depends on)
 tools_defer = false                 # defer all but the core tools behind Anthropic's tool search (first-party Anthropic only), §12.10
 tools_defer_min_tools = 12          # fewest tools a request must carry for tools_defer to act
@@ -2526,9 +2539,14 @@ force_usage = true                  # ask the provider for usage on streams
 stale_read = true
 websocket_relay = true              # on: serves both transports; a relayed turn reports no usage, §12.5b
 prefix_cache_ttl = "0s"             # off: an age rule is a guess, §12.10
-state_path = ""                     # file keeping per-conversation state across restarts; empty = off, §12.10
+state_path = ""                     # file keeping per-conversation state across restarts; empty = off, set in the packaged configurations, §12.10
 state_save_interval = "1m"          # rewrite it this often while serving; "0s" = only on graceful shutdown
 state_load = true                   # false = ignore the file at start (rollback); it is still written
+message_memo = false                # keep each message's compressed form and compress only what is new, §12.10
+message_memo_bytes = 268435456      # what that may hold in memory; least recently used conversations go first
+sibling_gate = "observe"            # off | observe | on: hold a first request while another writes the same opening (Anthropic), §12.10
+sibling_gate_max_wait = "3s"        # then it is sent anyway
+record_tool_sizes = false           # file each tool's name and size once per tool list; a name can reveal a private MCP server
 upstreams = []                      # see §12.1; empty means every path 404s
 default_upstream = ""               # consulted only when no prefix matched
 allow_insecure_upstream = false
@@ -2579,6 +2597,13 @@ enabled = false                     # rewrite shell commands so their output is 
 only_when_approved = true           # only when the CLI would run the rewrite: unrestricted, or kompressor allow-listed
 skip = ["cd", "pwd", "echo", "export", "mkdir", "touch", "rm", "mv", "cp", "chmod", "which", "git add", "git commit", "git checkout", "git switch", "git push"]
 max_capture_bytes = 67108864        # larger captured output is printed uncompressed
+
+[hooks.forward]                     # send hook statistics to a service on this machine (§14.1b)
+url = ""                            # its statistics listener, http://127.0.0.1:8818; empty = off; loopback only
+key = ""                            # its API key, if it asks for one; redacted wherever the configuration is shown
+label = ""                          # what the page calls this account; empty = a short id
+interval = "30s"                    # how often `mcp serve` sends what is new
+tool_names = "full"                 # full | kind: send MCP:<name> as MCP
 
 [network]                           # how outbound connections leave the machine (QUICKSTART §8)
 socks5 = ""                         # socks5h://host:port (the proxy resolves names) or socks5://; empty = direct
@@ -2766,6 +2791,9 @@ Statistics: hook rows carry `surface = 'hook'` (schema v20, which rebuilds
 `stop` event, which reports the turn's token usage, is filed as one with
 `api_family = 'cursor'`. What is reported is gross removal at entry, never
 money. `kompressor stats by-tool` and the dashboard's Cursor page read them.
+Hooks of an account other than the service's record in that account's own
+database; `[hooks.forward]` copies the rows to the service, which files them
+in the `agent_*` tables of schema v22 (§14.1b).
 
 What it cannot reach: built-in Read, Grep, List and Fetch output (no hook can
 change it); MCP results over Cursor's ~40 KB spill threshold (the hook is
@@ -2776,6 +2804,113 @@ the brace group is still refused (measured on CLI 2026.11.22); the rewrite
 names this binary as an allow-list can match it — bare when `PATH` finds it,
 otherwise its absolute path unquoted — and is offered only when the CLI would
 run it: `approvalMode: unrestricted`, or `kompressor` on the allow-list.
+
+#### 14.1b Showing hook statistics on a service's dashboard
+
+A packaged service and Cursor's hooks run as two accounts with two databases:
+`/var/lib/kompressor/stats.db`, and one in the user's home. The dashboard reads
+the first, so its Cursor page was empty with the hooks at work. Neither side can
+reach the other's file. The unit sets `ProtectHome=true`, and the service's
+database is writable by `kompressor` alone. Both are deliberate, so the rows are
+sent.
+
+```text
+user account                                    service account
+Cursor ─► hook / emit ─► stats.db
+                           │ rows after a watermark
+                           ▼
+          `mcp serve`, every 30 s     ──POST──► /v1/stats/ingest, loopback
+          `stop` hook, after its reply              │ one transaction
+          `stats forward`, when asked ◄── counts ───┴─► agent_* tables ─► Cursor page
+```
+
+Three choices carry it:
+
+- **Copied from the database, not sent by the hook as it works.** Statistics
+  are committed before the model gets its answer, so a network call there would
+  delay every tool result. `postToolUse`, `preToolUse` and `emit` never connect.
+  An outage needs no queue: the rows are already on disk.
+- **Sent as often as needed, applied once.** The key is `(tenant, source,
+  row id, time)` and the insert is `INSERT OR IGNORE`, so a lost
+  acknowledgement, a crash or two senders at once are harmless. The time is in
+  the key because SQLite gives the id of a deleted last row out again.
+- **Tables of their own.** A hook row in `optimization_events` counts as a
+  request in `summary`, `by-type`, `skips` and `by-provider`. No other report
+  reads `agent_*`, so none of them moves. An estimate at entry does not belong
+  beside a provider's bill.
+
+**What is sent** is a type of its own (`kompressor_stats::agents::Document`),
+not a serialized event, so a field added to an event later is not sent by
+accident. Per result: row id, time, tool, model, mode, tokens and characters in
+and out, compressed, spilled, outcome, engine time, content type. Per turn: the
+token usage. Per retrieval: found, expired, tokens returned, and only for a
+handle a hook minted (through `elisions`), since the database may hold a proxy's
+too. A conversation is a BLAKE2b hash under a random salt that never leaves the
+user's database. Never sent: commands, output, paths, handles, request ids,
+settings, or the e-mail Cursor puts in its events. `stats forward --dry-run`
+prints the document.
+
+**The sender** (`crates/kompressor-cli/src/forward.rs`) keeps its place in
+`forward_state`, in the database it describes: erase that and the next pass is a
+new source. Retention and deletes lower the watermark to `MAX(id)`. A pass takes
+a file lock, reads up to 500 rows of each kind, posts them, and advances past
+every row the service answered for, refused ones included: a row wrong today is
+wrong tomorrow and would hold up the rest. Failures back off from 30 s to
+15 minutes. In the `stop` hook a pass has 300 ms, disk included, after the reply
+is out. The client uses no proxy, because a Claude Code setup exports
+`HTTPS_PROXY` pointing at Kompressor itself, and follows no redirect.
+
+**The receiver** (`crates/kompressor-server/src/ingest.rs`) checks in this
+order: another site's page, `stats.ingest.enabled`, the credential, the body
+(JSON, 1 MiB), then each row (no older than retention, at most five minutes
+ahead, counts and names within bounds). The tenant is the credential's, never
+the document's. The writer thread commits the document in a transaction apart
+from the proxy's batches, so a bad row cannot take those down, and only then is
+it answered. A full queue is a 503, not a silent drop.
+
+| Status | Meaning | The sender |
+|---|---|---|
+| 200 | committed; refused rows are listed with a reason | advances |
+| 400, 422 | not a valid document | backs off, reports it |
+| 401, 403 | wrong key, or another site's page | backs off, reports it |
+| 404 | an older service, or ingestion is off | waits 15 minutes |
+| 409 | the rows came from this service's own database | waits 15 minutes; it is not needed |
+| 413 | too large | halves the batch |
+| 429, 503 | over a limit, or the writer is busy | backs off |
+
+Unknown fields are ignored within `v: 1`, and a changed meaning is a new
+version. A package upgrade restarts the service while an open Cursor still runs
+the old `mcp serve`, so the receiver has to keep reading the version before.
+
+**Consent and exposure.** Both ends are off by default: `[stats.ingest]` is the
+administrator's, `[hooks.forward]` the user's. The address has to be loopback,
+because the request is not encrypted. The packaged database is 0644, so **every
+account on the machine can read what is sent**; `tool_names = "kind"` sends
+`MCP:<name>` as `MCP`. With `auth.mode = "none"` another local account can post
+forged rows, which reach the Cursor page only, and validation refuses ingestion
+if a listener is not loopback. A source may add `max_rows_per_day` new rows and
+a tenant may have 100 sources; the source is not a metric label, since callers
+choose it.
+
+**Lifetime.** `stats.retention_days` applies, with no rollup: the page shows
+nothing older. Backup, erase and a delete by day or tenant cover the tables; a
+delete by run or experiment does not, as these rows carry neither. After the
+service's statistics are erased, `stats forward --from-start` sends them again.
+A binary from before v22 refuses both settings as unknown keys, so remove them
+before a downgrade: its hooks answer `{}` and its service does not start.
+
+Measured on copies of real databases: v22 applied to 463 MB (39,613 events) in
+0.6 s; the 17 other reports were the same before and after; the `stop` hook took
+61 ms with a send against 34 ms before, and `postToolUse` did not change.
+**Open:** a `stop` event of a real session (Cursor 3.34.23) left no usage row, so
+usage per conversation stays empty there. The hook now names the fields such an
+event had in Cursor's hook log.
+
+Not chosen: opening the home directory to the service, which handles API
+traffic; making its database writable by users, who could then erase the proxy's
+rows; and a second dashboard run by the user, which works without any of this
+(`kompressor serve` with the hooks' configuration) but is a second address and
+shows one person only.
 
 **A wrapped agent that pins its whole prompt compresses nothing.** Claude Code
 puts a `cache_control` breakpoint on its final message, so every wrapped session
@@ -2936,7 +3071,9 @@ Two correctness details:
   `kompressor_ref_bytes_emitted_total`, `kompressor_refs_live`,
   `kompressor_refs_bytes_live`,
   `kompressor_retrievals_total{outcome=hit|miss|expired,ranged}`,
-  `kompressor_retrieved_tokens_total`, `kompressor_engine_saturated_total`.
+  `kompressor_retrieved_tokens_total`, `kompressor_engine_saturated_total`,
+  `kompressor_ingest_requests_total{status}`,
+  `kompressor_ingest_rows_total{result=accepted|duplicate|refused}`.
 
   **Not built**: `kompressor_engine_ms_per_kb`, `kompressor_engine_panics_total`,
   `kompressor_proxy_requests_total`, `kompressor_proxy_retrieve_rounds`,
@@ -4136,6 +4273,44 @@ CREATE INDEX IF NOT EXISTS oe_tenant_time ON optimization_events (tenant, time_m
 CREATE INDEX IF NOT EXISTS oe_request ON optimization_events (request_id);
 CREATE INDEX IF NOT EXISTS oe_outcome ON optimization_events (tenant, outcome);
 CREATE INDEX IF NOT EXISTS oe_tool ON optimization_events (provider, tool);
+-- v21: `oe_request` made again, as the newest index: between two that cost the
+-- same the planner takes the newer, and after v20 that was `oe_outcome`.
+DROP INDEX IF EXISTS oe_request;
+CREATE INDEX oe_request ON optimization_events (request_id);
+-- v22: statistics other accounts' hooks send (§14.1b), and how far this
+-- database's own were sent.
+CREATE TABLE agent_sources (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, agent TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '', build TEXT NOT NULL DEFAULT '',
+  first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+  day INTEGER NOT NULL, day_rows INTEGER NOT NULL,
+  PRIMARY KEY (tenant, source)) WITHOUT ROWID;
+CREATE TABLE agent_results (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, row_id INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+  tool TEXT NOT NULL, model TEXT, mode TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
+  chars_in INTEGER NOT NULL, chars_out INTEGER NOT NULL,
+  compressed INTEGER NOT NULL, spilled INTEGER NOT NULL,
+  outcome TEXT, engine_ms REAL NOT NULL, content_type TEXT, conversation TEXT,
+  PRIMARY KEY (tenant, source, row_id, time_ms)) WITHOUT ROWID;
+CREATE INDEX agent_results_time ON agent_results (tenant, time_ms);
+CREATE TABLE agent_turns (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, row_id INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+  model TEXT, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+  cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, conversation TEXT,
+  PRIMARY KEY (tenant, source, row_id, time_ms)) WITHOUT ROWID;
+CREATE INDEX agent_turns_time ON agent_turns (tenant, time_ms);
+CREATE TABLE agent_retrievals (
+  tenant TEXT NOT NULL, source TEXT NOT NULL, row_id INTEGER NOT NULL, time_ms INTEGER NOT NULL,
+  found INTEGER NOT NULL, expired INTEGER NOT NULL, returned_tokens INTEGER NOT NULL,
+  PRIMARY KEY (tenant, source, row_id, time_ms)) WITHOUT ROWID;
+CREATE INDEX agent_retrievals_time ON agent_retrievals (tenant, time_ms);
+CREATE TABLE forward_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL, salt BLOB NOT NULL,
+  result_id INTEGER NOT NULL DEFAULT 0, turn_id INTEGER NOT NULL DEFAULT 0,
+  retrieval_id INTEGER NOT NULL DEFAULT 0, last_ok_ms INTEGER, last_error TEXT,
+  last_error_ms INTEGER, retry_after_ms INTEGER, failures INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX oe_hook ON optimization_events (tenant, time_ms) WHERE surface = 'hook';
 ```
 
 ## C. Configuration reference — flat environment mapping
@@ -4167,7 +4342,8 @@ be filled in.
 | `server` | `listen`, `api_listen`, `mcp_listen`, `proxy_listen`, `stats_listen` |
 | `auth` | `mode` (`api_keys` only), `secret` |
 | `refs` | `path`, `backend` (`memory` only) |
-| `stats` | `path`, `enabled` |
+| `stats` | `path`, `enabled`, `ingest__enabled`, `ingest__max_rows_per_day` |
+| `hooks` | `cursor__enabled`, `cursor__shadow`, `cursor__deadline`, `cursor__mcp__enabled`, `cursor__mcp__skip_tools`, `cursor__shell__enabled`, `cursor__shell__only_when_approved`, `cursor__shell__skip`, `cursor__shell__max_capture_bytes`, `forward__url`, `forward__key`, `forward__label`, `forward__interval`, `forward__tool_names` |
 | `log` | `level`, `format`, `payloads` |
 | `proxy` | `enabled`, `compress`, `websocket_relay`, `min_tokens`, `frozen_prefix`, `retrieve_tool`, `retrieve_execution`, `retrieve_max_rounds` |
 
@@ -4447,6 +4623,23 @@ The writer accepts `Event::StoreSample` and the `INSERT OR REPLACE` is deliberat
 Written by `StatsWriter::rollup` before `StatsWriter::prune` deletes raw events, so the long-run numbers survive the pruning. Recomputing a day is safe: the job deletes that day's rollups first.
 
 **Neither is scheduled.** `stats.retention_days` (default 90) is plumbed into the writer's config and `prune`/`rollup` are implemented and tested, but no timer calls them, so today `stats.db` grows without bound and this table stays empty. Run them by hand, or treat the raw event tables as the only source and prune the file yourself. Retrievals are attributed to the mode of the compression sharing their `request_id`, and to `unknown` when there is none — dropping the unattributable ones would quietly delete debits and leave only credits, making the preserved aggregate flattering rather than merely incomplete. Empty until the job has run once.
+
+#### `agent_sources`, `agent_results`, `agent_turns`, `agent_retrievals` — sent by users' hooks
+
+Filled only by `POST /v1/stats/ingest`, and read only by the Cursor page (§14.1b).
+
+| Table | One row per | Holds |
+|---|---|---|
+| `agent_sources` | sending database | agent, label, build, first and last received, and the count behind the daily limit |
+| `agent_results` | tool result | tool, model, mode, tokens and characters in and out, `compressed`, `spilled`, outcome, content type, conversation hash |
+| `agent_turns` | agent turn | input, output and cache tokens as the agent reported them |
+| `agent_retrievals` | fetch of a hook's handle | `found`, `expired`, `returned_tokens` |
+
+The last three are keyed `(tenant, source, row_id, time_ms)`, where `row_id` is the row's id in the sender's database.
+
+#### `forward_state` — the sender's side
+
+One row, in the database of the account that sends: its random `source` and `salt`, the last id sent of each kind, and the last success, error and back-off. Empty in a service's own database.
 
 ---
 

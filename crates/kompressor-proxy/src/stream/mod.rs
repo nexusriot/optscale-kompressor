@@ -47,6 +47,7 @@ use bytes::Bytes;
 use kompressor_wire::ApiFamily;
 use serde_json::Value;
 
+use crate::diagnostics::Answer;
 use crate::failopen::FailOpen;
 use crate::retrieve::{Budget, Retriever};
 use crate::sse::SseFrame;
@@ -90,6 +91,8 @@ pub(crate) struct StreamOutcome {
     /// What the loop appended to the request, when it ran a round and the
     /// client was given the final one whole: for `proxy.retrieve_replay`.
     pub(crate) exchange: Option<Vec<Value>>,
+    /// What the first round's answer said of the prefix it was sent.
+    pub(crate) answer: Answer,
 }
 
 /// The state machine's configured environment.
@@ -180,11 +183,13 @@ enum RoundEnd {
     Finished {
         usage: Value,
         stop_reason: Option<String>,
+        answer: Answer,
     },
     /// The turn was ours; here is what it asked for.
     Intercepted {
         turn: StreamTurn,
         usage: Value,
+        answer: Answer,
     },
     /// The client hung up. Nothing left to do for it.
     ClientGone,

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use kompressor_wire::ApiFamily;
 
+use crate::diagnostics::Answer;
 use crate::failopen::{FailOpen, Stage};
 use crate::retrieve::{Budget, Retriever};
 use crate::turn::{self, ModelToolCall, Turn};
@@ -43,6 +44,17 @@ pub(crate) struct Relayed {
     /// What the loop appended to the request, when it ran a round and the
     /// client was given an answer: for `proxy.retrieve_replay`.
     pub(crate) exchange: Option<Vec<Value>>,
+    /// What the first round's answer said of the prefix it was sent.
+    pub(crate) answer: Answer,
+}
+
+/// What the rounds of one request leave behind besides the client's response.
+#[derive(Default)]
+struct Seen {
+    /// Each round's own usage as it is read, before it is folded into the sum:
+    /// the sum cannot say which round read what.
+    usage: Vec<Value>,
+    answer: Answer,
 }
 
 /// Forward the request and, where the model asks for it, fetch fragments back.
@@ -59,7 +71,7 @@ pub(crate) async fn run(
     max_body: usize,
 ) -> Result<Relayed, BodyError> {
     let base = crate::replay::message_count(outbound.json());
-    let mut per_round = Vec::new();
+    let mut seen = Seen::default();
     let mut relayed = rounds(
         &mut outbound,
         response,
@@ -68,18 +80,44 @@ pub(crate) async fn run(
         budget,
         failopen,
         max_body,
-        &mut per_round,
+        &mut seen,
     )
     .await?;
-    relayed.round_usage = per_round;
+    relayed.round_usage = seen.usage;
+    relayed.answer = seen.answer;
     if relayed.rounds > 0 && relayed.status.is_success() {
         relayed.exchange = crate::replay::appended(outbound.json(), base);
     }
     Ok(relayed)
 }
 
-/// `per_round` takes each round's own usage as it is read, before it is folded
-/// into the sum: the sum cannot say which round read what.
+/// Send round after round until one is the client's.
+///
+/// Deliberately not kept: the response of a round that is still running.
+///
+/// A previous version held the last completed round and relayed it when a
+/// later one failed, so the client got an answer rather than an error. But
+/// the loop only continues past a round when that round asked to retrieve,
+/// so the held body *always* contained a `optscale_kompressor_retrieve` call — a tool
+/// the client never declared. Handing one over is the failure this design
+/// exists to prevent: codex answers `unsupported call: optscale_kompressor_retrieve`,
+/// then runs to its output cap building a huge argument string and the next
+/// request 400s. It is why `stream_buffer_timeout` ships at 0.
+///
+/// So a mid-loop failure is reported as the failure it is. The client sees a
+/// provider-shaped error and retries; it does not see a turn it cannot act
+/// on.
+///
+/// The budget being spent is not an exception to that. An earlier version
+/// relayed the round after a refusal whatever it contained, and a model that
+/// answered the refusal by calling `optscale_kompressor_retrieve` again put the tool
+/// straight into the client's hands — the very failure described above,
+/// reached by a different door. Measured against codex: the router answers
+/// `unsupported call: optscale_kompressor_retrieve` and the turn is wasted.
+///
+/// So a refusal is answered like any other call, and the loop continues. A
+/// model that ignores the refusal indefinitely cannot be allowed to spin, so
+/// the refusals are counted and the request fails visibly once they run out.
 #[allow(clippy::too_many_arguments)]
 async fn rounds(
     outbound: &mut Outbound,
@@ -89,37 +127,12 @@ async fn rounds(
     mut budget: Budget,
     failopen: &FailOpen,
     max_body: usize,
-    per_round: &mut Vec<Value>,
+    seen: &mut Seen,
 ) -> Result<Relayed, BodyError> {
     let mut rounds = 0u32;
     let mut injected = 0u32;
     // usage of the rounds the client will never see
     let mut earlier_usage = json!({});
-    // Deliberately not kept: the response of a round that is still running.
-    //
-    // A previous version held the last completed round and relayed it when a
-    // later one failed, so the client got an answer rather than an error. But
-    // the loop only continues past a round when that round asked to retrieve,
-    // so the held body *always* contained a `optscale_kompressor_retrieve` call — a tool
-    // the client never declared. Handing one over is the failure this design
-    // exists to prevent: codex answers `unsupported call: optscale_kompressor_retrieve`,
-    // then runs to its output cap building a huge argument string and the next
-    // request 400s. It is why `stream_buffer_timeout` ships at 0.
-    //
-    // So a mid-loop failure is reported as the failure it is. The client sees a
-    // provider-shaped error and retries; it does not see a turn it cannot act
-    // on.
-    //
-    // The budget being spent is not an exception to that. An earlier version
-    // relayed the round after a refusal whatever it contained, and a model that
-    // answered the refusal by calling `optscale_kompressor_retrieve` again put the tool
-    // straight into the client's hands — the very failure described above,
-    // reached by a different door. Measured against codex: the router answers
-    // `unsupported call: optscale_kompressor_retrieve` and the turn is wasted.
-    //
-    // So a refusal is answered like any other call, and the loop continues. A
-    // model that ignores the refusal indefinitely cannot be allowed to spin, so
-    // the refusals are counted and the request fails visibly once they run out.
     let mut refusals = 0u32;
 
     loop {
@@ -152,7 +165,11 @@ async fn rounds(
             // a success we cannot read is still a success; relay it
             return Ok(finish(status, headers, body, rounds, injected, None));
         };
-        per_round.push(turn::usage_of(&parsed).cloned().unwrap_or(Value::Null));
+        seen.usage
+            .push(turn::usage_of(&parsed).cloned().unwrap_or(Value::Null));
+        if rounds == 0 && family == ApiFamily::AnthropicMessages {
+            seen.answer = Answer::of(&parsed);
+        }
 
         // Client-side execution and requests carrying no handle still come
         // through here, so that what the provider billed is recorded either
@@ -357,6 +374,7 @@ fn loop_error(rounds: u32, injected: u32, code: &str, message: &str) -> Relayed 
         usage: None,
         round_usage: Vec::new(),
         exchange: None,
+        answer: Answer::default(),
     }
 }
 
@@ -407,5 +425,6 @@ fn finish(
         usage,
         round_usage: Vec::new(),
         exchange: None,
+        answer: Answer::default(),
     }
 }

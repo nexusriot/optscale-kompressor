@@ -62,6 +62,9 @@ impl Home {
             .env("KOMPRESSOR_HOME", self.path().join("k"))
             .env("XDG_CONFIG_HOME", self.path().join("xdg"))
             .env("TMPDIR", self.path())
+            // The first hook in a new home creates the database. With every
+            // test doing that at once, the default two seconds can run out.
+            .env("KOMPRESSOR__HOOKS__CURSOR__DEADLINE", "4900ms")
             .current_dir(self.path());
         command
     }
@@ -156,8 +159,18 @@ fn a_missed_deadline_answers_nothing() {
     let home = Home::new();
     home.config("[hooks.cursor]\ndeadline = \"1ms\"\n");
     let started = std::time::Instant::now();
-    let (reply, code, stderr) = home.hook(&fixture("postToolUse-MCP-text"));
-    assert_eq!(code, 0);
+    // Not `home.hook`: its environment sets a deadline that would win.
+    let out = home
+        .cmd()
+        .env_remove("KOMPRESSOR__HOOKS__CURSOR__DEADLINE")
+        .args(["hook", "cursor", "--config"])
+        .arg(home.config_path())
+        .write_stdin(fixture("postToolUse-MCP-text"))
+        .output()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0));
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     if reply != json!({}) {
         // A fast machine can finish inside a millisecond; then the reply is
@@ -752,7 +765,7 @@ fn removal_is_counted_only_against_what_would_have_been_inline() {
     assert!(tin > tout, "under the threshold the removal is claimed");
 
     let reader = kompressor_stats::StatsReader::open(home.path().join("stats.db")).unwrap();
-    let tools = reader.by_tool(0, i64::MAX).unwrap();
+    let tools = reader.by_tool("", 0, i64::MAX, None).unwrap();
     let shell = tools.iter().find(|t| t.tool == "Shell").unwrap();
     assert_eq!(shell.kept_inline, 1);
     assert_eq!(shell.results, 2);
@@ -942,83 +955,6 @@ fn status_reports_the_install_and_the_last_call() {
 
 // ------------------------------------------------------------------- wrap ---
 
-/// A stub `cursor-agent` that records its arguments and what the plugin
-/// directory held while it ran.
-#[cfg(unix)]
-fn stub(home: &Home, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = home.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let path = bin.join("cursor-agent");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    bin
-}
-
-/// AC-2.6: the stub gets `--plugin-dir <dir>` first, the directory holds the
-/// plugin with absolute paths, no proxy is started, and the directory is gone
-/// afterwards.
-#[cfg(unix)]
-#[test]
-fn wrap_hands_one_session_a_plugin_and_starts_no_proxy() {
-    let home = Home::new();
-    let log = home.path().join("stub.log");
-    let bin = stub(
-        &home,
-        &format!(
-            "echo \"$@\" > '{l}'; find \"$2\" -type f | sort >> '{l}'; cat \"$2/hooks/hooks.json\" >> '{l}'; exit 4",
-            l = log.display()
-        ),
-    );
-    let out = home
-        .cmd()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .args(["wrap", "cursor-agent", "--config"])
-        .arg(home.config_path())
-        .args(["--", "-p", "hello"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(4), "the agent's status is ours");
-    let recorded = std::fs::read_to_string(&log).unwrap();
-    let first = recorded.lines().next().unwrap();
-    assert!(first.starts_with("--plugin-dir /"), "{first}");
-    assert!(first.ends_with(" -p hello"), "{first}");
-    let dir = first.split_whitespace().nth(1).unwrap();
-    for file in [".cursor-plugin/plugin.json", "hooks/hooks.json", "mcp.json"] {
-        assert!(
-            recorded.contains(&format!("{dir}/{file}")),
-            "{file}: {recorded}"
-        );
-    }
-    assert!(recorded.contains(" hook cursor --config '/"), "{recorded}");
-    assert!(!Path::new(dir).exists(), "removed after the agent exits");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("proxy"), "no proxy: {stderr}");
-    assert!(
-        !home.path().join("k/logs").exists(),
-        "no proxy log was opened"
-    );
-}
-
-/// AC-2.8: with an install present, no second set of hooks is passed.
-#[cfg(unix)]
-#[test]
-fn wrap_adds_no_plugin_beside_an_install() {
-    let home = Home::new();
-    assert!(install(&home, &[]).status.success());
-    let log = home.path().join("stub.log");
-    let bin = stub(&home, &format!("echo \"$@\" > '{}'", log.display()));
-    let out = home
-        .cmd()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .args(["wrap", "cursor-agent", "--", "-p", "x"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "-p x");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("already installed"));
-}
-
 /// AC-2.9: the catalogue no longer says Cursor cannot be compressed, and
 /// `wrap cursor` prints no loopback URL.
 #[test]
@@ -1046,13 +982,13 @@ fn the_cursor_report_reads_hook_rows_and_desktop_usage() {
     home.hook(&fixture("sessionStart"));
     let empty = kompressor_stats::StatsReader::open(home.path().join("stats.db"));
     if let Ok(reader) = empty {
-        let report = reader.cursor("", 0, i64::MAX).unwrap();
+        let report = reader.cursor("", 0, i64::MAX, None).unwrap();
         assert!(report.tools.is_empty() && report.conversations.is_empty());
     }
     home.hook(&fixture("postToolUse-MCP-text"));
     home.hook(&fixture("stop-desktop"));
     let reader = kompressor_stats::StatsReader::open(home.path().join("stats.db")).unwrap();
-    let report = reader.cursor("", 0, i64::MAX).unwrap();
+    let report = reader.cursor("", 0, i64::MAX, None).unwrap();
     assert_eq!(report.tools.len(), 1);
     assert_eq!(report.tools[0].tool, "MCP:big_text");
     assert_eq!(report.tools[0].compressed_results, 1);
@@ -1075,6 +1011,66 @@ fn the_cursor_report_reads_hook_rows_and_desktop_usage() {
     assert_eq!(rows[0]["tool"], "MCP:big_text");
 }
 
+/// `stats by-tool` with nothing named reads what the installed hooks write, not
+/// the database the search path leads to; naming a configuration still wins.
+#[test]
+fn by_tool_reads_the_installed_hooks_database() {
+    let home = Home::new();
+    // Not where any search looks, as when the hooks have a file of their own.
+    let config = home.path().join("cursor.toml");
+    std::fs::rename(home.config_path(), &config).unwrap();
+    let other = home.path().join("xdg/kompressor/config.toml");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(
+        &other,
+        format!("[stats]\npath = {:?}\n", home.path().join("other.db")),
+    )
+    .unwrap();
+    let empty = kompressor_stats::StatsConfig {
+        path: home.path().join("other.db"),
+        ..Default::default()
+    };
+    drop(kompressor_stats::StatsWriter::open(&empty).unwrap());
+
+    let by_tool = |extra: &[&str], env: Option<&Path>| {
+        let mut command = home.cmd();
+        if let Some(path) = env {
+            command.env("KOMPRESSOR_CONFIG", path);
+        }
+        let out = command
+            .args(["stats", "by-tool", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (rows.as_array().unwrap().len(), stderr)
+    };
+    assert_eq!(by_tool(&[], None).0, 0, "no install: the search path");
+
+    let installed = home
+        .cmd()
+        .args(["hook", "install", "cursor", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    home.cmd()
+        .args(["hook", "cursor", "--config"])
+        .arg(&config)
+        .write_stdin(fixture("postToolUse-MCP-text"))
+        .assert()
+        .success();
+
+    let (rows, stderr) = by_tool(&[], None);
+    assert_eq!(rows, 1, "{stderr}");
+    assert!(stderr.contains("cursor.toml"), "{stderr}");
+    let (rows, stderr) = by_tool(&["--config", other.to_str().unwrap()], None);
+    assert_eq!((rows, stderr.as_str()), (0, ""));
+    assert_eq!(by_tool(&[], Some(&other)).0, 0);
+}
+
 /// The shadow path counts the same way: a shell result over the spill
 /// threshold says what the model would have read inline, which is nothing.
 #[test]
@@ -1094,7 +1090,7 @@ fn shadow_rows_claim_nothing_over_the_spill_threshold() {
     );
     let reader = kompressor_stats::StatsReader::open(home.path().join("stats.db")).unwrap();
     let shell = reader
-        .by_tool(0, i64::MAX)
+        .by_tool("", 0, i64::MAX, None)
         .unwrap()
         .into_iter()
         .find(|t| t.tool == "Shell")
@@ -1117,7 +1113,7 @@ fn a_spilled_result_is_counted_while_compressing() {
         1
     );
     let reader = kompressor_stats::StatsReader::open(home.path().join("stats.db")).unwrap();
-    let row = reader.by_tool(0, i64::MAX).unwrap().remove(0);
+    let row = reader.by_tool("", 0, i64::MAX, None).unwrap().remove(0);
     assert_eq!((row.spilled, row.tokens_removed), (1, 0));
 }
 
@@ -1195,3 +1191,9 @@ fn a_rival_rewriter_in_the_workspace_file_is_caught_too() {
 
 #[path = "cursor/install.rs"]
 mod install_tests;
+#[cfg(unix)]
+#[path = "cursor/wrap.rs"]
+mod wrap;
+
+#[path = "cursor/forward.rs"]
+mod forward;

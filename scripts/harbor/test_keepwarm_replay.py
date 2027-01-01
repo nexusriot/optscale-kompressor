@@ -27,11 +27,12 @@ class Log:
         self.rows = []
 
     def request(self, conversation, request_id, at_s, messages, one_hour=False,
-                write=1_000):
+                write=1_000, lifetime_s=None):
         self.rows.append(dict(
             request_id=request_id, conversation=conversation, time_ms=T0 + int(at_s * 1000),
             keep_warm=0, read=TOKENS - write, write=write,
-            write_1h=write if one_hour else 0, messages=messages))
+            write_1h=write if one_hour else 0, messages=messages,
+            lifetime_s=lifetime_s))
 
     def pings(self, conversation, request_id, at_s, count, interval=270):
         for n in range(1, count + 1):
@@ -49,7 +50,8 @@ class Log:
             cache_write_tokens INTEGER, cache_write_1h_tokens INTEGER, conversation TEXT,
             prefix_json TEXT)""")
         for row in self.rows:
-            prefix = (json.dumps(dict(messages_count=row["messages"]))
+            prefix = (json.dumps(dict(messages_count=row["messages"],
+                                      lifetime_s=row.get("lifetime_s")))
                       if row["messages"] is not None else None)
             db.execute(
                 "INSERT INTO proxy_requests (time_ms, tenant, request_id, api_family, model,"
@@ -207,6 +209,76 @@ class Prior(unittest.TestCase):
         prior.pending = 100.0
         prior.resolve(101.0)
         self.assertEqual((prior.back, prior.gone), (1, 1))
+
+
+class Learned(unittest.TestCase):
+    VECTORS = Path(__file__).resolve().parents[2] / "fixtures" / "keepwarm-returns-vectors.json"
+
+    def test_the_port_agrees_with_the_vectors_the_service_is_held_to(self):
+        kinds = {"tool": "tool_use", "background": "background"}
+        for case in json.loads(self.VECTORS.read_text(encoding="utf-8")):
+            returns = replay.Returns()
+            for kind, interval, after in case["records"]:
+                returns.record(kinds[kind], interval, after)
+            for kind, ping, cap, read, write, expected in case["asks"]:
+                with self.subTest(case=case["name"], kind=kind, ping=ping, cap=cap):
+                    self.assertEqual(
+                        returns.worth_sending(kinds[kind], ping, cap, replay.Odds(read, write)),
+                        expected)
+
+    def dead_ends(self, count, apart_s):
+        """Waits nobody comes back to, each in a conversation of its own."""
+        log = Log()
+        for n in range(count):
+            log.request(f"c{n}", f"r{n}", n * apart_s, 3)
+            log.pings(f"c{n}", f"r{n}", n * apart_s, 11)
+        return log
+
+    def test_a_ping_sees_only_the_waits_that_had_ended_before_it_was_due(self):
+        # Three hours apart, each dead end is counted (after 33 intervals)
+        # before the next begins, and in time they stop being pinged.
+        _, apart = run(self.dead_ends(30, 10_800))
+        self.assertEqual(apart["current"].pings, 330)
+        self.assertLess(apart["learned"].pings, 200)
+        self.assertGreater(apart["learned"].suppressed, 0)
+        # All at once, none has ended when the last ping of the last is due.
+        _, together = run(self.dead_ends(30, 1))
+        self.assertEqual(together["learned"].pings, 330)
+
+    def test_lost_counts_are_learned_again(self):
+        log = self.dead_ends(30, 10_800)
+        _, kept = run(log)
+        self.assertNotIn("learned/reset", kept)
+        _, daily = run(log, counts_reset_hours=24)
+        self.assertGreater(daily["learned/reset"].pings, daily["learned"].pings)
+        self.assertEqual(daily["learned"].pings, kept["learned"].pings)
+
+    def test_a_restart_ends_the_waits_then_open(self):
+        settings = replay.Settings()
+        waits = replay.load(self.dead_ends(1, 1).db(), None, None, None, settings)
+        start = waits[0].start_s + 3 * 270 + 1
+        results = replay.replay(waits, settings, [start])
+        self.assertEqual(results["learned/reset"].pings, 3)
+        self.assertEqual(results["learned"].pings, 11)
+
+    def test_the_rows_own_lifetime_beats_the_one_read_from_its_writes(self):
+        log = Log()
+        log.request("a", "a1", 0, 3, one_hour=True, lifetime_s=300)
+        log.request("b", "b1", 0, 3, lifetime_s=3600)
+        log.request("c", "c1", 0, 3, one_hour=True)
+        waits = replay.load(log.db(), None, None, None, replay.Settings())
+        self.assertEqual([wait.one_hour for wait in waits], [False, True, True])
+
+    def test_dollars_weigh_each_model_at_its_own_price(self):
+        log = Log()
+        log.request("t", "t1", 0, 3)
+        log.pings("t", "t1", 0, 2)
+        log.request("t", "t2", 700, 5)
+        _, results = run(log)
+        current = results["current"]
+        self.assertAlmostEqual(current.ping_usd, 2 * (TOKENS + 2) * 0.20 / 1e6)
+        self.assertAlmostEqual(current.avoided_usd, (TOKENS + 2) * (5.0 - 0.20) / 1e6)
+        self.assertAlmostEqual(current.net_usd, current.avoided_usd - current.ping_usd)
 
 
 class Cli(unittest.TestCase):

@@ -33,7 +33,8 @@
 #     shrink are capped under it; the rest are reported as "kept inline".
 #
 #   KOMPRESSOR=/path     the binary to measure (default: the repo's release build)
-#   CURSOR_AGENT=/path   the Cursor CLI              (default: $(command -v cursor-agent))
+#   CURSOR_AGENT=/path   the Cursor CLI              (default: `cursor-agent` on PATH, or
+#                        the newest one Cursor installed where that is Grok Build)
 #   WORK=/path           where fixtures, databases and logs go
 #                        reports/<stage>.db keeps each stage's statistics;
 #                        kompressor-cursor-report.html is the combined report
@@ -58,7 +59,25 @@ REPO="$(cd "$SELF_DIR/../.." && pwd)"
 source "$SELF_DIR/common.sh"
 
 KOMPRESSOR="${KOMPRESSOR:-$REPO/target/release/kompressor}"
-CURSOR_AGENT="${CURSOR_AGENT:-$(command -v cursor-agent || echo "$HOME/.local/bin/cursor-agent")}"
+# Cursor's updater can point `cursor-agent` at Grok Build: another program,
+# with a login and a plan of its own, that does not run the hooks `wrap` hands
+# it, so nothing would be compressed. Seen with grok 2.0.31 on 2026-12-31.
+is_grok_build() { "$1" --version 2>/dev/null | grep -qi '^grok '; }
+
+# `cursor-agent` on PATH, unless that is Grok Build and the Cursor CLI it took
+# the name from is still installed.
+find_cursor_agent() {
+  local found own
+  found="$(command -v cursor-agent || echo "$HOME/.local/bin/cursor-agent")"
+  if is_grok_build "$found"; then
+    # Versions are named by date, so the last is the newest.
+    for own in "$HOME"/.local/share/cursor-agent/versions/*/cursor-agent; do
+      [ -x "$own" ] && found="$own"
+    done
+  fi
+  echo "$found"
+}
+CURSOR_AGENT="${CURSOR_AGENT:-$(find_cursor_agent)}"
 WORK="${WORK:-$HOME/.cache/kompressor-cursor-sweep}"
 MODEL="${CURSOR_SWEEP_MODEL:-}"
 FORCE="${CURSOR_SWEEP_FORCE:-0}"
@@ -210,20 +229,24 @@ run_cursor() {
 explain_failure() {
   local log="$1" said
   said="$(session "$log" --error)"
+  # The CLI's own `Error:` line first: a warning above it can say "errors" too.
+  [ -z "$said" ] && said="$(grep -m1 -E '^Error: ' "$log.stderr" 2>/dev/null || true)"
   [ -z "$said" ] && said="$(grep -m1 -iE 'error|required|denied' "$log.stderr" 2>/dev/null || true)"
   [ -n "$said" ] && echo "         cursor-agent said: $said"
   case "$said" in
     *"Authentication required"*|*"not logged in"*|*"Unauthorized"*|*"401"*)
       echo "         The Cursor CLI is not signed in on this machine (a login that"
       echo "         \`cursor-agent status\` still shows can have expired). Sign in:"
-      echo "           cursor-agent login" ;;
+      echo "           $CURSOR_AGENT login" ;;
     *"odel"*"not"*|*"nvalid model"*|*"unknown model"*)
       echo "         $(model_label) is not a model this account can use. List them:"
-      echo "           cursor-agent models"
+      echo "           $CURSOR_AGENT models"
       echo "         and set CURSOR_SWEEP_MODEL=name." ;;
     *"usage limit"*|*"limit reached"*|*"quota"*|*"spend limit"*)
       echo "         The Cursor plan has no usage left for this model. Pick another"
-      echo "         with CURSOR_SWEEP_MODEL, or wait for the plan to renew." ;;
+      echo "         with CURSOR_SWEEP_MODEL, or wait for the plan to renew. If that is"
+      echo "         not the plan you expected, see which account is signed in:"
+      echo "           $CURSOR_AGENT about" ;;
   esac
   echo "         Session output: $log (stderr: $log.stderr)"
 }
@@ -677,7 +700,7 @@ PROMPT_EOF
 }
 
 usage() {
-  sed -n '2,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,51p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # Serialise runs that share the databases and saved reports.
@@ -689,10 +712,16 @@ case "${1:-all}" in
   all|sweep|retrieval|bughunt)
     [ -x "$KOMPRESSOR" ] || die "no kompressor binary at $KOMPRESSOR — run: make release"
     [ -x "$CURSOR_AGENT" ] || die "cursor-agent not found at $CURSOR_AGENT — https://cursor.com/docs/cli"
+    if is_grok_build "$CURSOR_AGENT"; then
+      die "$CURSOR_AGENT is Grok Build, not the Cursor CLI. It does not run the
+  hooks this sweep measures, so every paid stage would be void. Install the
+  Cursor CLI (https://cursor.com/docs/cli) or name one with CURSOR_AGENT=/path."
+    fi
     command -v sqlite3 >/dev/null || die "sqlite3 is needed to read the statistics"
     refuse_installed_hooks
     say "setup"
     echo "  agent           cursor-agent $("$CURSOR_AGENT" --version 2>/dev/null | tail -n1)"
+    echo "  agent binary    $CURSOR_AGENT"
     echo "  model requested $(model_label)   (CURSOR_SWEEP_MODEL)"
     echo "  binary          $KOMPRESSOR"
     echo "  work directory  $WORK"

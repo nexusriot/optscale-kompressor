@@ -4,7 +4,8 @@
 //! in this process's memory: the prefix tracker's freeze watermark and cache
 //! evidence, the conversation identities it learned, its fetch history and
 //! inline promotions, the cold-turn read ledger, the pinned tool order and
-//! beta tokens, and whether the tools are compacted. A restart used to forget
+//! beta tokens, and whether the tools are compacted. So does what the
+//! keep-warm has learned of when clients come back. A restart used to forget
 //! all of it, so every conversation open across one was new to the next
 //! process: frozen to the client's marker, it went out as the client's
 //! original bytes where the provider held them compressed, and the read
@@ -145,6 +146,12 @@ struct StateFile {
     /// written before deferral existed still loads.
     #[serde(default)]
     tool_deferral: Vec<crate::toolcompact::PolicyRecord>,
+    /// When clients come back from a wait, a
+    /// [`ReturnsRecord`](crate::keepwarm::ReturnsRecord). Defaulted so a file
+    /// written before it was kept still loads, and held as plain JSON so that
+    /// a record that cannot be read costs only itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_warm_returns: Option<serde_json::Value>,
 }
 
 /// What loading the state file came to.
@@ -231,6 +238,15 @@ pub(crate) fn load(state: &ProxyState) -> Loaded {
     state.tool_policies.restore(file.tool_policies, &clock);
     state.output_shaping.restore(file.output_shaping, &clock);
     state.defer_policies.restore(file.tool_deferral, &clock);
+    if let Some(record) = file.keep_warm_returns
+        && let Err(reason) = restore_returns(state, record, &clock)
+    {
+        tracing::warn!(
+            path = %path.display(),
+            %reason,
+            "ignoring the saved keep-warm returns; counting them again from nothing"
+        );
+    }
     tracing::info!(
         path = %path.display(),
         conversations,
@@ -238,6 +254,20 @@ pub(crate) fn load(state: &ProxyState) -> Loaded {
         "restored the proxy's conversations from its saved state"
     );
     Loaded::Restored { conversations }
+}
+
+fn restore_returns(
+    state: &ProxyState,
+    record: serde_json::Value,
+    clock: &Clock,
+) -> Result<(), String> {
+    let record: crate::keepwarm::ReturnsRecord =
+        serde_json::from_value(record).map_err(|error| format!("malformed: {error}"))?;
+    let interval = state.core.config().proxy.cache_keep_warm_interval;
+    state
+        .keepwarm
+        .restore(&record, interval, clock.behind)
+        .map_err(str::to_string)
 }
 
 fn rejected(path: &Path, reason: String) -> Loaded {
@@ -272,6 +302,11 @@ pub(crate) fn save(state: &ProxyState) -> Result<Option<PathBuf>, SaveError> {
         tool_policies: state.tool_policies.snapshot(&clock),
         output_shaping: state.output_shaping.snapshot(&clock),
         tool_deferral: state.defer_policies.snapshot(&clock),
+        keep_warm_returns: state
+            .keepwarm
+            .snapshot(state.core.config().proxy.cache_keep_warm_interval)
+            .map(serde_json::to_value)
+            .transpose()?,
     };
     let bytes = serde_json::to_vec(&file)?;
     write_atomically(&path, &bytes).map_err(|source| SaveError::Io {

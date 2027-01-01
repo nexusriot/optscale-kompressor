@@ -124,14 +124,14 @@ pub(super) fn put(
 pub(super) fn verify(
     tx: &Connection,
     tenant: &Tenant,
-    refs: &[(RefId, String)],
+    refs: &[(RefId, u64)],
     now: i64,
 ) -> Result<Option<RefId>, StoreError> {
-    if let [(id, text)] = refs {
+    if let [(id, bytes)] = refs {
         if !tx.prepare_cached(SQL_RETAINED)?.exists(params![
             tenant.as_str(),
             id.body(),
-            text.len() as i64,
+            *bytes as i64,
             now
         ])? {
             return Ok(Some(*id));
@@ -142,9 +142,9 @@ pub(super) fn verify(
         let mut stmt = tx.prepare_cached(&statements(chunk.len()).verify)?;
         stmt.raw_bind_parameter(1, tenant.as_str())?;
         stmt.raw_bind_parameter(2, now)?;
-        for (i, (id, text)) in chunk.iter().enumerate() {
+        for (i, (id, bytes)) in chunk.iter().enumerate() {
             stmt.raw_bind_parameter(3 + 2 * i, id.body())?;
-            stmt.raw_bind_parameter(4 + 2 * i, text.len() as i64)?;
+            stmt.raw_bind_parameter(4 + 2 * i, *bytes as i64)?;
         }
         let missing: Option<i64> = stmt
             .raw_query()

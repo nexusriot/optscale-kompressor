@@ -151,12 +151,32 @@ pub(crate) fn render(base: &toml::Table, state_dir: &Path, dashboard: bool) -> (
          # so the five-minute cache entry does not lapse; at most 11 pings per gap.\n\
          cache_keep_warm_interval = \"270s\"\n\
          cache_keep_warm_max_pings = 11\n\
-         cache_keep_warm_background_pings = 4\n\n\
+         cache_keep_warm_background_pings = 4\n",
+    );
+    match lookup(base, &["proxy", "state_path"]).and_then(toml::Value::as_str) {
+        Some(set) if !set.is_empty() => {
+            decisions.kept.push(format!("proxy.state_path = {set}"));
+        }
+        _ => {
+            let path = state_dir.join("proxy-state.json");
+            out.push_str(&format!(
+                "# What was decided for each open conversation, kept across a restart, so\n\
+                 # that its history goes on as the provider cached it. No message text.\n\
+                 state_path = {}\n",
+                toml_string(&path.display().to_string())
+            ));
+        }
+    }
+    out.push_str(
+        "\n\
          # Claude Code (docs/CLAUDE-CODE.md). `first_seen` is what turns compression on.\n\
          [proxy.providers.anthropic]\n\
          retrieve_tool = \"always\"\n\
          frozen_prefix = \"first_seen\"\n\
          cache_ttl = \"adaptive\"\n\
+         # Put a fetch answered here back into later turns: without it, models that check\n\
+         # what precedes a thinking block refuse the turn after one.\n\
+         retrieve_replay = true\n\
          cache_keep_warm = true\n\n\
          [proxy.providers.anthropic.engine]\n\
          enable_code_aware = true\n\
@@ -258,7 +278,12 @@ mod tests {
         assert_eq!(config.proxy.upstreams.len(), MOUNTS.len());
         let rendered = config.redacted_toml();
         assert!(rendered.contains("first_seen"), "{rendered}");
+        assert!(rendered.contains("retrieve_replay = true"), "{rendered}");
         assert!(rendered.contains("/state/kompressor/ca"), "{rendered}");
+        assert_eq!(
+            Path::new(&config.proxy.state_path),
+            Path::new("/state/kompressor/proxy-state.json")
+        );
     }
 
     #[test]
@@ -268,6 +293,8 @@ mod tests {
             [server]
             listen = "127.0.0.1:18817"
             stats_listen = "127.0.0.1:18818"
+            [proxy]
+            state_path = "/srv/state.json"
             [proxy.intercept]
             listen = "127.0.0.1:18840"
             ca_path = "/var/lib/kompressor/ca"
@@ -280,7 +307,8 @@ mod tests {
         assert_eq!(config.server.listen, "127.0.0.1:18817");
         assert_eq!(config.server.stats_listen, "127.0.0.1:18818");
         assert!(!decisions.intercept_added);
-        assert_eq!(decisions.kept.len(), 3);
+        assert_eq!(config.proxy.state_path, "/srv/state.json");
+        assert_eq!(decisions.kept.len(), 4);
         assert!(
             !decisions.mounts_added.contains(&"openai"),
             "/v1 is the user's"

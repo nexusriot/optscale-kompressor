@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::HeaderMap;
 use kompressor_core::auth::Identity;
-use kompressor_core::config::{ColdRecompact, FrozenPrefix, RetrieveExecution};
+use kompressor_core::config::{ColdRecompact, FrozenPrefix, GuardMode, RetrieveExecution};
 use kompressor_engine::messages::{Message, PrefixCache};
 use kompressor_engine::read_lifecycle::{Maturity, ReadPolicy};
 use kompressor_stats::events::Event;
@@ -194,8 +194,17 @@ pub(super) fn prefix_identity(
     if state.drift.opening_is_news(fingerprint, &incoming) {
         incoming.scan_volatile(&value, family);
     }
+    let asked = match family {
+        ApiFamily::AnthropicMessages => crate::diagnostics::Asked::of(&value),
+        _ => crate::diagnostics::Asked::default(),
+    };
     let text_bytes = opening.iter().map(|text| text.len() as u64).sum();
     let proxy = &state.core.config_for(Some(family.provider())).proxy;
+    let tool_sizes = if proxy.record_tool_sizes {
+        state.tool_lists.news(identity.tenant.as_str(), &value)
+    } else {
+        Vec::new()
+    };
     let reads = kompressor_engine::messages::read_opportunity(
         &walk.messages,
         &ReadPolicy {
@@ -238,7 +247,11 @@ pub(super) fn prefix_identity(
         replay_anchor,
         fingerprint,
         messages,
+        asked,
+        tool_sizes,
         incoming,
+        binds_thinking: family == ApiFamily::AnthropicMessages
+            && crate::thinkingprefix::binds(model),
         text_bytes,
         idle,
         tool_names,
@@ -254,6 +267,7 @@ pub(super) fn prefix_identity(
 /// Last in `prepare`, after every rewrite it makes, so the outgoing side is
 /// what the provider is sent. Parsing the outgoing body is the only cost that
 /// is not already paid, and a body forwarded as it arrived skips it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn observe_prefix(
     state: &ProxyState,
     family: Option<ApiFamily>,
@@ -262,6 +276,8 @@ pub(super) fn observe_prefix(
     sent_headers: Option<&HeaderMap>,
     original: &Bytes,
     identified: &Identified,
+    // Whether this request was to be rewritten at all, rather than carried.
+    rewriting: bool,
     prepared: &mut Prepared,
 ) {
     let Some(family) = family else { return };
@@ -314,6 +330,20 @@ pub(super) fn observe_prefix(
     );
     observation.reasoning_elided_bytes =
         u32::try_from(prepared.reasoning_elided_bytes).unwrap_or(u32::MAX);
+    identified.asked.note(&mut observation);
+    observation.thinking_prefix =
+        thinking_prefix_changed(state, identified, outgoing, &compared, rewriting, prepared)
+            .filter(|cause| {
+                // Not known yet: the provider's answer tells.
+                let waits = *cause == crate::thinkingprefix::Cause::Restart;
+                prepared.may_have_forgotten = waits.then_some(outgoing.since_thinking_bytes);
+                !waits
+            })
+            .map(|cause| {
+                state.guards.thinking_prefix(cause.as_str());
+                cause.as_str().to_string()
+            });
+    observation.tool_sizes.clone_from(&identified.tool_sizes);
     let clamp = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
     observation.tools_compactable_bytes = clamp(prepared.tools_compactable_bytes as u64);
     observation.stale_read_bytes = clamp(identified.reads.stale);
@@ -328,6 +358,62 @@ pub(super) fn observe_prefix(
         observation.ledger_reads = u32::try_from(held).unwrap_or(u32::MAX);
     }
     prepared.observation = Some(observation);
+}
+
+/// Whether this request puts something else in front of a thinking block than
+/// it was signed behind, under `proxy.guard_thinking_prefix`. See
+/// [`crate::thinkingprefix`].
+fn thinking_prefix_changed(
+    state: &ProxyState,
+    identified: &Identified,
+    outgoing: &crate::drift::Segments,
+    compared: &crate::drift::Compared,
+    rewriting: bool,
+    prepared: &Prepared,
+) -> Option<crate::thinkingprefix::Cause> {
+    let conversation = identified.fingerprint;
+    let gave_up = rewriting && crate::failopen::failed_open_here().is_some();
+    if gave_up {
+        state.drift.gave_up(conversation, prepared.ticket);
+    }
+    let proxy = &state
+        .core
+        .config_for(Some(identified.family.provider()))
+        .proxy;
+    if !identified.binds_thinking || !proxy.guard_thinking_prefix.checks() {
+        return None;
+    }
+    let restored = matches!(state.loaded(), crate::persist::Loaded::Restored { .. });
+    crate::thinkingprefix::check(
+        compared,
+        outgoing.last_thinking,
+        crate::thinkingprefix::Did {
+            // With the setting or without: a cache reported gone lifts the
+            // freeze off the history either way.
+            recompacted: prepared.recompacted.is_some()
+                || state.prefixes.state(conversation) == PrefixCache::Cold,
+            promoted: prepared.promoting,
+            gave_up,
+            // The state file holds what reproduces the compressed bytes, and
+            // no text, so not the retrieve exchanges that were replayed.
+            may_have_forgotten: rewriting
+                && (!restored
+                    || (proxy.retrieve_replay && state.prefixes.has_retrieved(conversation))),
+        },
+    )
+}
+
+/// Whether sent history is to be left alone for the thinking blocks bound to
+/// it: `proxy.guard_thinking_prefix = "enforce"`, and there are any.
+pub(super) fn history_is_bound(state: &ProxyState, found: &Identified) -> bool {
+    found.binds_thinking
+        && found.incoming.last_thinking.is_some()
+        && state
+            .core
+            .config_for(Some(found.family.provider()))
+            .proxy
+            .guard_thinking_prefix
+            == GuardMode::Enforce
 }
 
 /// Whether this request finds its conversation's provider cache gone, and
@@ -348,6 +434,14 @@ pub(super) fn cold_turn(
     ticket: u64,
 ) -> Option<(crate::recompact::Cold, crate::recompact::Reservation)> {
     let kind = cold_kind(state, family, found)?;
+    if history_is_bound(state, found) {
+        // A lapse the provider reported is counted where the engine is told
+        // of it, in `compress_walk`.
+        if kind == crate::recompact::Cold::Predicted {
+            state.guards.thinking_prefix_withheld("recompaction");
+        }
+        return None;
+    }
     let reservation = state.recompact.reserve(found.fingerprint, ticket)?;
     Some((kind, reservation))
 }

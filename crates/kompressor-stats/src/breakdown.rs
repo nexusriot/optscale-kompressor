@@ -560,27 +560,29 @@ fn share(part: i64, whole: i64) -> f64 {
 }
 
 /// Claude Opus and Sonnet 5.5 and 5.6, which read at a twentieth of input.
-pub(crate) fn reads_at_a_twentieth(model: &str) -> bool {
-    [
-        "claude-opus-5-5",
-        "claude-opus-5-6",
-        "claude-sonnet-5-5",
-        "claude-sonnet-5-6",
-    ]
-    .iter()
-    .any(|id| model.starts_with(id))
-}
+/// This list and the next are held to `fixtures/anthropic-prices.json`, the
+/// table the scripts price from, by a test in `breakdown_tests.rs`.
+const READS_AT_A_TWENTIETH: [&str; 4] = [
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+];
 
 /// Claude Fable and Mythos 5.1 and 5.2, which read at a fortieth of input.
+const READS_AT_A_FORTIETH: [&str; 4] = [
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+];
+
+pub(crate) fn reads_at_a_twentieth(model: &str) -> bool {
+    READS_AT_A_TWENTIETH.iter().any(|id| model.starts_with(id))
+}
+
 pub(crate) fn reads_at_a_fortieth(model: &str) -> bool {
-    [
-        "claude-fable-5-1",
-        "claude-fable-5-2",
-        "claude-mythos-5-1",
-        "claude-mythos-5-2",
-    ]
-    .iter()
-    .any(|id| model.starts_with(id))
+    READS_AT_A_FORTIETH.iter().any(|id| model.starts_with(id))
 }
 
 #[cfg(test)]

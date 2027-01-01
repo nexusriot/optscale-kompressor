@@ -61,6 +61,10 @@ pub struct Guards {
     client_invalid: AtomicU64,
     /// Trips under `enforce`, which sent the client's original.
     enforced: AtomicU64,
+    /// `proxy.guard_thinking_prefix`: requests that put something else in
+    /// front of a bound thinking block, and rewrites `enforce` kept from it.
+    thinking_prefix: AtomicU64,
+    thinking_prefix_withheld: AtomicU64,
 }
 
 impl Guards {
@@ -88,6 +92,39 @@ impl Guards {
         );
     }
 
+    /// Count a thinking block sent behind something else than it was signed
+    /// behind. See [`crate::thinkingprefix`]: unlike the guards here it never
+    /// replaces the body, so it is counted apart from them.
+    pub(crate) fn thinking_prefix(&self, cause: &'static str) {
+        self.thinking_prefix.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            guard = "thinking_prefix",
+            cause,
+            "this proxy changed what a thinking block is bound to; the provider may refuse \
+             the request or drop the block"
+        );
+    }
+
+    /// Count a rewrite of sent history that was not made, to keep a thinking
+    /// block valid.
+    pub(crate) fn thinking_prefix_withheld(&self, what: &'static str) {
+        self.thinking_prefix_withheld
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            guard = "thinking_prefix",
+            what,
+            "left sent history as it is: a thinking block is bound to it"
+        );
+    }
+
+    /// Trips of `proxy.guard_thinking_prefix`, and what `enforce` withheld.
+    pub fn thinking_prefix_counts(&self) -> (u64, u64) {
+        (
+            self.thinking_prefix.load(Ordering::Relaxed),
+            self.thinking_prefix_withheld.load(Ordering::Relaxed),
+        )
+    }
+
     /// Count a client body that already had a fault, which does not trip.
     pub fn client_invalid(&self, reason: &str) {
         self.client_invalid.fetch_add(1, Ordering::Relaxed);
@@ -107,6 +144,14 @@ impl Guards {
                 self.client_invalid.load(Ordering::Relaxed),
             ),
             ("enforced", self.enforced.load(Ordering::Relaxed)),
+            (
+                "thinking_prefix",
+                self.thinking_prefix.load(Ordering::Relaxed),
+            ),
+            (
+                "thinking_prefix_withheld",
+                self.thinking_prefix_withheld.load(Ordering::Relaxed),
+            ),
         ])
     }
 

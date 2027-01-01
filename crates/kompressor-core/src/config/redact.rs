@@ -31,6 +31,9 @@ impl Config {
         for key in &mut copy.auth.keys {
             key.key = "<redacted>".to_string();
         }
+        if !copy.hooks.forward.key.is_empty() {
+            copy.hooks.forward.key = "<redacted>".to_string();
+        }
         if !copy.maintenance.s3.secret_access_key.is_empty() {
             copy.maintenance.s3.secret_access_key = "<redacted>".to_string();
         }

@@ -168,6 +168,9 @@ pub struct RefCollector {
     max_ref_bytes: usize,
     pairs: Vec<(RefId, String)>,
     seen: HashSet<RefId>,
+    /// Fragments an earlier run stashed for messages this one took from it,
+    /// with the text of those that came up again. See [`RefCollector::carry`].
+    carried: HashMap<RefId, Option<String>>,
     /// The kind of payload being compressed, as the route that is running
     /// reported it. Stamped on each fragment `stash` retains.
     kind: Kind,
@@ -235,6 +238,7 @@ impl RefCollector {
             max_ref_bytes,
             pairs: Vec::new(),
             seen: HashSet::new(),
+            carried: HashMap::new(),
             kind: Kind::Text,
             kinds: HashMap::new(),
             stashed: Vec::new(),
@@ -253,6 +257,7 @@ impl RefCollector {
             max_ref_bytes: 0,
             pairs: Vec::new(),
             seen: HashSet::new(),
+            carried: HashMap::new(),
             kind: Kind::Text,
             kinds: HashMap::new(),
             stashed: Vec::new(),
@@ -308,12 +313,20 @@ impl RefCollector {
             return None;
         }
         let id = ref_for(fragment);
-        if self.seen.insert(id) {
+        if let Some(text) = self.carried.get_mut(&id) {
+            text.get_or_insert_with(|| fragment.to_owned());
+        } else if self.seen.insert(id) {
             self.pairs.push((id, fragment.to_owned()));
             self.kinds.insert(id, self.kind);
         }
         self.stashed.push(id);
         Some(id)
+    }
+
+    /// Take a fragment as already retained, for a message this run does not go
+    /// through again: stashing it answers its handle and holds no second copy.
+    pub(crate) fn carry(&mut self, id: RefId) {
+        self.carried.insert(id, None);
     }
 
     /// A position to roll back to.
@@ -349,6 +362,11 @@ impl RefCollector {
     /// with it.
     pub fn absorb_oversized_refusals(&mut self, other: &RefCollector) {
         self.oversized_refusals += other.oversized_refusals;
+    }
+
+    /// Count refusals an earlier run met, for a message taken from it.
+    pub(crate) fn note_refusals(&mut self, refused: usize) {
+        self.oversized_refusals += refused;
     }
 
     /// Payloads `min_elision_saving_chars` has shipped whole so far.
@@ -442,6 +460,7 @@ impl RefCollector {
             max_ref_bytes: self.max_ref_bytes,
             pairs: Vec::new(),
             seen: HashSet::new(),
+            carried: HashMap::new(),
             kind: self.kind,
             kinds: HashMap::new(),
             stashed: Vec::new(),
@@ -494,6 +513,7 @@ impl RefCollector {
             .iter()
             .find(|(other, _)| *other == id)
             .map(|(_, fragment)| fragment.as_str())
+            .or_else(|| self.carried.get(&id)?.as_deref())
     }
 
     /// Record what kind of payload the fragments stashed from here on come

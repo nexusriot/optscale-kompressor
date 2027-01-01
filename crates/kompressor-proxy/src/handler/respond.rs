@@ -80,6 +80,7 @@ pub(super) async fn buffered_response(
             .and_then(|body| body.get("stop_reason")?.as_str().map(str::to_string));
     }
     recorder.round_usage = relayed.round_usage;
+    recorder.answer = relayed.answer;
     recorder.finish(
         Some(relayed.status.as_u16()),
         relayed.rounds,
@@ -172,6 +173,7 @@ pub(super) async fn stream_response(
         recorder.stop_reason = outcome.stop_reason.clone();
         recorder.exchange = outcome.exchange.take();
         recorder.round_usage = std::mem::take(&mut outcome.round_usage);
+        recorder.answer = std::mem::take(&mut outcome.answer);
         // A stream the client walked out on still gets a row, and the row says
         // so. Without the note it is a healthy 200 carrying usage for tokens
         // that reached nobody, which is worse than no row at all: it is a row

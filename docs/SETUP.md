@@ -71,6 +71,7 @@ machine that was set up on purpose:
 | `proxy.providers.anthropic.retrieve_tool` | `always` |
 | `proxy.providers.anthropic.frozen_prefix` | `first_seen` — the one that turns compression on for Claude Code |
 | `proxy.providers.anthropic.cache_ttl` | `adaptive` |
+| `proxy.providers.anthropic.retrieve_replay` | `true` |
 | `proxy.providers.anthropic.cache_keep_warm` | `true` |
 | `proxy.providers.anthropic.engine.enable_code_aware` | `true` |
 | `proxy.providers.anthropic.engine.min_elision_saving_chars` | 4000 |

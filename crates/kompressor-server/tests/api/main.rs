@@ -6,6 +6,7 @@
 mod auth;
 mod compress;
 mod dashboards;
+mod ingest;
 mod maintenance_backup;
 mod maintenance_database;
 mod maintenance_s3;

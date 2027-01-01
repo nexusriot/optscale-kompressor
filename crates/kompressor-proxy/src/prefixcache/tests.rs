@@ -1010,3 +1010,25 @@ fn a_compressed_turn_is_remembered_for_the_rest_of_the_conversation() {
     assert!(tracker.was_compressed(1));
     assert!(!tracker.was_compressed(2));
 }
+
+/// `fixtures/anthropic-prices.json` is the table the scripts and the cache
+/// simulator price from. `CachePrices` must agree with every row, and every
+/// model it names must have one, so neither side can gain a model the other
+/// does not know.
+#[test]
+fn every_price_agrees_with_the_shared_table() {
+    use super::pricing::{READS_AT_A_FORTIETH, READS_AT_A_TWENTIETH};
+    let table: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../fixtures/anthropic-prices.json")).unwrap();
+    let models = table["models"].as_object().unwrap();
+    let ppm = |multiple: &serde_json::Value| (multiple.as_f64().unwrap() * 1e6).round() as u32;
+    for (model, row) in models {
+        let at = |long| CachePrices::for_model(ApiFamily::AnthropicMessages, Some(model), long);
+        assert_eq!(at(false).read_ppm, ppm(&row["read"]), "{model}: read");
+        assert_eq!(at(false).write_ppm, ppm(&table["write_5m"]), "{model}");
+        assert_eq!(at(true).write_ppm, ppm(&table["write_1h"]), "{model}");
+    }
+    for model in READS_AT_A_TWENTIETH.iter().chain(&READS_AT_A_FORTIETH) {
+        assert!(models.contains_key(*model), "{model} is not in the table");
+    }
+}

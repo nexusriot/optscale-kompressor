@@ -7,6 +7,7 @@ use kompressor_engine::refs::RefId;
 
 use super::gate::GATE_PINS_PER_CONVERSATION;
 use super::identity::{IDENTITY_DEPTH, Identities, Identity, fingerprint};
+use super::leftwhole::LEFT_WHOLE_PER_CONVERSATION;
 use super::retrieved::{
     DEMAND_WINDOW, Fetched, RETRIEVED_CONVERSATIONS, RETRIEVED_PER_CONVERSATION,
 };
@@ -33,6 +34,10 @@ pub(crate) struct TrackerRecord {
     /// message against the prompt as it is now, and a message whose decision
     /// flips changes bytes the provider has cached.
     gate_pins: Vec<GatePinsRecord>,
+    /// Messages to go on leaving whole. Defaulted so a file written before the
+    /// field existed still loads.
+    #[serde(default)]
+    left_whole: Vec<LeftWholeRecord>,
     /// `[conversation, prompt tokens]`: what the gate prices a new message's
     /// fetch against until the conversation's next response is filed.
     prompts: Vec<[u64; 2]>,
@@ -44,6 +49,14 @@ struct GatePinsRecord {
     age_ms: u64,
     /// `(read key, pin)`, read keys being hashes of the message, not its text.
     pins: Vec<(u64, GatePin)>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct LeftWholeRecord {
+    conversation: u64,
+    age_ms: u64,
+    /// Read keys, as in [`GatePinsRecord`].
+    messages: Vec<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -252,8 +265,39 @@ impl PrefixTracker {
             retrieved,
             turns,
             gate_pins,
+            left_whole: self.left_whole_record(clock),
             prompts,
         }
+    }
+
+    fn left_whole_record(&self, clock: &crate::persist::Clock) -> Vec<LeftWholeRecord> {
+        let Ok(map) = self.left_whole.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .map(|(&conversation, (at, held))| LeftWholeRecord {
+                conversation,
+                age_ms: clock.age(*at),
+                messages: held.iter().copied().collect(),
+            })
+            .collect()
+    }
+
+    fn restore_left_whole(&self, records: Vec<LeftWholeRecord>, clock: &crate::persist::Clock) {
+        let Ok(mut map) = self.left_whole.lock() else {
+            return;
+        };
+        *map = newest(records, RETRIEVED_CONVERSATIONS, |left| left.age_ms)
+            .into_iter()
+            .map(|left| {
+                let held = left
+                    .messages
+                    .into_iter()
+                    .take(LEFT_WHOLE_PER_CONVERSATION)
+                    .collect();
+                (left.conversation, (clock.at(left.age_ms), held))
+            })
+            .collect();
     }
 
     /// Replace what this tracker holds with `record`, each table cut to its
@@ -386,6 +430,7 @@ impl PrefixTracker {
             })
             .collect();
         }
+        self.restore_left_whole(record.left_whole, clock);
         if let Ok(mut prompts) = self.prompts.lock() {
             *prompts = record
                 .prompts

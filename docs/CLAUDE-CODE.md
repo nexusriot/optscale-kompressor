@@ -82,6 +82,7 @@ mode = "recoverable"
 frozen_prefix = "first_seen"   # required: without it nothing is compressed
 retrieve_tool = "always"
 cache_ttl = "adaptive"
+retrieve_replay = true
 
 [proxy.providers.anthropic.engine]
 enable_code_aware = false
@@ -94,6 +95,7 @@ min_elision_saving_chars = 4000
 | `engine.mode = "recoverable"` | Elided text leaves a `ref:k_…` handle the model can fetch back with the retrieve tool. |
 | `retrieve_tool = "always"` | Offers the retrieve tool on every request; adding it mid-conversation would change the tool list and throw away Anthropic's cached prefix. |
 | `cache_ttl = "adaptive"` | One-hour cache entries once a conversation has paused past five minutes. |
+| `retrieve_replay = true` | Puts a fetch the proxy answered back into later turns. Without it the round vanishes from the history, and models that check what precedes a thinking block (Opus 5.6 does) refuse the next turn with a 400. |
 | `engine.enable_code_aware = false` | Function bodies were fetched back often enough to cost more than they saved. |
 | `engine.min_elision_saving_chars = 4000` | A tool result that would save less than this ships whole: it is worth less than the fetch it invites. |
 

@@ -1,6 +1,6 @@
 //! Turning what the client sent into what goes upstream.
 
-use super::prefix::{cold_turn, observe_prefix, prefix_identity};
+use super::prefix::{cold_turn, history_is_bound, observe_prefix, prefix_identity};
 use super::rewrite::{Request, rewrite};
 use super::tools::{compact_tool_schemas, defer_tool_schemas, pin_tool_order, shape_output};
 use super::{Identified, Prepared};
@@ -246,6 +246,9 @@ pub(super) async fn prepare(
             conversation: fingerprint,
             long_ttl,
             cold,
+            history_is_bound: identified
+                .as_ref()
+                .is_some_and(|found| history_is_bound(state, found)),
             retrieve_allowed,
         },
         body,
@@ -292,7 +295,10 @@ pub(super) async fn prepare(
         prepared.opening = Some(identified.opening);
         // The control still measures its prefix and honors cache settings,
         // but must never inject hidden exchanges, instructions or tools.
-        if !mode.is_off() && method == Method::POST && super::ingress::is_json(request_headers) {
+        let rewriting =
+            !mode.is_off() && method == Method::POST && super::ingress::is_json(request_headers);
+        prepared.starts = rewriting && identified.idle.is_none();
+        if rewriting {
             splice_replay(identified, &mut prepared);
             compact_tool_schemas(state, identified, &mut prepared);
             defer_tool_schemas(state, identified, provider, origin, &mut prepared);
@@ -308,6 +314,7 @@ pub(super) async fn prepare(
             sent_headers.as_ref(),
             &original,
             identified,
+            rewriting,
             &mut prepared,
         );
     }

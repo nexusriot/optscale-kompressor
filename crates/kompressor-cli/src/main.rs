@@ -20,6 +20,7 @@ mod doctor;
 mod error;
 mod explain;
 mod fdlimit;
+mod forward;
 mod highlight;
 mod hook;
 mod input;
@@ -80,39 +81,7 @@ fn run(cli: Cli) -> CliResult {
             grep: args.grep,
             json: args.json,
         }),
-        Command::Stats(args) => {
-            let json = args.format == "json";
-            stats::stats(stats::StatsArgs {
-                report: match args.report {
-                    StatsReport::Summary => stats::Report::Summary,
-                    StatsReport::Histogram { bucket } => stats::Report::Histogram { bucket },
-                    StatsReport::ByType => stats::Report::ByType,
-                    StatsReport::ByTool => stats::Report::ByTool,
-                    StatsReport::ByProvider => stats::Report::ByProvider,
-                    StatsReport::Retrievals => stats::Report::Retrievals,
-                    StatsReport::Request { id } => stats::Report::Request { id },
-                    StatsReport::Store => stats::Report::Store,
-                    StatsReport::Cache => stats::Report::Cache,
-                    StatsReport::Skips => stats::Report::Skips,
-                    StatsReport::Conversations { limit, sort } => stats::Report::Conversations {
-                        limit,
-                        order: match sort.as_str() {
-                            "turns" => kompressor_stats::breakdown::ConversationOrder::Turns,
-                            "saved" => kompressor_stats::breakdown::ConversationOrder::Saved,
-                            "recent" => kompressor_stats::breakdown::ConversationOrder::Recent,
-                            _ => kompressor_stats::breakdown::ConversationOrder::Cost,
-                        },
-                    },
-                    StatsReport::Report { bucket } => stats::Report::Html { bucket },
-                },
-                stats_path: args.stats_path,
-                config: args.config,
-                tenant: args.tenant,
-                from: args.from,
-                to: args.to,
-                json,
-            })
-        }
+        Command::Stats(args) => run_stats(args),
         Command::Bench(args) => run_bench(args),
         Command::Hook(command) => run_hook(command),
         Command::Doctor(args) => doctor::run(args.config.as_deref(), args.json),
@@ -273,6 +242,53 @@ fn run_bench(args: BenchCmd) -> CliResult {
     }
 }
 
+/// `kompressor stats`: one arm per report.
+fn run_stats(args: args::StatsCmd) -> CliResult {
+    let json = args.format == "json";
+    if let StatsReport::Forward {
+        dry_run,
+        from_start,
+    } = args.report
+    {
+        return forward::run(forward::ForwardArgs {
+            config: args.config,
+            stats_path: args.stats_path,
+            dry_run,
+            from_start,
+        });
+    }
+    stats::stats(stats::StatsArgs {
+        report: match args.report {
+            StatsReport::Summary => stats::Report::Summary,
+            StatsReport::Histogram { bucket } => stats::Report::Histogram { bucket },
+            StatsReport::ByType => stats::Report::ByType,
+            StatsReport::ByTool | StatsReport::Forward { .. } => stats::Report::ByTool,
+            StatsReport::ByProvider => stats::Report::ByProvider,
+            StatsReport::Retrievals => stats::Report::Retrievals,
+            StatsReport::Request { id } => stats::Report::Request { id },
+            StatsReport::Store => stats::Report::Store,
+            StatsReport::Cache => stats::Report::Cache,
+            StatsReport::Skips => stats::Report::Skips,
+            StatsReport::Conversations { limit, sort } => stats::Report::Conversations {
+                limit,
+                order: match sort.as_str() {
+                    "turns" => kompressor_stats::breakdown::ConversationOrder::Turns,
+                    "saved" => kompressor_stats::breakdown::ConversationOrder::Saved,
+                    "recent" => kompressor_stats::breakdown::ConversationOrder::Recent,
+                    _ => kompressor_stats::breakdown::ConversationOrder::Cost,
+                },
+            },
+            StatsReport::Report { bucket } => stats::Report::Html { bucket },
+        },
+        stats_path: args.stats_path,
+        config: args.config,
+        tenant: args.tenant,
+        from: args.from,
+        to: args.to,
+        json,
+    })
+}
+
 /// `kompressor hook`: one arm per action, no logic of its own.
 fn run_hook(command: HookCmd) -> CliResult {
     match command {
@@ -296,6 +312,7 @@ fn run_hook(command: HookCmd) -> CliResult {
             shadow: args.shadow,
             force: args.force,
             allow_list: args.allow_list,
+            forward: args.forward,
             config: args.config,
         }),
         HookCmd::Uninstall {

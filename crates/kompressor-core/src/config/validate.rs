@@ -32,6 +32,7 @@ impl Config {
                     .into(),
             ));
         }
+        self.validate_forwarding()?;
         if self.refs.purge_interval.is_zero() {
             return Err(ConfigError::Invalid(
                 "refs.purge_interval must be greater than zero".into(),
@@ -211,6 +212,32 @@ impl Config {
 
     /// The settings for what leaves the machine: the S3 copy of a backup, and
     /// the SOCKS5 proxy everything outbound goes through.
+    /// Both ends of `hooks.forward`: the sender's, and `stats.ingest`.
+    fn validate_forwarding(&self) -> Result<(), ConfigError> {
+        if let Some(problem) = self.hooks.forward.problem() {
+            return Err(ConfigError::Invalid(problem));
+        }
+        if self.stats.ingest.enabled {
+            // One document may carry this many.
+            if self.stats.ingest.max_rows_per_day < 1500 {
+                return Err(ConfigError::Invalid(
+                    "stats.ingest.max_rows_per_day must be at least 1500".into(),
+                ));
+            }
+            if self.auth.mode == AuthMode::None
+                && let Some(open) = [&self.server.listen, &self.server.stats_listen]
+                    .into_iter()
+                    .find(|listen| !listen.is_empty() && !listens_on_loopback(listen))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "stats.ingest.enabled lets anybody who can reach {open} write statistics: \
+                     listen on loopback, or set auth.mode"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_egress(&self) -> Result<(), ConfigError> {
         if self.maintenance.s3.enabled
             && let Some(problem) = self.maintenance.s3.problem()
@@ -225,16 +252,31 @@ impl Config {
     }
 }
 
-fn validate_upstream_url(value: &str, name: &str, allow_insecure: bool) -> Result<(), ConfigError> {
-    let url = url::Url::parse(value).map_err(|error| {
-        ConfigError::Invalid(format!("upstream {name:?} has invalid base_url: {error}"))
-    })?;
-    let loopback = match url.host() {
+/// Whether a `host:port` to listen on is reachable from this machine only.
+fn listens_on_loopback(listen: &str) -> bool {
+    match listen.parse::<std::net::SocketAddr>() {
+        Ok(address) => address.ip().is_loopback(),
+        Err(_) => listen
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host == "localhost"),
+    }
+}
+
+/// Whether `url` names this machine.
+pub(super) fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
-    };
+    }
+}
+
+fn validate_upstream_url(value: &str, name: &str, allow_insecure: bool) -> Result<(), ConfigError> {
+    let url = url::Url::parse(value).map_err(|error| {
+        ConfigError::Invalid(format!("upstream {name:?} has invalid base_url: {error}"))
+    })?;
+    let loopback = is_loopback(&url);
     match url.scheme() {
         "https" => Ok(()),
         "http" if allow_insecure || loopback => Ok(()),

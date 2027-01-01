@@ -46,8 +46,10 @@ use kompressor_wire::ApiFamily;
 
 use self::hash::clamp;
 
-pub(crate) use hash::message_hash;
-pub(crate) use segments::{Hashes, Segments, beta_fingerprint, tool_name};
+pub(crate) use hash::{message_hash, size_of};
+pub(crate) use segments::{
+    Hashes, Segments, beta_fingerprint, is_billing_block, is_deferred, tool_name,
+};
 
 /// Conversations remembered, the same bound the prefix tracker keeps.
 const REMEMBER: usize = 4096;
@@ -69,6 +71,10 @@ struct Entry {
     /// The request's arrival ticket, so a correction is applied only to the
     /// entry that request left.
     ticket: u64,
+    /// The request went out as the client sent it, some step having failed.
+    gave_up: bool,
+    /// Its answer was given behind retrieve rounds that will not be sent again.
+    hid_rounds: bool,
 }
 
 /// The previous request of each conversation, for the next one to be compared
@@ -90,6 +96,14 @@ pub(crate) struct Compared {
     pub(crate) history_out_at: Option<u32>,
     /// Whether the previous request asked for one-hour entries.
     pub(crate) previous_one_hour: Option<bool>,
+    /// This is the first request seen of the conversation.
+    pub(crate) first: bool,
+    /// The previous request went out as it arrived, some step having failed.
+    pub(crate) previous_gave_up: bool,
+    /// Set when the previous request's answer was given behind retrieve rounds
+    /// this one does not carry: how many messages that request sent, which is
+    /// where its answer stands in this one.
+    pub(crate) hidden_behind: Option<usize>,
 }
 
 /// The first message of `before` that `now` no longer carries unchanged.
@@ -181,14 +195,22 @@ impl DriftTracker {
                 history_in_at,
                 history_out_at: history_is_ours.then_some(history_out_at).flatten(),
                 previous_one_hour: Some(previous.one_hour),
+                first: false,
+                previous_gave_up: previous.gave_up,
+                hidden_behind: previous
+                    .hid_rounds
+                    .then_some(previous.outgoing.messages_count),
             };
-        } else if entries.len() >= REMEMBER
-            && let Some(oldest) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.at)
-                .map(|(key, _)| *key)
-        {
-            entries.remove(&oldest);
+        } else {
+            result.first = true;
+            if entries.len() >= REMEMBER
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.at)
+                    .map(|(key, _)| *key)
+            {
+                entries.remove(&oldest);
+            }
         }
         entries.insert(
             conversation,
@@ -199,9 +221,34 @@ impl DriftTracker {
                 one_hour: outgoing.one_hour,
                 incoming_one_hour: incoming.one_hour,
                 ticket,
+                gave_up: false,
+                hid_rounds: false,
             },
         );
         result
+    }
+
+    /// Note something about the request holding `ticket`, unless a later one
+    /// of the conversation has been observed since.
+    fn amend(&self, conversation: u64, ticket: u64, note: impl FnOnce(&mut Entry)) {
+        if let Ok(mut entries) = self.entries.lock()
+            && let Some(entry) = entries.get_mut(&conversation)
+            && entry.ticket == ticket
+        {
+            note(entry);
+        }
+    }
+
+    /// The request holding `ticket` goes out as it arrived because a step of
+    /// the rewrite failed, not because there was nothing to rewrite.
+    pub(crate) fn gave_up(&self, conversation: u64, ticket: u64) {
+        self.amend(conversation, ticket, |entry| entry.gave_up = true);
+    }
+
+    /// The request holding `ticket` was answered behind retrieve rounds that
+    /// the next request will not carry.
+    pub(crate) fn hid_rounds(&self, conversation: u64, ticket: u64) {
+        self.amend(conversation, ticket, |entry| entry.hid_rounds = true);
     }
 
     /// The request holding `ticket` went upstream as the client sent it after
@@ -209,13 +256,11 @@ impl DriftTracker {
     /// sent is what was received. Nothing changes if a later request of the
     /// conversation has been observed since.
     pub(crate) fn sent_as_received(&self, conversation: u64, ticket: u64) {
-        if let Ok(mut entries) = self.entries.lock()
-            && let Some(entry) = entries.get_mut(&conversation)
-            && entry.ticket == ticket
-        {
+        self.amend(conversation, ticket, |entry| {
             entry.outgoing = entry.incoming.clone();
             entry.one_hour = entry.incoming_one_hour;
-        }
+            entry.gave_up = true;
+        });
     }
 
     /// Whether a volatile scan of `incoming` would be reported: there is no
@@ -348,6 +393,7 @@ pub(crate) fn observation(
         stale_read_bytes: 0,
         superseded_read_bytes: 0,
         quiet_read_bytes: 0,
+        ..PrefixObservation::default()
     }
 }
 

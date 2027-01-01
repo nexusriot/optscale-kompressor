@@ -47,18 +47,54 @@ pub(super) fn mark_enabled(state: &ServerState, report: &mut AdvisorReport) {
     }
 }
 
+/// What the page needs to know about Cursor before it asks for any data:
+/// whether to offer the tab, and what to say when it is empty.
+pub(super) async fn cursor_settings(state: &Arc<ServerState>) -> serde_json::Value {
+    let ingest = state.core.config().stats.ingest.enabled;
+    // Without statistics, or with none yet, there is nothing to offer.
+    let recorded = state
+        .with_stats(|reader| reader.has_hook_rows())
+        .await
+        .unwrap_or(false);
+    serde_json::json!({ "tab": ingest || recorded, "ingest": ingest })
+}
+
+/// A source id, as the page's own list of them spells it.
+pub(super) fn source(asked: Option<&str>) -> Result<Option<String>, ApiError> {
+    match asked.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(id) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(Some(id.to_ascii_lowercase()))
+        }
+        Some(_) => Err(ApiError::Invalid("source must be 16 hex digits".into())),
+    }
+}
+
+/// Whose rows, from when, and from which sender.
+pub(super) struct CursorAsked {
+    pub(super) tenant: String,
+    pub(super) from_ms: i64,
+    pub(super) to_ms: i64,
+    pub(super) source: Option<String>,
+}
+
 /// `/cursor`: hook-mode results per agent tool (docs/CURSOR.md).
 pub(super) async fn cursor(
     state: &Arc<ServerState>,
-    tenant: String,
-    from_ms: i64,
-    to_ms: i64,
+    asked: CursorAsked,
     format: Format,
     now: i64,
     window: String,
 ) -> Result<Response, ApiError> {
     let report: kompressor_stats::CursorReport = state
-        .with_stats(move |r| r.cursor(&tenant, from_ms, to_ms))
+        .with_stats(move |r| {
+            r.cursor(
+                &asked.tenant,
+                asked.from_ms,
+                asked.to_ms,
+                asked.source.as_deref(),
+            )
+        })
         .await?;
     Ok(answer(format, View::Cursor, now, window, report))
 }

@@ -117,3 +117,43 @@ fn no_ping_is_sent_past_what_is_counted() {
     assert!(returns.worth_sending(WaitKind::Tool, last, 100, OPUS));
     assert!(!returns.worth_sending(WaitKind::Tool, last + 1, 100, OPUS));
 }
+
+/// `scripts/harbor/keepwarm-replay.py` carries a port of this rule, so that a
+/// replay prices what the service does. Both are held to the same vectors: a
+/// change here that is not made there fails that script's tests, and the
+/// reverse fails this one.
+#[test]
+fn the_rule_agrees_with_the_vectors_its_port_is_held_to() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/keepwarm-returns-vectors.json"
+    ))
+    .unwrap();
+    let kind = |name: &serde_json::Value| match name.as_str() {
+        Some("tool") => WaitKind::Tool,
+        Some("background") => WaitKind::Background,
+        other => panic!("unknown kind {other:?}"),
+    };
+    let whole = |value: &serde_json::Value| u32::try_from(value.as_u64().unwrap()).unwrap();
+    for case in cases.as_array().unwrap() {
+        let mut returns = Returns::default();
+        for record in case["records"].as_array().unwrap() {
+            returns.record(
+                kind(&record[0]),
+                Duration::from_secs_f64(record[1].as_f64().unwrap()),
+                record[2].as_f64().map(Duration::from_secs_f64),
+            );
+        }
+        for ask in case["asks"].as_array().unwrap() {
+            let odds = Odds {
+                read_ppm: whole(&ask[3]),
+                write_ppm: whole(&ask[4]),
+            };
+            assert_eq!(
+                returns.worth_sending(kind(&ask[0]), whole(&ask[1]), whole(&ask[2]), odds),
+                ask[5].as_bool().unwrap(),
+                "{}: {ask}",
+                case["name"]
+            );
+        }
+    }
+}

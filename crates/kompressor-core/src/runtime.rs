@@ -59,6 +59,12 @@ pub struct Held {
     /// Keep-warm pings an upstream refused for asking zero tokens, since
     /// start. Each went again for one.
     pub zero_refusals: u64,
+    /// Waits long enough for a keep-warm ping that the learned stop goes by,
+    /// those of earlier processes included where `proxy.state_path` keeps them.
+    pub counted_waits: u64,
+    /// How long ago the counting of them began, in seconds, less the
+    /// half-lives already taken off.
+    pub counted_for_s: u64,
     /// Conversations holding a record of what a lapsed cache let be rewritten.
     pub recompacted: usize,
     /// Whether a lapse may still be predicted, or three wrong predictions in
@@ -71,6 +77,28 @@ pub struct Held {
     pub guard_trips: u64,
     /// Of those, the ones under `enforce` that sent the client's original.
     pub guard_enforced: u64,
+    /// Requests that put something else in front of a thinking block than it
+    /// was signed behind (`proxy.guard_thinking_prefix`), since start.
+    pub thinking_prefix_trips: u64,
+    /// Rewrites of sent history that guard withheld under `enforce`.
+    pub thinking_prefix_withheld: u64,
+    /// First requests of a conversation held while another wrote the same
+    /// opening (`proxy.sibling_gate`), since start; those of them that waited
+    /// all the time allowed; and the milliseconds waited in all.
+    pub sibling_held: u64,
+    pub sibling_timeouts: u64,
+    pub sibling_wait_ms: u64,
+    /// `proxy.message_memo`: the conversations held and their bytes, the
+    /// messages taken from it out of those that went through, and the requests
+    /// out of time that sent what was remembered.
+    pub memo_conversations: usize,
+    pub memo_bytes: usize,
+    pub memo_taken: u64,
+    pub memo_compressed: u64,
+    pub memo_rescued: u64,
+    /// Turns compressed again in full to compare, and those that differed.
+    pub memo_checked: u64,
+    pub memo_different: u64,
     /// Requests that went out uncompressed after an earlier turn of their
     /// conversation went out compressed, since start.
     pub failopen_after_compressed: u64,

@@ -121,8 +121,8 @@ def check_schema() -> None:
             out.append(match.group(1))
         return out
 
-    def ladder(path: Path) -> list[str]:
-        """The migration consts, in order, read from MIGRATIONS itself.
+    def ladder(path: Path) -> list[tuple[Path, str]]:
+        """The migration consts and their files, in order, from MIGRATIONS.
 
         Derived rather than listed, because a hardcoded list is the same bug
         this check exists to catch: it read ["V1", "V2"] while the ladder had
@@ -135,14 +135,28 @@ def check_schema() -> None:
         if not match:
             fail("schema", "schema.rs no longer defines MIGRATIONS")
             return []
-        pairs = re.findall(r"\(\s*(\d+)\s*,\s*(V\d+)\s*\)", match.group(1))
-        versions = [int(n) for n, _ in pairs]
+        # A step may live with the module that owns its tables, and is then
+        # named by path. One this cannot place has to fail: skipped, it is a
+        # version nobody checks.
+        steps = re.findall(r"\(\s*(\d+)\s*,\s*([^)]*?)\s*\)", match.group(1))
+        versions = [int(n) for n, _ in steps]
         if versions != list(range(1, len(versions) + 1)):
             fail("schema", f"the migration ladder is not 1..n in order: {versions}")
-        return [name for _, name in pairs]
+        placed = []
+        for _, spelled in steps:
+            name = spelled.rsplit("::", 1)[-1]
+            homes = [path] if name == spelled else [
+                f for f in sorted(path.parent.rglob("*.rs"))
+                if re.search(rf"const {name}: &str = ", f.read_text())
+            ]
+            if len(homes) != 1:
+                fail("schema", f"cannot find the one definition of {spelled}")
+                continue
+            placed.append((homes[0], name))
+        return placed
 
     schema_rs = ROOT / "crates/kompressor-stats/src/schema.rs"
-    code = consts(schema_rs, ladder(schema_rs)) + consts(
+    code = [sql for home, name in ladder(schema_rs) for sql in consts(home, [name])] + consts(
         ROOT / "crates/kompressor-store/src/sqlite/mod.rs", ["SCHEMA_V1"]
     )
     documented = re.findall(r"```sql\n(.*?)```", (ROOT / "docs/DESIGN.md").read_text(), re.S)

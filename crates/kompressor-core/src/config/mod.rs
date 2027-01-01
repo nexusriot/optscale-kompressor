@@ -31,18 +31,21 @@ use kompressor_engine::EngineOptions;
 use serde::{Deserialize, Serialize};
 
 pub use env::{EnvEffect, EnvOverride};
-pub use hooks::{CursorHooksConfig, CursorMcpHooksConfig, CursorShellHooksConfig, HooksConfig};
+pub use hooks::{
+    CursorHooksConfig, CursorMcpHooksConfig, CursorShellHooksConfig, ForwardConfig,
+    ForwardToolNames, HooksConfig,
+};
 pub use load::{merge_toml, overlay_dir, overlay_files};
 pub use maintenance::{MaintenanceConfig, S3Config};
 pub use mcp::{McpConfig, McpServerConfig};
 pub use policy::{
     CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, GuardMode, InterceptConfig, PromptCacheKey,
-    PromptCacheRetention, RetrieveExecution, RetrieveTool, ToolsOrder,
+    PromptCacheRetention, RetrieveExecution, RetrieveTool, SiblingGate, ToolsOrder,
 };
 pub use providers::{PROVIDERS, ProviderOverrides};
 pub use proxy::{DEFAULT_OUTPUT_SHAPING_TEXT, DEFAULT_TOOLS_DEFER_KEEP, ProxyConfig};
 pub use server::{ApiKey, AuthConfig, AuthMode, LogConfig, ServerConfig};
-pub use storage::{RefsBackend, RefsConfig, RetrieveConfig, StatsFileConfig};
+pub use storage::{RefsBackend, RefsConfig, RetrieveConfig, StatsFileConfig, StatsIngestConfig};
 pub use upstream::{AwsSigV4, SubscriptionUpstream, Upstream};
 
 pub use crate::network::NetworkConfig;

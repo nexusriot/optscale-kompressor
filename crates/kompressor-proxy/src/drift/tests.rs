@@ -731,3 +731,45 @@ fn the_table_stays_bounded() {
     }
     assert_eq!(tracker.tracked(), REMEMBER);
 }
+
+/// Claude Code opens its system prompt with a billing line that differs on
+/// nearly every request and that the cache reads past. It is not drift; an
+/// edit to the instructions behind it is.
+#[test]
+fn the_billing_line_is_not_a_changed_system_prompt() {
+    let with = |billing: &str, rules: &str| {
+        let mut body = turn(json!([{"role": "user", "content": "hello"}]));
+        body["system"] = json!([
+            {"type": "text", "text": billing},
+            {"type": "text", "text": rules}
+        ]);
+        body
+    };
+    let one = with(
+        "x-anthropic-billing-header: cc_version=2.1.316.777;",
+        "Be brief.",
+    );
+    let tracker = DriftTracker::default();
+    observe(&tracker, &one, &one);
+
+    let next = with(
+        "x-anthropic-billing-header: cc_version=2.1.316.4e7;",
+        "Be brief.",
+    );
+    let seen = observe(&tracker, &next, &next);
+    assert!(seen.compared);
+    assert_eq!((seen.drift_in, seen.drift_out), (0, 0));
+
+    let edited = with(
+        "x-anthropic-billing-header: cc_version=2.1.316.4e7;",
+        "Be long.",
+    );
+    let seen = observe(&tracker, &edited, &edited);
+    assert_eq!(seen.drift_in, DRIFT_SYSTEM);
+
+    // Only as the first block, and only in the client's own words.
+    let plain = with("You are an agent.", "x-anthropic-billing-header: a");
+    let moved = with("You are an agent.", "x-anthropic-billing-header: b");
+    observe(&tracker, &plain, &plain);
+    assert_eq!(observe(&tracker, &moved, &moved).drift_in, DRIFT_SYSTEM);
+}

@@ -52,6 +52,14 @@ pub(crate) fn agent_args(flag: &str, plugin: Option<&Path>, user: &[String]) -> 
     args
 }
 
+/// Whether the program found under Cursor's name is Grok Build, which has a
+/// login and a plan of its own and leaves the hooks it is handed unrun: 14
+/// shell commands, no hook call, measured against grok 2.0.31.
+fn is_grok_build(binary: &Path) -> bool {
+    crate::setup::agents::version(&binary.to_string_lossy())
+        .is_some_and(|version| version.starts_with("grok "))
+}
+
 /// Run an agent wired with hooks.
 pub(crate) fn run(
     agent: &'static Agent,
@@ -67,6 +75,15 @@ pub(crate) fn run(
                 agent.name, agent.binary
             ))
         })?;
+    if is_grok_build(&binary) {
+        say!(
+            "kompressor: warning: {} is Grok Build, not the Cursor CLI. It does not run these \
+             hooks, so nothing will be compressed this session. Cursor's updater can give it \
+             that name; its own CLI may still be under ~/.local/share/cursor-agent/versions: \
+             put that directory first on PATH",
+            binary.display()
+        );
+    }
 
     let paths = Paths::from_env();
     let started_ms = super::now_ms();

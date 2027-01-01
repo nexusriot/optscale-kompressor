@@ -22,6 +22,24 @@ use super::PrefixTracker;
 pub(super) fn is_a_cache_loss(before: u32, now: u32, prior_rounds: u32, rounds: u32) -> bool {
     now < before && prior_rounds == 0 && rounds == 0
 }
+
+/// Claude models that read their cache at a twentieth of input. These two
+/// lists are held to `fixtures/anthropic-prices.json`, the table the scripts
+/// and the cache simulator price from, by a test in `prefixcache/tests.rs`.
+pub(super) const READS_AT_A_TWENTIETH: [&str; 4] = [
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+];
+/// Claude models that read their cache at a fortieth of input.
+pub(super) const READS_AT_A_FORTIETH: [&str; 4] = [
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+];
+
 /// A provider's prices for one model, in millionths of its uncached input
 /// price: a cache read, and whatever a token the cache does not hold is billed
 /// as on the way in — a cache write where the provider charges for one,
@@ -56,19 +74,9 @@ impl CachePrices {
         let model = model.unwrap_or_default();
         let model = model.strip_prefix("anthropic/").unwrap_or(model);
         let starts = |ids: &[&str]| ids.iter().any(|id| model.starts_with(id));
-        let read_ppm = if starts(&[
-            "claude-opus-5-5",
-            "claude-opus-5-6",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5-6",
-        ]) {
+        let read_ppm = if starts(&READS_AT_A_TWENTIETH) {
             50_000
-        } else if starts(&[
-            "claude-fable-5-1",
-            "claude-fable-5-2",
-            "claude-mythos-5-1",
-            "claude-mythos-5-2",
-        ]) {
+        } else if starts(&READS_AT_A_FORTIETH) {
             25_000
         } else {
             100_000

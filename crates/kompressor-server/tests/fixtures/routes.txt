@@ -103,6 +103,7 @@ main  POST   /v1/maintenance/s3/upload
 main  POST   /v1/maintenance/statistics/delete
 main  POST   /v1/maintenance/statistics/erase
 main  POST   /v1/retrieve
+main  POST   /v1/stats/ingest
 main  POST   /v2/compress
 main  POST   /v2/compress/raw
 main  POST   /v2/detect
@@ -117,6 +118,7 @@ main  POST   /v2/maintenance/s3/upload
 main  POST   /v2/maintenance/statistics/delete
 main  POST   /v2/maintenance/statistics/erase
 main  POST   /v2/retrieve
+main  POST   /v2/stats/ingest
 stats DELETE /v1/refs/{handle}
 stats DELETE /v2/refs/{handle}
 stats GET    /
@@ -225,6 +227,7 @@ stats POST   /v1/maintenance/s3/test
 stats POST   /v1/maintenance/s3/upload
 stats POST   /v1/maintenance/statistics/delete
 stats POST   /v1/maintenance/statistics/erase
+stats POST   /v1/stats/ingest
 stats POST   /v2/maintenance/backup
 stats POST   /v2/maintenance/backups/{name}/verify
 stats POST   /v2/maintenance/databases/{name}/check
@@ -235,3 +238,4 @@ stats POST   /v2/maintenance/s3/test
 stats POST   /v2/maintenance/s3/upload
 stats POST   /v2/maintenance/statistics/delete
 stats POST   /v2/maintenance/statistics/erase
+stats POST   /v2/stats/ingest

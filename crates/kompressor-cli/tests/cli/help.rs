@@ -22,6 +22,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("stats-histogram", &["stats", "histogram"]),
     ("stats-by-type", &["stats", "by-type"]),
     ("stats-by-tool", &["stats", "by-tool"]),
+    ("stats-forward", &["stats", "forward"]),
     ("stats-by-provider", &["stats", "by-provider"]),
     ("stats-retrievals", &["stats", "retrievals"]),
     ("stats-request", &["stats", "request"]),

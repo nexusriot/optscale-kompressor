@@ -1,5 +1,7 @@
 //! Reproducible experiment identity and measured proxy phases. Neither stores
 //! prompts, credentials, response bodies, or provider authorization settings.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +193,61 @@ pub struct PrefixObservation {
     pub superseded_read_bytes: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub quiet_read_bytes: u32,
+    /// Whether the client asked the provider to compare this request with an
+    /// earlier one (`diagnostics.previous_message_id`, Anthropic).
+    #[serde(skip_serializing_if = "is_false")]
+    pub provider_asked: bool,
+    /// What the provider answered: `match`, `model_changed`, `system_changed`,
+    /// `tools_changed`, `messages_changed`, `pending`, `not_found` or
+    /// `unavailable`. `None` when it said nothing this build can read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_diff: Option<String>,
+    /// The provider's estimate of the tokens past the first difference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_missed: Option<u32>,
+    /// Thinking blocks the provider dropped from this request. `None` when it
+    /// did not report on them, which it does only for a client that asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_dropped: Option<u32>,
+    /// Why, as the provider puts it: `prefix` for a block whose prompt changed,
+    /// `model` or `organization` for one another of those made, or `other`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub thinking_drop_reasons: BTreeMap<String, u32>,
+    /// Thinking blocks it let through although what precedes them changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_mismatched: Option<u32>,
+    /// What the client wants done with such a block: `error`, `drop_block`,
+    /// `unset` or `other`. `None` on a request that configures no thinking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch_policy: Option<String>,
+    /// Set when this request put something this proxy had changed ahead of a
+    /// thinking block the provider had already bound
+    /// (`proxy.guard_thinking_prefix`): what caused it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_prefix: Option<String>,
+    /// Set on a conversation's first request that found another one still
+    /// writing the same opening (`proxy.sibling_gate`): `held` for it, or
+    /// `would_hold`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sibling: Option<String>,
+    /// That opening's size, in estimated tokens.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sibling_opening: u32,
+    /// From this request's arrival to the other's first byte. `None` while the
+    /// other had none by the time this one was answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sibling_wait_ms: Option<u32>,
+    /// Each rendered tool's name and size, under `proxy.record_tool_sizes`:
+    /// once for every distinct tool list this process sees.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_sizes: Vec<ToolSize>,
+}
+
+/// One tool definition as the client sent it: its name and its rendered size.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSize {
+    pub name: String,
+    pub bytes: u32,
 }
 
 fn is_false(flag: &bool) -> bool {

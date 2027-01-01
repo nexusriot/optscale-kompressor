@@ -271,3 +271,23 @@ fn conversations_join_credits_and_debits_once_per_request() {
     assert_eq!((recent.total, recent.conversations.len()), (2, 1));
     assert_eq!(recent.conversations[0].conversation, "c1");
 }
+
+/// `fixtures/anthropic-prices.json` is the table the scripts and the cache
+/// simulator price from. What this crate charges must agree with every row,
+/// and every model named here must have one, so neither side can gain a model
+/// the other does not know.
+#[test]
+fn every_price_agrees_with_the_shared_table() {
+    let table: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/anthropic-prices.json")).unwrap();
+    let models = table["models"].as_object().unwrap();
+    for (model, row) in models {
+        let ours = prices("anthropic_messages", Some(model));
+        assert_eq!(Some(ours.read), row["read"].as_f64(), "{model}: read");
+        assert_eq!(Some(ours.write_5m), table["write_5m"].as_f64());
+        assert_eq!(Some(ours.write_1h), table["write_1h"].as_f64());
+    }
+    for model in READS_AT_A_TWENTIETH.iter().chain(&READS_AT_A_FORTIETH) {
+        assert!(models.contains_key(*model), "{model} is not in the table");
+    }
+}

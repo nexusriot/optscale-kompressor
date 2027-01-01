@@ -120,6 +120,11 @@ pub(crate) fn handle(
     }
 }
 
+/// Whether `input` is the event that ends a turn.
+pub(crate) fn ends_turn(input: &[u8]) -> bool {
+    parse(input).is_some_and(|event| event.name == "stop")
+}
+
 /// The command a model runs to resolve a handle without the tool server.
 pub(crate) fn retrieve_command(config_path: Option<&Path>) -> String {
     // Named as an allow-list can match it, like the rewrite's tail.
@@ -607,6 +612,16 @@ fn record_usage(event: &Event, config: &Config) {
     let input = count("input_tokens");
     let output = count("output_tokens");
     if input.is_none() && output.is_none() {
+        // Said, because the page's usage table is then empty for a reason
+        // nothing else shows. Names only: the values are the user's.
+        let fields: Vec<&str> = raw
+            .as_object()
+            .map(|fields| fields.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        note(&format!(
+            "this stop event reports no token usage; it has: {}",
+            fields.join(", ")
+        ));
         return;
     }
     let stats = OneShot::open(config);

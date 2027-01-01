@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use wiremock::matchers::any;
 use wiremock::{Mock, ResponseTemplate};
 
+use support::cachesim::CacheSim;
 use support::{Harness, log_payload};
 
 use kompressor_core::config::{Config, GuardMode};
@@ -207,6 +208,35 @@ async fn a_one_hour_breakpoint_after_a_five_minute_one_is_caught() {
     harness.post(MESSAGES, &body).await;
     assert_eq!(raw(&harness, 0).await, body.to_string().into_bytes());
     assert_eq!(harness.state.guards().trips(Guard::UpstreamBody), 1);
+}
+
+/// The two breakpoint faults against a provider that refuses them, as the API
+/// does: unguarded the client gets the 400, enforced it gets an answer.
+#[tokio::test]
+async fn enforce_spares_the_client_the_400_a_bad_breakpoint_earns() {
+    fn fifth(body: &mut Value) {
+        body["cache_control"] = json!({"type": "ephemeral"});
+    }
+    fn late_hour(body: &mut Value) {
+        body["messages"][1]["content"][2]["cache_control"] =
+            json!({"type": "ephemeral", "ttl": "1h"});
+    }
+    for (name, fault) in [
+        ("a fifth breakpoint", fifth as fn(&mut Value)),
+        ("a one-hour breakpoint after a five-minute one", late_hour),
+    ] {
+        for (mode, status) in [(GuardMode::Observe, 400), (GuardMode::Enforce, 200)] {
+            let harness = Harness::with(guarded(GuardMode::Observe, mode)).await;
+            Mock::given(any())
+                .respond_with(CacheSim::new().strict())
+                .mount(&harness.server)
+                .await;
+            harness.state.corrupt_next_rewrite_for_test(fault);
+            let reply = harness.post(MESSAGES, &with_thinking(400)).await;
+            assert_eq!(reply.status, status, "{name} under {mode:?}");
+            assert_eq!(harness.state.guards().trips(Guard::UpstreamBody), 1);
+        }
+    }
 }
 
 #[tokio::test]

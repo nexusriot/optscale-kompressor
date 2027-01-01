@@ -234,14 +234,7 @@ fn a_computed_compression_is_inert_until_it_is_published() {
     let computed = core.compress_only(
         &mut messages,
         &options,
-        0,
-        "",
-        PrefixCache::Warm,
-        &[],
-        &[],
-        1000,
-        0,
-        None,
+        &kompressor_engine::messages::RequestOptions::default(),
         None,
     );
     assert!(

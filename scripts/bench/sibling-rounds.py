@@ -10,7 +10,7 @@ handle it asked for a *sibling* of a handle an earlier round of the same request
 had already fetched -- another handle of the same tool output, present in the
 submission before it? If so, the rule "answer a call with the rest of its
 output" would have attached it, and the round would not have been needed.
-HEADROOM-PLAN Tier 6 sets the bar: at least half of second-or-later rounds.
+The bar it was built against: at least half of second-or-later rounds.
 
 # Where the rounds come from
 
@@ -58,6 +58,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+# The price table is the Harbor scripts', and lives beside them.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "harbor"))
+from prices import WRITE_5M, read_rate  # noqa: E402
+
 RETRIEVE_TOOL = "optscale_kompressor_retrieve"
 HANDLE = re.compile(r"ref:(k_[A-Za-z0-9_-]{12})(?![A-Za-z0-9_-])")
 BARE = re.compile(r"^k_[A-Za-z0-9_-]{12}$")
@@ -74,14 +78,9 @@ def provider_of(body: dict) -> str:
 
 def prices(provider: str, model: str) -> tuple[float, float]:
     """(w, r): a cache write and a cache read, as multiples of uncached input."""
-    model = model.removeprefix("anthropic/")
     if provider == "openai":
         return 1.0, 0.1
-    if model.startswith(("claude-opus-5-5", "claude-sonnet-5-5")):
-        return 1.25, 0.05
-    if model.startswith(("claude-fable-5-1", "claude-mythos-5-1")):
-        return 1.25, 0.025
-    return 1.25, 0.1
+    return WRITE_5M, read_rate(model)
 
 
 def items_of(body: dict) -> list:
