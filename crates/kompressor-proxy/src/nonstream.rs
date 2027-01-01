@@ -284,7 +284,8 @@ fn answer(
         let (payload, tokens) = if spent {
             retriever.refuse(call)
         } else {
-            let (payload, tokens) = retriever.answer(call);
+            let measured = retriever.measure(call);
+            let tokens = measured.tokens();
             if tokens > left {
                 tracing::warn!(
                     stage = "retrieve_round",
@@ -294,7 +295,7 @@ fn answer(
                 );
                 retriever.refuse(call)
             } else {
-                (payload, tokens)
+                retriever.commit(measured)
             }
         };
         left = left.saturating_sub(tokens);
