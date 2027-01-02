@@ -21,7 +21,14 @@ pub struct ServerConfig {
     /// process runs, so a proxy-only deployment still has a dashboard.
     pub stats_listen: String,
     pub max_body_bytes: usize,
-    /// 0 means twice the detected parallelism.
+    /// 0 means the detected parallelism, and never less than two, so that one
+    /// long history does not hold up every other request on a one-CPU host.
+    ///
+    /// It was twice that. The engine only computes, so the second job on a CPU
+    /// added no throughput: it slowed both, and the largest histories ran out
+    /// of `proxy.compress_timeout`. Measured with 40 conversations at a time
+    /// on 22 CPUs: with 44 permits the slowest 1% of requests took 1.6 s and a
+    /// few missed the deadline; with 22, 1.3 s and none did, at the same rate.
     ///
     /// Bounds engine work across **every surface in the process** — the HTTP
     /// API, the proxy and the MCP tool server share one semaphore on
@@ -66,7 +73,7 @@ impl ServerConfig {
             return self.max_inflight_compressions;
         }
         std::thread::available_parallelism()
-            .map(|n| n.get() * 2)
+            .map(|n| n.get().max(2))
             .unwrap_or(4)
     }
 }

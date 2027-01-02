@@ -237,6 +237,7 @@ Makefile          every target, self-documenting via `make`
 | deflate | `flate2` with the `zlib-rs` backend | the `adaptive_k` compressibility check (§5.2), and gzip/deflate request bodies (§12.1) |
 | zstd | `zstd` | request bodies: codex sends every one of them zstd-encoded (§12.1) |
 | grammars | `tree-sitter 0.25`, `tree-sitter-{python,javascript,typescript,go,rust,java,c-sharp,c,cpp}` | statically linked; feature `code-aware` (default on) |
+| allocator | `tikv-jemallocator` (unprefixed, background threads) | Linux glibc builds of the binary only; glibc's own keeps freed memory in per-thread arenas. Other targets use the system allocator |
 | SQLite | `rusqlite` (`bundled`, `modern_sqlite`) | `stats.db`: one writer connection on its own thread, read-only readers per query; `refs.db`: one mutex-guarded connection, called from blocking threads |
 | Redis (optional) | — | **designed, not built.** `RefsBackend` is `Sqlite` or `Memory`; there is no `redis` dependency and no `redis` feature. See the README's *Not yet built* |
 | MCP | `rmcp` (official Rust MCP SDK: server, `streamable-http-server`) | stateless streamable HTTP |
@@ -2374,7 +2375,7 @@ mcp_listen    = ""
 proxy_listen  = ""
 stats_listen  = ""                  # live statistics on a port of their own, e.g. "127.0.0.1:8818"
 max_body_bytes            = 67108864   # bytes, not "64MiB"
-max_inflight_compressions = 0          # 0 = CPU count x 2
+max_inflight_compressions = 0          # 0 = CPU count, at least 2
 queue_timeout   = "2s"              # then 503 with Retry-After
 shutdown_grace  = "20s"             # statistics are drained within this
 

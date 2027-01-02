@@ -41,6 +41,19 @@ use crate::args::{
 };
 use crate::error::{CliError, CliResult};
 
+/// glibc's malloc keeps an arena for each thread that allocates and seldom
+/// gives a freed one back, so a proxy that compresses on many blocking threads
+/// stays near its peak for good. Measured with 40 conversations at a time, 25
+/// seconds after the last request: 432 MB held with glibc, 140 MB of it left by
+/// a `malloc_trim`, against 162 MB with jemalloc, whose peak in a short burst
+/// is about a quarter higher. `MALLOC_ARENA_MAX=2` slowed compression enough to
+/// miss hundreds of deadlines.
+///
+/// Only where the allocator it replaces is glibc's: the others are unmeasured.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() {
     let cli = Cli::parse();
     if let Err(error) = run(cli) {

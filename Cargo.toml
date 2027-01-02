@@ -63,6 +63,10 @@ ring = "0.17"
 # sockets, and the open-file limit, without `unsafe` here.
 socket2 = "0.6"
 rustix = { version = "1", features = ["process"] }
+# The allocator of the Linux glibc binary. Unprefixed, so that SQLite and the
+# tree-sitter grammars, which call `malloc`, use it too. Background threads
+# return freed memory while the process is idle, when nothing allocates.
+tikv-jemallocator = { version = "0.7", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
 pem = "4"
 time = { version = "0.3", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

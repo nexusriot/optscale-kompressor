@@ -478,6 +478,14 @@ fn the_structured_spelling_wins_in_either_order() {
     }
 }
 
+/// The engine only computes: more permits than CPUs slow every job and add no
+/// throughput.
+#[test]
+fn the_engine_gets_a_permit_for_each_cpu_by_default() {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(Config::default().server.inflight_limit(), cpus.max(2));
+}
+
 /// The shared engine permit is set per deployment as often as any listen
 /// address, now that it bounds the proxy too.
 #[test]
