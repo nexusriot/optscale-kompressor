@@ -69,6 +69,7 @@ pub mod client;
 mod diagnostics;
 pub mod drift;
 pub mod failopen;
+mod footprint;
 pub mod guard;
 mod handler;
 pub mod headers;
@@ -203,6 +204,9 @@ impl ProxyState {
         let guards = Arc::new(Guards::default());
         let memos = Arc::new(memo::Memos::default());
         let siblings = Arc::new(siblings::Siblings::default());
+        let drift = Arc::new(drift::DriftTracker::default());
+        let stabilizer = Arc::new(stabilize::Stabilizer::default());
+        let replay = Arc::new(replay::ReplayLedger::default());
         // All of it lives in this process, which is what a restart costs
         // unless `proxy.state_path` keeps it (`persist`): the Maintenance page
         // asks for the count.
@@ -215,8 +219,10 @@ impl ProxyState {
             siblings.clone(),
             memos.clone(),
         );
+        let tables = (drift.clone(), stabilizer.clone(), replay.clone());
         core.runtime().holding(move || {
             let (prefixes, keepwarm, recompact, failopen, guards, siblings, memos) = &held;
+            let (drift, stabilizer, replay) = &tables;
             let memo = memos.counts();
             let (conversations, frozen, one_hour) = prefixes.held();
             let (thinking_prefix_trips, thinking_prefix_withheld) = guards.thinking_prefix_counts();
@@ -224,6 +230,11 @@ impl ProxyState {
             let (counted_waits, counted_for) = keepwarm.counted();
             kompressor_core::runtime::Held {
                 conversations,
+                conversation_bytes: prefixes.bytes()
+                    + drift.bytes()
+                    + stabilizer.bytes()
+                    + recompact.bytes()
+                    + replay.bytes(),
                 frozen,
                 one_hour,
                 keep_warm: keepwarm.armed(),
@@ -258,8 +269,8 @@ impl ProxyState {
             prefixes,
             keepwarm,
             retention: Arc::new(retention::Rejections::default()),
-            drift: Arc::new(drift::DriftTracker::default()),
-            stabilizer: Arc::new(stabilize::Stabilizer::default()),
+            drift,
+            stabilizer,
             recompact,
             tool_policies: Arc::new(toolcompact::ToolPolicies::default()),
             output_shaping: Arc::new(outputshape::OutputShaping::default()),
@@ -267,7 +278,7 @@ impl ProxyState {
             tool_lists: Arc::default(),
             siblings,
             memos,
-            replay: Arc::new(replay::ReplayLedger::default()),
+            replay,
             encode_fault: Arc::default(),
             rewrite_fault: Arc::default(),
             saving: Arc::default(),

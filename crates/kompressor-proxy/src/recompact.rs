@@ -375,6 +375,14 @@ impl Recompact {
         self.predicting()
     }
 
+    /// About how many bytes the ledgers take. See [`crate::footprint`].
+    pub(crate) fn bytes(&self) -> usize {
+        use crate::footprint::{locked, table, tree};
+        locked(&self.ledgers, |map| {
+            table(map) + map.values().map(|l| tree(&l.reads)).sum::<usize>()
+        })
+    }
+
     /// Conversations holding a ledger. For tests and the Maintenance page.
     pub fn tracked(&self) -> usize {
         self.ledgers.lock().map_or(0, |ledgers| ledgers.len())

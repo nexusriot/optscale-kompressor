@@ -317,6 +317,15 @@ impl DriftTracker {
             .map(|entry| entry.one_hour)
     }
 
+    /// About how many bytes the table takes. See [`crate::footprint`].
+    pub(crate) fn bytes(&self) -> usize {
+        use crate::footprint::{list, locked, table};
+        locked(&self.entries, |map| {
+            let hashes = |e: &Entry| list(&e.incoming.messages) + list(&e.outgoing.messages);
+            table(map) + map.values().map(hashes).sum::<usize>()
+        })
+    }
+
     /// Conversations remembered. For tests and for `/metrics`.
     pub fn tracked(&self) -> usize {
         self.entries.lock().map_or(0, |entries| entries.len())

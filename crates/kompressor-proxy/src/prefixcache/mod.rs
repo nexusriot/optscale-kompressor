@@ -326,6 +326,38 @@ impl PrefixTracker {
             })
             .unwrap_or_default()
     }
+
+    /// About how many bytes the tables here take. See [`crate::footprint`].
+    pub(crate) fn bytes(&self) -> usize {
+        use crate::footprint::{list, locked, table, tree};
+        locked(&self.seen, table)
+            + locked(&self.ids, |ids| {
+                table(&ids.by_prefix)
+                    + tree(&ids.lengths)
+                    + table(&ids.history)
+                    + ids.history.values().map(|(c, _)| list(c)).sum::<usize>()
+            })
+            + locked(&self.lineages, |map| {
+                table(map) + map.values().map(|l| l.model.capacity()).sum::<usize>()
+            })
+            + locked(&self.retrieved, |map| {
+                let fetched = |f: &Fetched| f.first_request.capacity() + list(&f.recent);
+                table(map)
+                    + map
+                        .values()
+                        .map(|held| table(held) + held.values().map(fetched).sum::<usize>())
+                        .sum::<usize>()
+            })
+            + locked(&self.turns, table)
+            + locked(&self.prompts, table)
+            + locked(&self.gate_pins, |map| {
+                table(map) + map.values().map(|(_, pins)| tree(pins)).sum::<usize>()
+            })
+            + locked(&self.left_whole, |map| {
+                let keys = |set: &std::collections::BTreeSet<u64>| set.len() * 12;
+                table(map) + map.values().map(|(_, set)| keys(set)).sum::<usize>()
+            })
+    }
 }
 
 #[cfg(test)]

@@ -49,6 +49,10 @@ pub struct Opened {
 pub struct Held {
     /// Conversations whose cache state is remembered.
     pub conversations: usize,
+    /// About how many bytes all that is kept about them takes, the message
+    /// memo apart. Hashes and counters; message text only under
+    /// `proxy.retrieve_replay`.
+    pub conversation_bytes: usize,
     /// Those of them with a frozen prefix: a point before which nothing is
     /// rewritten.
     pub frozen: usize,

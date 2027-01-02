@@ -286,6 +286,11 @@ async fn predictions_that_keep_reading_from_cache_end_prediction() {
     assert!(!recompact.predicting());
     let held = harness.state.held().expect("held");
     assert_eq!((held.conversations, held.wrong_predictions), (1, 3));
+    assert!(
+        (1..64 * 1024).contains(&held.conversation_bytes),
+        "hashes and counters, not the conversation: {}",
+        held.conversation_bytes
+    );
     proxy_rows(&harness.events);
 
     harness.post(MESSAGES, &conversation(5)).await;

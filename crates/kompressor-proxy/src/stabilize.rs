@@ -64,6 +64,15 @@ pub struct Stabilizer {
 }
 
 impl Stabilizer {
+    /// About how many bytes the table takes. See [`crate::footprint`].
+    pub(crate) fn bytes(&self) -> usize {
+        use crate::footprint::{locked, names, table};
+        locked(&self.entries, |map| {
+            let pinned = |p: &Pinned| names(&p.tools) + names(&p.betas);
+            table(map) + map.values().map(pinned).sum::<usize>()
+        })
+    }
+
     fn with<T>(&self, conversation: u64, apply: impl FnOnce(&mut Pinned) -> T) -> Option<T> {
         let mut entries = self.entries.lock().ok()?;
         if entries.len() >= REMEMBER
