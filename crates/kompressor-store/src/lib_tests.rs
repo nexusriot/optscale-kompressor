@@ -141,6 +141,9 @@ against_every_backend!(
     purge_expired_removes_exactly_the_dead_rows_and_returns_the_count,
     stats_reports_live_rows_and_bytes,
     an_empty_batch_is_accepted_and_changes_nothing,
+    groups_of_several_kinds_are_stored_together_in_order,
+    holding_extends_the_live_and_names_the_first_that_is_gone,
+    peeking_at_several_reads_the_live_ones_in_order_without_touching,
 );
 
 fn meta() -> PutMeta {
@@ -439,6 +442,103 @@ fn touch_many_extends_several_at_once_and_reports_how_many_it_found(make: Make) 
     f.clock.advance(90);
     assert!(f.store().get(&a(), &first, false).unwrap().is_hit());
     assert!(f.store().get(&a(), &second, false).unwrap().is_hit());
+}
+
+fn groups_of_several_kinds_are_stored_together_in_order(make: Make) {
+    let f = make(1_000, None);
+    let old = put(f.store(), &a(), "stored before", &meta());
+    f.clock.advance(5);
+    let log: Vec<_> = ["stored before", "a log"]
+        .map(|text| (ref_for(text), text.to_owned()))
+        .into();
+    let code = [(ref_for("code"), "code".to_owned())];
+    let other = PutMeta::new(Kind::SourceCode);
+    let groups = [
+        (&meta(), log.iter().collect()),
+        (&other, code.iter().collect()),
+    ];
+    assert_eq!(
+        f.store().put_groups(&a(), &groups).unwrap(),
+        Some(vec![1_000, 1_005, 1_005])
+    );
+    for (id, kind) in [
+        (old, Kind::Log),
+        (log[1].0, Kind::Log),
+        (code[0].0, Kind::SourceCode),
+    ] {
+        match f.store().get(&a(), &id, false).unwrap() {
+            Lookup::Hit(record) => assert_eq!(record.kind, kind.as_str()),
+            other => panic!("expected a hit, got {other:?}"),
+        }
+    }
+    // The same fragment as another kind is a change, and is written.
+    let moved = [(&other, log.iter().collect())];
+    f.store().put_groups(&a(), &moved).unwrap();
+    match f.store().get(&a(), &old, false).unwrap() {
+        Lookup::Hit(record) => assert_eq!(record.kind, Kind::SourceCode.as_str()),
+        other => panic!("expected a hit, got {other:?}"),
+    }
+}
+
+fn holding_extends_the_live_and_names_the_first_that_is_gone(make: Make) {
+    let f = make(1_000, None);
+    let policy = meta_with(100, 10_000);
+    let size = |text: &str| (ref_for(text), text.len() as u64);
+    put(f.store(), &a(), "one", &policy);
+    put(f.store(), &a(), "three", &policy);
+    f.clock.advance(90);
+    let asked = [size("one"), size("two"), size("three")];
+    assert_eq!(
+        f.store().hold_many(&a(), &asked).unwrap(),
+        Some(ref_for("two"))
+    );
+    // What is there was kept, on both sides of the one that is not.
+    f.clock.advance(90);
+    let there = [size("one"), size("three")];
+    assert_eq!(f.store().hold_many(&a(), &there).unwrap(), None);
+    assert_eq!(f.store().hold_many(&a(), &[]).unwrap(), None);
+    assert_eq!(
+        f.store().hold_many(&b(), &there).unwrap(),
+        Some(ref_for("one")),
+        "another tenant's fragments are not held"
+    );
+    let short = [(ref_for("one"), 2)];
+    assert_eq!(
+        f.store().first_unretained(&a(), &short).unwrap(),
+        Some(ref_for("one"))
+    );
+    f.clock.advance(101);
+    assert_eq!(
+        f.store().hold_many(&a(), &there).unwrap(),
+        Some(ref_for("one")),
+        "an expired entry is not resurrected"
+    );
+}
+
+fn peeking_at_several_reads_the_live_ones_in_order_without_touching(make: Make) {
+    let f = make(1_000, None);
+    let short = put(f.store(), &a(), "short", &meta_with(50, 10_000));
+    let long = put(f.store(), &a(), "long \u{e9}", &meta_with(100, 10_000));
+    let never = ref_for("never stored");
+    f.clock.advance(50);
+    let asked = [long, never, short, long];
+    let text = |t: &str| Some(t.to_owned());
+    assert_eq!(
+        f.store().peek_many(&a(), &asked).unwrap(),
+        [
+            text("long \u{e9}"),
+            None,
+            text("short"),
+            text("long \u{e9}")
+        ]
+    );
+    assert_eq!(f.store().peek_many(&b(), &asked).unwrap(), vec![None; 4]);
+    f.clock.advance(51);
+    assert_eq!(
+        f.store().peek_many(&a(), &asked).unwrap(),
+        vec![None; 4],
+        "neither was kept alive by being looked at"
+    );
 }
 
 fn touching_does_not_resurrect_an_expired_entry(make: Make) {

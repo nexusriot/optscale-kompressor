@@ -1074,3 +1074,61 @@ fn a_sixty_fragment_request_uses_bounded_sql_statements() {
         "{total} statements including transaction boundaries"
     );
 }
+
+/// A conversation ships its whole history every turn. Storing it again must
+/// not write it again, and must still keep it alive.
+#[test]
+fn storing_a_history_again_writes_only_what_changed() {
+    let clock = ManualClock::at(1_000);
+    let store = SqliteRefStore::open_in_memory(SqliteOptions {
+        clock: clock.clock(),
+        ..SqliteOptions::default()
+    })
+    .unwrap();
+    let tenant = Tenant::anonymous();
+    let refs: Vec<_> = (0..130)
+        .map(|i| {
+            let text = format!("fragment {i}");
+            (ref_for(&text), text)
+        })
+        .collect();
+    let meta = |request: &str| {
+        PutMeta::new(kompressor_engine::types::Kind::Log)
+            .with_ttl(3_600)
+            .with_request_id(request.to_owned())
+    };
+    let written = || store.conn.lock().total_changes();
+    let row = |id: &RefId| match store.get(&tenant, id, false).unwrap() {
+        Lookup::Hit(record) => (record.last_accessed, record.request_id.unwrap()),
+        other => panic!("expected a hit, got {other:?}"),
+    };
+    store.put_many(&tenant, &refs[..129], &meta("r1")).unwrap();
+    assert_eq!(written(), 129);
+
+    // The next turn: one new fragment, one row.
+    clock.advance(10);
+    store.put_many(&tenant, &refs, &meta("r2")).unwrap();
+    assert_eq!(written(), 130);
+    assert_eq!(
+        store.hold_many(&tenant, &sizes(&refs)).unwrap(),
+        None,
+        "and holding them writes nothing either"
+    );
+    assert_eq!(written(), 130);
+    assert_eq!(row(&refs[0].0), (1_000, "r1".into()));
+    let stored = store.stored_bytes.load(Ordering::Relaxed);
+    let bytes: usize = refs.iter().map(|(_, text)| text.len()).sum();
+    assert_eq!(stored, bytes as u64);
+
+    // A hundredth of the window later the clocks are moved, in one go.
+    clock.advance(26);
+    store.put_many(&tenant, &refs, &meta("r3")).unwrap();
+    assert_eq!(written(), 130 + 129);
+    assert_eq!(row(&refs[0].0), (1_036, "r3".into()));
+
+    // Another policy is a change whatever the clock says.
+    store
+        .put_many(&tenant, &refs[..2], &meta("r4").with_ttl(7_200))
+        .unwrap();
+    assert_eq!(written(), 130 + 129 + 2);
+}

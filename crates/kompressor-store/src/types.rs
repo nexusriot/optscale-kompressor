@@ -275,6 +275,9 @@ pub fn is_expired(record: &RefRecord, max_lifetime_seconds: u64, now: u64) -> bo
     expires_at(record, max_lifetime_seconds) < now
 }
 
+/// Fragments that share their bookkeeping: one kind's worth of a request.
+pub type Group<'a> = (&'a PutMeta, Vec<&'a (RefId, String)>);
+
 /// A tenant-scoped, TTL-bounded store of compression fragments.
 ///
 /// Implementations are shared across request threads (`Send + Sync`) and take
@@ -311,6 +314,24 @@ pub trait RefStore: Send + Sync {
         self.put_many(tenant, refs, meta).map(|()| None)
     }
 
+    /// [`Self::put_many_created`] for fragments of several kinds: everything
+    /// one request elided, in one write where the store can.
+    fn put_groups(
+        &self,
+        tenant: &Tenant,
+        groups: &[Group<'_>],
+    ) -> Result<Option<Vec<u64>>, StoreError> {
+        let mut all = Some(Vec::new());
+        for (meta, refs) in groups {
+            let refs: Vec<_> = refs.iter().map(|&pair| pair.clone()).collect();
+            match (self.put_many_created(tenant, &refs, meta)?, &mut all) {
+                (Some(created), Some(all)) => all.extend(created),
+                _ => all = None,
+            }
+        }
+        Ok(all)
+    }
+
     /// Point read scoped by tenant. The result describes the snapshot read:
     /// a concurrent reissue can still race an Expired answer. Cleanup never
     /// deletes a live reissue. The next lookup observes the new issuance.
@@ -319,6 +340,18 @@ pub trait RefStore: Send + Sync {
     /// that must not keep an entry alive, such as an operator inspecting the
     /// store.
     fn get(&self, tenant: &Tenant, id: &RefId, touch: bool) -> Result<Lookup, StoreError>;
+
+    /// The live fragments among `ids`, in their order, read without touching
+    /// them. `None` is a miss, an expiry or a row that is not text.
+    fn peek_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<Vec<Option<String>>, StoreError> {
+        ids.iter()
+            .map(|id| match self.get(tenant, id, false) {
+                Ok(Lookup::Hit(record)) => Ok(Some(record.fragment)),
+                Ok(_) | Err(StoreError::CorruptRow { .. }) => Ok(None),
+                Err(error) => Err(error),
+            })
+            .collect()
+    }
 
     /// Check durable storage before advertising a newly written handle.
     /// A cache may answer `get` while its backing write is still in flight;
@@ -358,6 +391,18 @@ pub trait RefStore: Send + Sync {
     /// absolute lifetime still bounds how long that can go on. Expired entries
     /// are not resurrected, so a count below `ids.len()` is the honest answer.
     fn touch_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<usize, StoreError>;
+
+    /// [`Self::touch_many`], then [`Self::first_unretained`]: keep `refs`
+    /// alive, and say which is the first that cannot be handed out again.
+    fn hold_many(
+        &self,
+        tenant: &Tenant,
+        refs: &[(RefId, u64)],
+    ) -> Result<Option<RefId>, StoreError> {
+        let ids: Vec<RefId> = refs.iter().map(|(id, _)| *id).collect();
+        self.touch_many(tenant, &ids)?;
+        self.first_unretained(tenant, refs)
+    }
 
     /// Delete every entry dead at `now`, across all tenants, returning the count.
     ///

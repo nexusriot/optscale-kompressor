@@ -58,7 +58,8 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::clock::Clock;
 use crate::types::{
-    Lookup, PutMeta, RefRecord, RefStore, StoreError, StoreStats, Tenant, expires_at, is_expired,
+    Group, Lookup, PutMeta, RefRecord, RefStore, StoreError, StoreStats, Tenant, expires_at,
+    is_expired,
 };
 
 /// Where a Redis server is and how to log in to it.
@@ -241,6 +242,7 @@ fn io_error(error: std::io::Error) -> StoreError {
     StoreError::Redis(format!("i/o: {error}"))
 }
 
+mod batch;
 mod reply;
 pub use reply::read_reply;
 
@@ -694,22 +696,6 @@ impl RedisRefStore {
         }
     }
 
-    fn timings(&self, keys: &[String]) -> Result<Vec<Option<Timing>>, StoreError> {
-        let commands: Vec<Command> = keys
-            .iter()
-            .map(|key| {
-                let mut command = redis_cmd!["HMGET", key];
-                command.extend(FIELDS.iter().map(|f| f.as_bytes().to_vec()));
-                command
-            })
-            .collect();
-        Ok(self
-            .checked(&commands)?
-            .into_iter()
-            .map(Timing::from_reply)
-            .collect())
-    }
-
     /// The touch half of a read: restart the idle window and reschedule the
     /// Redis expiry.
     fn touch_commands(&self, key: &str, timing: Timing, now: u64) -> Vec<Command> {
@@ -771,42 +757,27 @@ impl RefStore for RedisRefStore {
         refs: &[(RefId, String)],
         meta: &PutMeta,
     ) -> Result<Option<Vec<u64>>, StoreError> {
-        if refs.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        let now = self.options.clock.now();
-        let mut created = Vec::with_capacity(refs.len());
-        for batch in refs.chunks(BATCH_SIZE) {
-            let commands: Vec<Command> = batch
-                .iter()
-                .map(|(id, fragment)| {
-                    redis_cmd![
-                        "EVAL",
-                        UPSERT,
-                        "1",
-                        self.key(tenant, id),
-                        now.to_string(),
-                        meta.ttl_seconds.to_string(),
-                        meta.max_lifetime_seconds.to_string(),
-                        fragment,
-                        meta.kind.as_str(),
-                        if meta.request_id.is_some() { "1" } else { "0" },
-                        meta.request_id.as_deref().unwrap_or("")
-                    ]
-                })
-                .collect();
-            for reply in self.checked(&commands)? {
-                created.push(
-                    reply
-                        .bulk_string()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .ok_or_else(|| {
-                            StoreError::Redis("invalid upsert creation timestamp".into())
-                        })?,
-                );
-            }
-        }
-        Ok(Some(created))
+        self.put_groups(tenant, &[(meta, refs.iter().collect())])
+    }
+
+    fn put_groups(
+        &self,
+        tenant: &Tenant,
+        groups: &[Group<'_>],
+    ) -> Result<Option<Vec<u64>>, StoreError> {
+        self.write_groups(tenant, groups).map(Some)
+    }
+
+    fn first_unretained(
+        &self,
+        tenant: &Tenant,
+        refs: &[(RefId, u64)],
+    ) -> Result<Option<RefId>, StoreError> {
+        self.first_missing(tenant, refs)
+    }
+
+    fn peek_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<Vec<Option<String>>, StoreError> {
+        self.fragments(tenant, ids)
     }
 
     fn get(&self, tenant: &Tenant, id: &RefId, touch: bool) -> Result<Lookup, StoreError> {

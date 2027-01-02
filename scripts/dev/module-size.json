@@ -40,7 +40,7 @@
     "reason": "The migration ladder: one SQL constant per schema version, append-only (v18-v21 came with the merge)."
   },
   "production crates/kompressor-store/src/redis.rs": {
-    "lines": 947,
+    "lines": 918,
     "reason": "The Redis refs backend, written before the size limits and carried over the merge unedited; to be split in a change of its own."
   }
 }

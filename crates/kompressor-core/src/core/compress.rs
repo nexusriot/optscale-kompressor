@@ -137,21 +137,12 @@ impl AppCore {
     ///
     /// Blocking, like [`AppCore::retain`].
     pub fn still_held(&self, identity: &Identity, remembered: &[Remembered]) -> usize {
-        let ids: Vec<RefId> = remembered
-            .iter()
-            .flat_map(|each| each.handles().map(|(id, _)| id))
-            .collect();
-        if let Err(error) = self.refs.touch_many(&identity.tenant, &ids) {
-            tracing::warn!(%error, "could not refresh remembered handles");
-            return 0;
-        }
-        // Asked separately: the count above does not say which one is gone.
         let sizes: Vec<_> = remembered.iter().flat_map(Remembered::handles).collect();
-        let gone = match self.refs.first_unretained(&identity.tenant, &sizes) {
+        let gone = match self.refs.hold_many(&identity.tenant, &sizes) {
             Ok(None) => return remembered.len(),
             Ok(Some(id)) => id,
             Err(error) => {
-                tracing::warn!(%error, "could not verify remembered handles");
+                tracing::warn!(%error, "could not refresh remembered handles");
                 return 0;
             }
         };

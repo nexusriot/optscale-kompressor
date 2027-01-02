@@ -131,15 +131,15 @@ fn note_what_the_turn_asks_for(session: &Session, value: &Value, piggyback: &Mut
     let Some(query) = crate::handler::QueryWords::new(&query) else {
         return;
     };
-    for id in outstanding {
-        // `peek`, not `retrieve`: reading a fragment to decide whether the
-        // model wants it is not the model asking, and must not look like use to
-        // the retention clock or like a retrieval to the statistics.
-        let Some(fragment) = session.state.core.peek(&session.identity, &id) else {
-            continue;
-        };
-        if query.matches(&fragment) {
-            held.also_wants(id);
+    // `peek`, not `retrieve`: reading a fragment to decide whether the model
+    // wants it is not the model asking, and must not look like use to the
+    // retention clock or like a retrieval to the statistics.
+    for ids in outstanding.chunks(crate::handler::PEEK_BATCH) {
+        let fragments = session.state.core.peek_many(&session.identity, ids);
+        for (id, fragment) in ids.iter().zip(fragments) {
+            if fragment.is_some_and(|text| query.matches(&text)) {
+                held.also_wants(*id);
+            }
         }
     }
 }

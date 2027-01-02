@@ -1166,6 +1166,12 @@ pub trait RefStore: Send + Sync {
     fn get(&self, tenant: &Tenant, id: &RefId, touch: bool) -> Result<Lookup, StoreError>;
     /// Batch read for the proxy's protected-ref TTL refresh (§8.4).
     fn touch_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<usize, StoreError>;
+    /// One request's fragments of every kind, in one write.
+    fn put_groups(&self, tenant: &Tenant, groups: &[Group<'_>]) -> Result<Option<Vec<u64>>, StoreError>;
+    /// Several fragments in one read, in order, without touching them.
+    fn peek_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<Vec<Option<String>>, StoreError>;
+    /// `touch_many`, and the first handle that is gone.
+    fn hold_many(&self, tenant: &Tenant, refs: &[(RefId, u64)]) -> Result<Option<RefId>, StoreError>;
     fn purge_expired(&self, now: u64) -> Result<u64, StoreError>;
     fn stats(&self) -> Result<StoreStats, StoreError>;      // live rows, bytes, oldest, per tenant optional
 }
@@ -1197,6 +1203,7 @@ CREATE INDEX IF NOT EXISTS refs_expiry ON refs (last_accessed);   -- lazy purge 
 
 - **Concurrency**: `rusqlite::Connection` is `!Sync`, so one connection lives behind a mutex and every operation is serialized within the process. WAL still earns its place — other processes and other connections to the same file (an operator running `sqlite3`, a second instance) read without blocking the writer. There is no separate writer thread and no read pool; the work is short enough that the mutex is not the bottleneck, and the design note that once described one was ahead of the code.
 - **Put**: one `INSERT … ON CONFLICT(tenant, ref) DO UPDATE SET fragment, bytes, last_accessed, ttl_seconds, max_lifetime, kind, request_id=coalesce(excluded.request_id, refs.request_id)` per fragment inside a single transaction per batch, followed by the byte-cap check below. `created_at` is deliberately absent from the update list: a re-stash refreshes the idle clock but must not extend the absolute lifetime.
+- **Unchanged rows are not rewritten**: a conversation ships its whole history every turn, so a put reads what it is about to store (without the fragments) in one statement and writes only rows that are new, dead or different. A live row's idle clock, on a put or a batched touch, moves only once it is `min(ttl / 100, 60 s)` behind (at least 1 s), so a fragment can expire that much early — 36 s at the default hour — and `request_id` keeps the earlier request for as long. All kinds of one request share one transaction.
 - **Get**: `SELECT fragment, kind, request_id, created_at, last_accessed, ttl_seconds, max_lifetime FROM refs WHERE tenant=? AND ref=?`, liveness computed in Rust so `Expired` can be distinguished from `Miss`. On a live hit with `touch`, an `UPDATE … SET last_accessed=?` runs with the liveness predicate repeated **in SQL** — a touch must not be able to resurrect a row the absolute cap already killed.
 - **Purge**: expiry is decided on read (`Lookup::Expired`), and `purge_expired` deletes in bounded batches of 5,000 via `DELETE FROM refs WHERE (tenant, ref) IN (SELECT … LIMIT ?)` — a `WITHOUT ROWID` table has no `rowid` for the usual bounded-delete idiom. **Nothing schedules it**: `refs.purge_interval` (60 s) is currently a knob with no consumer, so dead rows linger until the size cap reclaims them. That is safe but untidy — reads never return an expired fragment, and expired rows do not count toward the cap.
 - **Size cap**: `refs.max_bytes` (default 1 GiB) is enforced inline on every `put_many`. Live bytes over the cap ⇒ evict by `last_accessed ASC, tenant ASC, ref ASC` down to 90% of the cap. The 90% is so a store parked exactly at the limit does not evict on every write for the rest of its life; the key tie-break is so that which member of a same-second batch dies does not vary run to run.
@@ -1505,7 +1512,7 @@ Error semantics: 400 malformed JSON, 401 missing/unknown key (when auth is enabl
 
 ### 10.3 Request handling
 
-Handlers: parse → merge options (tenant override → request `options`) → `spawn_blocking(engine.compress_messages)` → respond → background: `refstore.put_many`, `refstore.touch_many(protected_refs)`, `stats.send(Optimization)`, `stats.send(ProtectedRefs)`. Payload bodies are logged only when `log.payloads = true` (DEBUG), never by default. Concurrency bounded by `server.max_inflight_compressions` (default = CPU count × 2) via a semaphore that the proxy and MCP surfaces share (`AppCore::engine_slots`); excess requests queue up to `server.queue_timeout` (2 s) then 503 with `Retry-After` — the API caller (unlike the proxy, §12.8) is expected to pass the original through on 503.
+Handlers: parse → merge options (tenant override → request `options`) → `spawn_blocking(engine.compress_messages)` → respond → background: `refstore.put_many`, `refstore.touch_many(protected_refs)`, `stats.send(Optimization)`, `stats.send(ProtectedRefs)`. Payload bodies are logged only when `log.payloads = true` (DEBUG), never by default. Concurrency bounded by `server.max_inflight_compressions` (default = CPU count, at least 2) via a semaphore that the proxy and MCP surfaces share (`AppCore::engine_slots`); excess requests queue up to `server.queue_timeout` (2 s) then 503 with `Retry-After` — the API caller (unlike the proxy, §12.8) is expected to pass the original through on 503.
 
 ## 11. `kompressor-mcp`: MCP server
 
@@ -4403,7 +4410,7 @@ One table. It is a content-addressed key-value store with a TTL, nothing more.
 | `kind` | TEXT | the storage kind recorded at put time (`text` for everything the proxy stores today) — for debugging, not for routing |
 | `request_id` | TEXT | the request that first minted this handle; kept on re-put via `coalesce` |
 | `created_at` | INTEGER | unix **seconds**, set once and never moved by a re-put |
-| `last_accessed` | INTEGER | unix seconds, bumped by a read (`touch`), by `touch_many`, and by a re-put |
+| `last_accessed` | INTEGER | unix seconds, bumped by a read (`touch`), by `touch_many`, and by a re-put; the last two leave it up to `min(ttl / 100, 60)` seconds behind (§8.2) |
 | `ttl_seconds` | INTEGER | the **idle** window; the row is live while `last_accessed + ttl_seconds >= now` |
 | `max_lifetime` | INTEGER | absolute cap in seconds from `created_at`; a touch cannot resurrect a row past it |
 

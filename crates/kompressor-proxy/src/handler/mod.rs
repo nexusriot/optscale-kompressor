@@ -44,9 +44,9 @@ use self::respond::{
 
 pub(crate) use compress::{compress_with_deadline, compressible_tokens};
 pub(crate) use ingress::{resolve_identity, resolve_mode};
-pub(crate) use inline::QueryWords;
 #[cfg(test)]
 use inline::query_is_about;
+pub(crate) use inline::{PEEK_BATCH, QueryWords};
 pub(crate) use recorder::Recorder;
 
 /// Handle one proxied request.

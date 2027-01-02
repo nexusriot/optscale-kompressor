@@ -228,8 +228,9 @@ impl Retriever {
                 }
             }
             let mut siblings = Vec::new();
-            for id in candidates {
-                let Some(content) = self.core.peek(&self.identity, &id) else {
+            let contents = self.core.peek_many(&self.identity, &candidates);
+            for (id, content) in candidates.into_iter().zip(contents) {
+                let Some(content) = content else {
                     continue;
                 };
                 let entry = json!({"ref": id.to_string(), "content": content});

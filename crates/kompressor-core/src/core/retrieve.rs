@@ -5,7 +5,7 @@ use kompressor_engine::refs::RefId;
 use kompressor_engine::types::Kind;
 use kompressor_engine::{EngineOptions, RefCollector};
 use kompressor_stats::events::{Event, Surface};
-use kompressor_store::types::{Lookup, PutMeta, Tenant};
+use kompressor_store::types::{Group, Lookup, PutMeta, Tenant};
 
 use super::{AppCore, RequestInfo, now_ms};
 use crate::auth::Identity;
@@ -30,6 +30,13 @@ impl AppCore {
             Ok(Lookup::Hit(record)) => Some(record.fragment),
             _ => None,
         }
+    }
+
+    /// [`peek`](Self::peek) for several fragments in one read, in their order.
+    pub fn peek_many(&self, identity: &Identity, ids: &[RefId]) -> Vec<Option<String>> {
+        self.refs
+            .peek_many(&identity.tenant, ids)
+            .unwrap_or_else(|_| vec![None; ids.len()])
     }
 
     pub fn retrieve(
@@ -100,7 +107,8 @@ impl AppCore {
         if result.found
             && let Some(id) = kompressor_engine::RefId::parse(handle)
         {
-            let _ = self.refs.get(&identity.tenant, &id, true);
+            // The fragment was read already; only its clock is wanted here.
+            let _ = self.refs.touch_many(&identity.tenant, &[id]);
         }
         let status = range_status.map(crate::retrieve::RangeParse::as_str);
         self.record_retrieval(identity, handle, result, request, surface, time_ms, status);
@@ -178,26 +186,30 @@ impl AppCore {
                     .saturating_mul(options.ref_max_lifetime_multiplier as u64),
             )
             .with_request_id(request_id.to_string());
-        // One batch per kind: the store records a kind per `PutMeta`, and a
-        // request's fragments come out of payloads of different types.
-        let mut by_kind: Vec<(Kind, Vec<_>)> = Vec::new();
-        for (id, fragment) in refs.pairs() {
-            let kind = refs.kind_of(id);
-            let pair = (*id, fragment.clone());
-            match by_kind.iter_mut().find(|(k, _)| *k == kind) {
+        // One group per kind: the store records a kind per `PutMeta`, and a
+        // request's fragments come out of payloads of different types. One
+        // write for all of them, and one check.
+        let mut by_kind: Vec<(PutMeta, Vec<_>)> = Vec::new();
+        for pair in refs.pairs() {
+            let kind = refs.kind_of(&pair.0);
+            match by_kind.iter_mut().find(|(meta, _)| meta.kind == kind) {
                 Some((_, group)) => group.push(pair),
-                None => by_kind.push((kind, vec![pair])),
+                None => by_kind.push((
+                    PutMeta {
+                        kind,
+                        ..base.clone()
+                    },
+                    vec![pair],
+                )),
             }
         }
-        for (kind, group) in &by_kind {
-            let meta = PutMeta {
-                kind: *kind,
-                ..base.clone()
-            };
-            if let Err(error) = self.refs.put_many(&identity.tenant, group, &meta) {
-                tracing::warn!(%error, "could not retain elided fragments");
-                return false;
-            }
+        let groups: Vec<Group<'_>> = by_kind
+            .iter()
+            .map(|(meta, group)| (meta, group.clone()))
+            .collect();
+        if let Err(error) = self.refs.put_groups(&identity.tenant, &groups) {
+            tracing::warn!(%error, "could not retain elided fragments");
+            return false;
         }
         // A store can accept a batch and immediately evict part of it to obey
         // its byte cap. Never ship a handle that already misses at this point.
@@ -208,21 +220,20 @@ impl AppCore {
         // Comparing the bytes as well would mean an equality pass over every
         // fragment on every request — up to `max_ref_bytes` each, now a
         // mebibyte — for a difference the id already excludes.
-        for (_, group) in &by_kind {
-            let sizes: Vec<_> = group
-                .iter()
-                .map(|(id, fragment)| (*id, fragment.len() as u64))
-                .collect();
-            match self.refs.first_unretained(&identity.tenant, &sizes) {
-                Ok(None) => {}
-                Ok(Some(id)) => {
-                    tracing::warn!(handle = %id, "newly emitted fragment is not retrievable");
-                    return false;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not verify newly emitted fragments");
-                    return false;
-                }
+        let sizes: Vec<_> = refs
+            .pairs()
+            .iter()
+            .map(|(id, fragment)| (*id, fragment.len() as u64))
+            .collect();
+        match self.refs.first_unretained(&identity.tenant, &sizes) {
+            Ok(None) => {}
+            Ok(Some(id)) => {
+                tracing::warn!(handle = %id, "newly emitted fragment is not retrievable");
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not verify newly emitted fragments");
+                return false;
             }
         }
         self.record_elisions(identity, refs, request_id);
@@ -269,8 +280,10 @@ impl AppCore {
         if stats.protected_refs.is_empty() {
             return;
         }
-        let ids: Vec<_> = stats.protected_refs.clone();
-        match self.refs.touch_many(&identity.tenant, &ids) {
+        match self
+            .refs
+            .touch_many(&identity.tenant, &stats.protected_refs)
+        {
             Ok(touched) => tracing::debug!(touched, "refreshed handles found in protected content"),
             Err(error) => tracing::warn!(%error, "could not refresh protected handles"),
         }
