@@ -15,6 +15,7 @@
 # without the proxy also removes a hop.
 #
 # SKIP_HARBOR=1 runs every gate and stops before spending anything.
+# ALLOW_LEFTOVER=1 starts although an aborted run's agents still call this port.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

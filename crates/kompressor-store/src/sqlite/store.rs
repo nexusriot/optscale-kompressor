@@ -7,13 +7,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::browse::into_stats;
 use super::{
-    BATCH_ROWS, RECLAIM_PAGES, SQL_BYTES_OF, SQL_CAP_BYTES, SQL_DELETE_EXPIRED, SQL_DELETE_ONE,
+    BATCH_ROWS, RECLAIM_PAGES, SQL_CAP_BYTES, SQL_DELETE_EXPIRED, SQL_DELETE_ONE,
     SQL_EVICTION_CANDIDATES, SQL_GET, SQL_PING, SQL_PURGE, SQL_PURGE_FIRST, SQL_STATS,
-    SQL_STATS_FOR_TENANT, SQL_TOTAL_BYTES, SQL_TOUCH, SQL_UPSERT, SqliteRefStore, clamp_i64,
+    SQL_STATS_FOR_TENANT, SQL_TOTAL_BYTES, SQL_TOUCH, SqliteRefStore, clamp_i64,
 };
 use crate::browse::RefBrowse;
 use crate::types::{
-    Lookup, PutMeta, RefRecord, RefStore, StoreError, StoreStats, Tenant, expires_at, is_expired,
+    Group, Lookup, PutMeta, RefRecord, RefStore, StoreError, StoreStats, Tenant, expires_at,
+    is_expired,
 };
 
 impl SqliteRefStore {
@@ -187,12 +188,20 @@ impl RefStore for SqliteRefStore {
         refs: &[(RefId, String)],
         meta: &PutMeta,
     ) -> Result<Option<Vec<u64>>, StoreError> {
-        if refs.is_empty() {
+        self.put_groups(tenant, &[(meta, refs.iter().collect())])
+    }
+
+    fn put_groups(
+        &self,
+        tenant: &Tenant,
+        groups: &[Group<'_>],
+    ) -> Result<Option<Vec<u64>>, StoreError> {
+        if groups.iter().all(|(_, refs)| refs.is_empty()) {
             return Ok(Some(Vec::new()));
         }
         let mut conn = self.conn.lock();
         let now = self.clock.now();
-        let mut created = Vec::with_capacity(refs.len());
+        let created;
         let added;
         {
             // One transaction for the batch: a request's elisions become
@@ -205,40 +214,7 @@ impl RefStore for SqliteRefStore {
             // once, `busy_timeout` or not, and the request went out
             // uncompressed.
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            added = if let [(id, fragment)] = refs {
-                let mut stmt = tx.prepare_cached(SQL_UPSERT)?;
-                let mut sized = tx.prepare_cached(SQL_BYTES_OF)?;
-
-                // A point read on the primary key: a re-store, which is
-                // most of them on a long conversation, charges only the
-                // difference (normally none) instead of the whole fragment.
-                let previous: i64 = sized
-                    .query_row(params![tenant.as_str(), id.body()], |row| row.get(0))
-                    .optional()?
-                    .unwrap_or(0);
-
-                // `RETURNING` reports the row as it stands after the
-                // upsert, so a re-store answers with its first creation.
-                let at: i64 = stmt.query_row(
-                    params![
-                        tenant.as_str(),
-                        id.body(),
-                        fragment.as_bytes(),
-                        fragment.len() as i64,
-                        meta.kind.as_str(),
-                        meta.request_id.as_deref(),
-                        clamp_i64(now),
-                        clamp_i64(now),
-                        clamp_i64(meta.ttl_seconds),
-                        clamp_i64(meta.max_lifetime_seconds),
-                    ],
-                    |row| row.get(0),
-                )?;
-                created.push(at.max(0) as u64);
-                fragment.len() as i64 - previous.max(0)
-            } else {
-                super::batch::put(&tx, tenant, refs, meta, clamp_i64(now), &mut created)?
-            };
+            (created, added) = super::batch::put(&tx, tenant, groups, clamp_i64(now))?;
             tx.commit()?;
         }
         // Charged only after the commit: a batch that rolled back stored nothing.
@@ -259,31 +235,43 @@ impl RefStore for SqliteRefStore {
         self.lookup(tenant, id, touch, || {})
     }
 
+    fn peek_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<Vec<Option<String>>, StoreError> {
+        let conn = self.conn.lock();
+        super::batch::peek(&conn, tenant, ids, clamp_i64(self.clock.now()))
+    }
+
     fn first_unretained(
         &self,
         tenant: &Tenant,
-        refs: &[(RefId, String)],
+        refs: &[(RefId, u64)],
     ) -> Result<Option<RefId>, StoreError> {
         if refs.is_empty() {
             return Ok(None);
         }
-        let mut conn = self.conn.lock();
+        let conn = self.conn.lock();
         let now = clamp_i64(self.clock.now());
-        // One snapshot for the batch rather than one per fragment.
-        let tx = conn.transaction()?;
-        super::batch::verify(&tx, tenant, refs, now)
+        super::batch::verify(&conn, tenant, refs, now)
     }
 
     fn touch_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<usize, StoreError> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock();
+        let conn = self.conn.lock();
         let now = clamp_i64(self.clock.now());
-        let tx = conn.transaction()?;
-        let touched = super::batch::touch(&tx, tenant, ids, now)?;
-        tx.commit()?;
-        Ok(touched)
+        super::batch::touch(&conn, tenant, ids, now)
+    }
+
+    fn hold_many(
+        &self,
+        tenant: &Tenant,
+        refs: &[(RefId, u64)],
+    ) -> Result<Option<RefId>, StoreError> {
+        if refs.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        super::batch::hold(&conn, tenant, refs, clamp_i64(self.clock.now()))
     }
 
     fn purge_expired(&self, now: u64) -> Result<u64, StoreError> {

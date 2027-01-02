@@ -782,5 +782,74 @@
     "predicted_wrong": 2,
     "conversations": 4,
     "stale_reads": 40
+  },
+  "provider": {
+    "continuing": 102,
+    "asked": 28,
+    "told": 26,
+    "answers": [
+      {
+        "label": "match",
+        "requests": 20
+      },
+      {
+        "label": "messages_changed",
+        "requests": 8
+      },
+      {
+        "label": "pending",
+        "requests": 2
+      }
+    ],
+    "lapsed": 12,
+    "comparable": 26,
+    "agreed": 24,
+    "disagreements": [
+      {
+        "request_id": "d7-c0-t10",
+        "model": "claude-opus-5-5",
+        "provider": "messages_changed",
+        "proxy": []
+      },
+      {
+        "request_id": "d6-c0-t10",
+        "model": "claude-opus-5-5",
+        "provider": "messages_changed",
+        "proxy": []
+      }
+    ],
+    "thinking_reported": 32,
+    "thinking_dropped": 2,
+    "thinking_lost": 2,
+    "new_drops": [
+      {
+        "cause": "promotion",
+        "reason": "prefix",
+        "requests": 2,
+        "blocks": 2
+      }
+    ],
+    "thinking_mismatched": 0,
+    "rewritten": 6,
+    "rewritten_affected": 0,
+    "policies": [
+      {
+        "label": "drop_block",
+        "requests": 32
+      }
+    ],
+    "prefix_trips": [
+      {
+        "label": "promotion",
+        "requests": 2
+      }
+    ],
+    "tools": [
+      {
+        "name": "Bash",
+        "bytes": 9000,
+        "lists": 2
+      }
+    ]
   }
 }

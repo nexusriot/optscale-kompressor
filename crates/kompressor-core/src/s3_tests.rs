@@ -70,7 +70,7 @@ fn the_prefix_is_kept_to_a_folder_whatever_it_was_written_as() {
             ..S3Config::default()
         };
         config.prefix = prefix.into();
-        S3::new(&config).expect("valid")
+        S3::new(&config, &NetworkConfig::default()).expect("valid")
     };
     assert_eq!(client("").prefix(), "");
     assert_eq!(client("/").prefix(), "");
@@ -314,7 +314,7 @@ fn an_archive_goes_up_with_its_checksum_and_the_old_ones_are_pruned() {
         assert_eq!(done.bytes, format!("archive {index}").len() as u64);
         assert_eq!(done.destination, format!("s3://bucket/kompressor/{name}"));
     }
-    let kept = S3::new(&config.maintenance.s3)
+    let kept = S3::new(&config.maintenance.s3, &config.network)
         .expect("client")
         .list()
         .expect("list");
@@ -384,7 +384,11 @@ fn an_incomplete_upload_does_not_displace_a_verified_archive() {
 #[test]
 fn concurrent_uploads_cannot_replace_an_archive() {
     let (url, store) = fake_store();
-    let mut client = S3::new(&configured(&url, 0).maintenance.s3).unwrap();
+    let mut client = S3::new(
+        &configured(&url, 0).maintenance.s3,
+        &NetworkConfig::default(),
+    )
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let name = backup::archive_name(1_000_000_000_000);
     let path = dir.path().join(&name);
@@ -426,7 +430,7 @@ fn a_damaged_archive_is_never_uploaded_as_a_new_backup() {
 fn a_large_archive_is_sent_in_parts_and_comes_back_whole() {
     let (url, store) = fake_store();
     let config = configured(&url, 0);
-    let mut client = S3::new(&config.maintenance.s3).expect("client");
+    let mut client = S3::new(&config.maintenance.s3, &config.network).expect("client");
     client.single_max = 10;
     client.part_size = 7;
     let dir = tempfile::tempdir().expect("dir");
@@ -448,7 +452,11 @@ fn a_large_archive_is_sent_in_parts_and_comes_back_whole() {
 fn multipart_completion_needs_a_success_body_even_on_http_200() {
     let (url, store) = fake_store();
     store.lock().unwrap().completion_error = true;
-    let mut client = S3::new(&configured(&url, 0).maintenance.s3).unwrap();
+    let mut client = S3::new(
+        &configured(&url, 0).maintenance.s3,
+        &NetworkConfig::default(),
+    )
+    .unwrap();
     client.single_max = 1;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive");
@@ -465,7 +473,7 @@ fn a_refusal_is_reported_with_the_stores_reason_and_no_key() {
     let (url, store) = fake_store();
     store.lock().expect("lock").refuse = Some(403);
     let config = configured(&url, 0);
-    let error = S3::new(&config.maintenance.s3)
+    let error = S3::new(&config.maintenance.s3, &config.network)
         .expect("client")
         .probe()
         .expect_err("refused")
@@ -542,4 +550,89 @@ fn the_newest_local_archive_is_uploaded_once() {
         store.lock().unwrap().objects[&format!("kompressor/{name}")],
         b"one"
     );
+}
+
+#[test]
+fn uploads_go_through_the_socks5_proxy_with_its_password() {
+    use crate::network::testing::SocksServer;
+    let (url, store) = fake_store();
+    let port = url.rsplit(':').next().expect("port");
+    let server = SocksServer::with_password("alice", "s3cret");
+    // A name only the proxy resolves: reaching it at all proves the route.
+    let mut config = configured(&format!("http://s3.test:{port}"), 0);
+    config.network.socks5 = server.url();
+    config.network.socks5_username = "alice".into();
+    config.network.socks5_password = "s3cret".into();
+    let dir = tempfile::tempdir().expect("dir");
+    let name = backup::archive_name(1_000_000_000_000);
+    let path = dir.path().join(&name);
+    std::fs::write(&path, "through socks").expect("write");
+    upload_archive(&config, &path, &name).expect("uploaded through the proxy");
+    assert_eq!(
+        store.lock().expect("lock").objects[&format!("kompressor/{name}")],
+        b"through socks"
+    );
+    let targets = server.connected();
+    assert!(!targets.is_empty());
+    assert!(
+        targets.iter().all(|t| t == &format!("s3.test:{port}")),
+        "{targets:?}"
+    );
+}
+
+/// Found on a VPS behind a password SOCKS5 proxy: the Maintenance page and
+/// the scheduled-backup warning said only "error sending request", which
+/// does not tell a wrong proxy password from a proxy that is down.
+#[test]
+fn a_proxy_failure_says_what_went_wrong() {
+    use crate::network::testing::{SocksServer, closed_port};
+    let (url, _store) = fake_store();
+    let port = url.rsplit(':').next().expect("port");
+
+    let server = SocksServer::with_password("alice", "s3cret");
+    let mut config = configured(&format!("http://s3.test:{port}"), 0);
+    config.network.socks5 = server.url();
+    config.network.socks5_username = "alice".into();
+    config.network.socks5_password = "wrong".into();
+    let error = S3::new(&config.maintenance.s3, &config.network)
+        .expect("client")
+        .probe()
+        .expect_err("refused by the proxy")
+        .to_string();
+    assert!(error.contains("credentials not accepted"), "{error}");
+
+    config.network.socks5 = format!("socks5h://127.0.0.1:{}", closed_port());
+    let error = S3::new(&config.maintenance.s3, &config.network)
+        .expect("client")
+        .probe()
+        .expect_err("no proxy there")
+        .to_string();
+    assert!(error.contains("SOCKS"), "{error}");
+}
+
+#[test]
+fn a_bucket_on_loopback_is_reached_directly_with_a_socks5_proxy_set() {
+    use crate::network::testing::SocksServer;
+    let (url, _store) = fake_store();
+    let server = SocksServer::open();
+    let mut config = configured(&url, 0);
+    config.network.socks5 = server.url();
+    config.network.no_proxy = vec!["minio.internal".into()];
+    S3::new(&config.maintenance.s3, &config.network)
+        .expect("client")
+        .probe()
+        .expect("reached");
+    assert!(server.seen().is_empty(), "{:?}", server.seen());
+}
+
+#[test]
+fn an_invalid_network_setting_is_refused_before_any_request() {
+    let (url, _store) = fake_store();
+    let mut config = configured(&url, 0);
+    config.network.socks5 = "http://proxy:3128".into();
+    let error = S3::new(&config.maintenance.s3, &config.network)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(error.contains("network.socks5"), "{error}");
 }

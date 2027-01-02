@@ -392,3 +392,45 @@ pub(super) fn optimize_what_is_due(
         ));
     }
 }
+
+/// Save the proxy's per-conversation state every `proxy.state_save_interval`
+/// until shutdown. `None` when there is no state file or no interval; the
+/// shutdown save in [`run`](super::run) happens either way.
+pub(super) fn scheduled_state_saves(
+    core: &AppCore,
+    proxy: Option<&kompressor_proxy::ProxyState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let proxy = proxy?.clone();
+    let config = core.config();
+    let every = config.proxy.state_save_interval;
+    if config.proxy.state_path.trim().is_empty() || every.is_zero() {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The first tick is immediate, and there is nothing new to save yet.
+        ticks.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = ticks.tick() => save_proxy_state(&proxy).await,
+            }
+        }
+    }))
+}
+
+/// Write the proxy's state file off the runtime, logging the outcome.
+pub(super) async fn save_proxy_state(proxy: &kompressor_proxy::ProxyState) {
+    let proxy = proxy.clone();
+    match tokio::task::spawn_blocking(move || proxy.save_state()).await {
+        Ok(Ok(Some(path))) => {
+            tracing::debug!(path = %path.display(), "saved the proxy state");
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "could not save the proxy state"),
+        Err(error) => tracing::warn!(%error, "saving the proxy state stopped"),
+    }
+}

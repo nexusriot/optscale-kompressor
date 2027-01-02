@@ -67,6 +67,15 @@ pub enum ApiError {
     /// own reason and never carries a credential.
     #[error("{0}")]
     BadGateway(String),
+    /// What was asked cannot apply to this deployment.
+    #[error("{0}")]
+    Conflict(String),
+    /// Over a limit of this deployment's; later may be different.
+    #[error("{0}")]
+    Limited(String),
+    /// Something this needs is at work on something else.
+    #[error("{0}")]
+    Busy(String),
 }
 
 impl ApiError {
@@ -82,6 +91,9 @@ impl ApiError {
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -98,6 +110,9 @@ impl ApiError {
             ApiError::Internal(_) => "internal_error",
             ApiError::NotFound(_) => "not_found",
             ApiError::BadGateway(_) => "storage_unavailable",
+            ApiError::Conflict(_) => "conflict",
+            ApiError::Limited(_) => "limit_reached",
+            ApiError::Busy(_) => "busy",
         }
     }
 

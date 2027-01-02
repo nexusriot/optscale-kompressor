@@ -240,3 +240,33 @@ fn adopting_a_scratch_reproduces_its_handles() {
     real.adopt(scratch);
     assert_eq!(real.pairs()[0].0, id);
 }
+
+/// A marker is a pointer, not a payload: a fragment that is nothing but
+/// markers is refused, and the refusal vetoes the elision the way an
+/// oversized one does.
+#[test]
+fn a_bare_marker_is_never_stored_as_an_original() {
+    let mut refs = RefCollector::new(1 << 20);
+    for bare in [
+        "[... 40 log lines omitted [ref:k_AbC123dEf456]]",
+        "  # [... 77 body lines omitted from join; retrieve: ref:k_AbC123dEf456]",
+        "\"... 30 similar items omitted [ref:k_AbC123dEf456] ...\",",
+        "…[+1840 chars ref:k_DeF456ghI789]",
+        "[... 3 library frames omitted [ref:k_AbC123dEf456]]\n\n[... 2 rows omitted]",
+        "[Read superseded: src/a.rs was read again later in this conversation [... 1 read omitted [ref:k_AbC123dEf456]]]",
+    ] {
+        let before = refs.oversized_attempts();
+        assert_eq!(refs.stash(bare), None, "{bare}");
+        assert_eq!(refs.oversized_attempts(), before + 1, "{bare}");
+    }
+    assert!(refs.is_empty());
+    assert_eq!(refs.oversized_refusals(), 0, "not a size refusal");
+    // content that merely carries a marker is still content
+    for content in [
+        "error: build failed\n[... 40 log lines omitted [ref:k_AbC123dEf456]]",
+        "retry: connection refused [×4]",
+        "",
+    ] {
+        assert!(refs.stash(content).is_some(), "{content:?}");
+    }
+}

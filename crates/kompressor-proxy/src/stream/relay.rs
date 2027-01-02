@@ -35,7 +35,7 @@ impl StreamRelay {
             let end = self
                 .read_round(&mut stream, &tx, outcome.rounds, &hidden, intercept)
                 .await;
-            let (turn, usage) = match end {
+            let (turn, usage, answer) = match end {
                 RoundEnd::ClientGone => {
                     outcome.client_gone = true;
                     break;
@@ -45,14 +45,32 @@ impl StreamRelay {
                     outcome.upstream_error = true;
                     break;
                 }
-                RoundEnd::Finished { usage, stop_reason } => {
+                RoundEnd::Finished {
+                    usage,
+                    stop_reason,
+                    answer,
+                } => {
+                    if outcome.rounds == 0 {
+                        outcome.answer = answer;
+                    }
                     turn::add_usage(&mut total, &usage);
+                    outcome.round_usage.push(usage);
                     outcome.stop_reason = stop_reason;
                     break;
                 }
-                RoundEnd::Intercepted { turn, usage } => (turn, usage),
+                RoundEnd::Intercepted {
+                    turn,
+                    usage,
+                    answer,
+                } => (turn, usage, answer),
             };
+            // The first round carried the request the client made; the later
+            // ones carry this proxy's own additions to it.
+            if outcome.rounds == 0 {
+                outcome.answer = answer;
+            }
             turn::add_usage(&mut total, &usage);
+            outcome.round_usage.push(usage.clone());
 
             if self.budget.is_spent() {
                 refusals += 1;
@@ -94,7 +112,9 @@ impl StreamRelay {
     async fn recovery_error(&self, tx: &Sender<ClientChunk>, code: &str) {
         let message = "kompressor: could not complete the retrieval loop";
         let error = match self.family {
-            ApiFamily::OpenAiChat => format!(
+            ApiFamily::OpenAiChat
+            | ApiFamily::GeminiGenerateContent
+            | ApiFamily::BedrockConverse => format!(
                 "data: {}\n\n",
                 json!({"error": {
                     "type": "kompressor_retrieve_loop", "code": code, "message": message
@@ -191,6 +211,11 @@ impl StreamRelay {
             tokens = tokens.saturating_add(cost);
             results.push((call.clone(), payload));
         }
+        // As on the buffered path: siblings ride in what the allowance leaves.
+        if !spent && let Some(submission) = self.outbound.json() {
+            let attached = retriever.attach_siblings(submission, &mut results, left);
+            tokens = tokens.saturating_add(attached.tokens);
+        }
 
         let synthetic = turn.as_response();
         let mut next = self.outbound.json().cloned()?;
@@ -204,6 +229,9 @@ impl StreamRelay {
             self.failopen
                 .record(Stage::RetrieveRound, &"could not build the next round");
             return None;
+        }
+        if let Some(submission) = self.outbound.json() {
+            retriever.capture_round(self.budget.rounds + 1, submission);
         }
         self.budget.spend(tokens);
 

@@ -1,0 +1,6 @@
+Usage: kompressor hook status cursor [OPTIONS]
+
+Options:
+      --project        
+      --config <PATH>  
+  -h, --help           Print help

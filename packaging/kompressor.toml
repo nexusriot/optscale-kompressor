@@ -108,6 +108,27 @@ path = "/var/lib/kompressor/stats.db"
 # breakdown stay. 0 keeps it as long as the request.
 # context_retention_days = 14
 
+# Show what users' Cursor hooks did on this service's dashboard: each user
+# sends it with `kompressor hook install cursor --forward URL`, the URL being
+# server.stats_listen. This database is readable by every account on the
+# machine, so what they send is too (tool names, sizes and times, never output).
+# [stats.ingest]
+# enabled = true
+
+# Reach the internet through a SOCKS5 proxy, for a network with no direct
+# route out: every provider request, the websocket relay, the intercept
+# listener's tunnels and S3 uploads go through it. socks5h:// lets the proxy
+# resolve names (what a network with no DNS of its own needs); socks5://
+# resolves them here. The username and password are optional. Loopback is
+# always direct. Keep the password out of this file with
+# KOMPRESSOR__NETWORK__SOCKS5_PASSWORD.
+# See "Behind a SOCKS5 proxy" in docs/QUICKSTART.md.
+# [network]
+# socks5 = "socks5h://proxy.internal:1080"
+# socks5_username = "kompressor"
+# socks5_password = "..."
+# no_proxy = ["minio.internal", "10.0.0.0/8"]
+
 [log]
 level = "info"
 format = "json"
@@ -116,6 +137,11 @@ format = "json"
 retrieve_tool = "auto"
 frozen_prefix = "marker"
 cache_ttl = "default"
+# What the proxy decided for each open conversation, kept across a restart. A
+# restart without it sends compressed history as the original: the prompt cache
+# is written again, and models that check what precedes a thinking block may
+# refuse the request. It holds hashes, counts and names, no message text.
+state_path = "/var/lib/kompressor/proxy-state.json"
 # Codex opens ws://.../v1/responses before trying HTTPS, and a ChatGPT-plan
 # session cannot be told not to. Relaying it is what keeps such a session on
 # this proxy, compressed. Refusing it costs about thirteen seconds of retries
@@ -135,6 +161,8 @@ websocket_relay = true
 #     message, so the marker rule would freeze the whole conversation.
 #   * cache_ttl "adaptive": one-hour cache entries once a conversation has
 #     paused past five minutes.
+#   * retrieve_replay: a fetch answered here is put back into later turns. Models
+#     that check what precedes a thinking block refuse the next turn without it.
 #   * no function-body elision: bodies were fetched back 71% of the time.
 #   * no elision saving under 4,000 characters: worth less than the retrieve
 #     round it invites.
@@ -142,6 +170,7 @@ websocket_relay = true
 retrieve_tool = "always"
 frozen_prefix = "first_seen"
 cache_ttl = "adaptive"
+retrieve_replay = true
 
 [proxy.providers.anthropic.engine]
 enable_code_aware = false

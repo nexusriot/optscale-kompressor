@@ -164,3 +164,13 @@ fn the_fallback_body_differs_only_in_max_tokens() {
     ping.fall_back_to_one();
     assert_eq!(ping.body, one, "falling back twice changes nothing");
 }
+
+#[test]
+fn a_ping_says_when_every_marker_asks_for_an_hour() {
+    let mut body = sent();
+    body["system"][0]["cache_control"]["ttl"] = json!("1h");
+    let ping = ping_for(&body).expect("whether it is armed is the plan's to say");
+    assert!(ping.one_hour);
+    let ping = ping_for(&sent()).expect("a five-minute request is pinged as ever");
+    assert!(!ping.one_hour);
+}

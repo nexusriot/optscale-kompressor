@@ -16,7 +16,7 @@ locally; keep-warm is disabled, including provider overrides. Environment
 configuration overrides are removed. This replays compression, not elapsed
 cache lifetimes or the provider's original usage and tool decisions.
 
-The upstream simulates a provider prompt cache (`PromptCache`) and reports its
+The upstream simulates a provider prompt cache (`promptcache.py`) and reports its
 reads, because the proxy acts on them: a rewrite that came out larger is kept,
 not discarded, once the provider has served its prefix from cache. Without the
 simulation every such rewrite is discarded and the replay compresses less than
@@ -60,6 +60,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from promptcache import PromptCache  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[2]
 PACKAGED = REPO / "packaging" / "kompressor.toml"
 
@@ -79,105 +82,6 @@ def classify(body: dict) -> str | None:
     if isinstance(body.get("messages"), list):
         return "/v1/chat/completions"
     return None
-
-
-CHARS_PER_TOKEN = 4
-# Anthropic looks back this many blocks from a breakpoint for an earlier write.
-LOOKBACK_BLOCKS = 20
-# OpenAI caches nothing below this many prompt tokens, then in steps of this.
-OPENAI_MIN_CACHED, OPENAI_STEP = 1024, 128
-
-
-def prompt_blocks(path: str, body: dict) -> list:
-    """The prompt in the order a provider renders it, one entry per block."""
-    def listed(value):
-        if value is None:
-            return []
-        return value if isinstance(value, list) else [value]
-
-    if path.endswith("/messages"):
-        return listed(body.get("tools")) + listed(body.get("system")) + listed(body.get("messages"))
-    if path.endswith("/responses"):
-        return listed(body.get("tools")) + listed(body.get("instructions")) + listed(body.get("input"))
-    return listed(body.get("tools")) + listed(body.get("messages"))
-
-
-def unmarked(block):
-    """The block as the provider caches it: the breakpoint is not content, and
-    it moves to the newest turn on every request."""
-    if isinstance(block, dict):
-        return {k: unmarked(v) for k, v in block.items() if k != "cache_control"}
-    if isinstance(block, list):
-        return [unmarked(v) for v in block]
-    return block
-
-
-def marks_cache(block) -> bool:
-    if isinstance(block, dict):
-        return "cache_control" in block or any(marks_cache(v) for v in block.values())
-    if isinstance(block, list):
-        return any(marks_cache(v) for v in block)
-    return False
-
-
-class PromptCache:
-    """A provider's prompt cache, reduced to what the proxy reads back.
-
-    The proxy decides some things from the cache reads the provider reports:
-    above all, `has_been_cached` keeps a rewrite that came out larger rather
-    than discard it and break a prefix the provider already holds. A stub that
-    always reports zero turns that guard off, and the replay then forwards
-    originals the live run never did.
-
-    Anthropic: a prefix is written at every `cache_control` breakpoint, and a
-    request reads the longest written prefix that ends at most
-    `LOOKBACK_BLOCKS` blocks before one of its own breakpoints. A request with
-    no breakpoint reads and writes nothing. OpenAI caches automatically: every
-    prefix is written, and reads are reported from `OPENAI_MIN_CACHED` tokens in
-    steps of `OPENAI_STEP`.
-
-    Nothing expires: a replay has no elapsed time, so the live run's own
-    expiries (idle gaps, keep-warm misses) are not reproduced. Tokens are
-    estimated from characters, so the counts are approximate; only whether and
-    roughly how much was read matters to the proxy. Deterministic in the bodies
-    it is sent, so two binaries replayed with it remain comparable.
-    """
-
-    def __init__(self):
-        self.written: set[str] = set()
-
-    def usage(self, path: str, body: dict) -> tuple[int, int, int]:
-        """(uncached input, cache read, cache write) tokens for this request."""
-        blocks = prompt_blocks(path, body)
-        anthropic = path.endswith("/messages")
-        digest = hashlib.sha256(str(body.get("model")).encode())
-        hashes, ends, total = [], [], 0
-        for block in blocks:
-            text = json.dumps(unmarked(block), sort_keys=True, ensure_ascii=False)
-            digest.update(text.encode())
-            hashes.append(digest.copy().hexdigest())
-            total += len(text)
-            ends.append(total)
-        if anthropic:
-            breakpoints = [i for i, block in enumerate(blocks) if marks_cache(block)]
-        else:
-            breakpoints = list(range(len(blocks)))
-        read_at = -1
-        for point in breakpoints:
-            for i in range(point, max(point - LOOKBACK_BLOCKS, 0) - 1, -1):
-                if hashes[i] in self.written:
-                    read_at = max(read_at, i)
-                    break
-        read = ends[read_at] // CHARS_PER_TOKEN if read_at >= 0 else 0
-        whole = max(total // CHARS_PER_TOKEN, 1)
-        if not anthropic:
-            read = 0 if read < OPENAI_MIN_CACHED else read - read % OPENAI_STEP
-            self.written.update(hashes)
-            return whole - read, read, 0
-        last = breakpoints[-1] if breakpoints else -1
-        write = max(ends[last] // CHARS_PER_TOKEN - read, 0) if last > read_at else 0
-        self.written.update(hashes[i] for i in breakpoints)
-        return max(whole - read - write, 1), read, write
 
 
 def reply_for(path: str, model: str, usage: tuple[int, int, int] = (1, 0, 0)) -> dict:
@@ -329,7 +233,7 @@ def write_config(out: Path, upstream_port: int, proxy_port: int, source: Path = 
                        mcp_listen="", stats_listen="", queue_timeout="600s"),
         "refs": dict(path=(out / "refs.db").as_posix()),
         "stats": dict(path=(out / "stats.db").as_posix()),
-        "proxy": dict(compress_timeout="600s", cache_keep_warm=False),
+        "proxy": dict(compress_timeout="600s", cache_keep_warm=False, state_path=""),
         # A scheduled backup would be written wherever the source said.
         "maintenance": dict(backup_dir=""),
     }
@@ -401,6 +305,8 @@ def isolated(text: str, out: Path, upstream: str, proxy_port: int) -> None:
         wrong.append("maintenance.backup_dir is set")
     if "intercept" in proxy:
         wrong.append("proxy.intercept is present")
+    if proxy.get("state_path"):
+        wrong.append("proxy.state_path is set")
     if proxy.get("cache_keep_warm") is not False:
         wrong.append("proxy.cache_keep_warm is not off")
     wrong += [f"proxy.providers.{name}.cache_keep_warm is on"

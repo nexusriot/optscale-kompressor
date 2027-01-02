@@ -197,11 +197,77 @@ fn blocks_after_the_breakpoint_are_still_on_offer() {
 }
 
 #[test]
+fn the_cloud_platforms_paths_are_recognised() {
+    let vertex_claude = "/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict";
+    assert_eq!(
+        detect_family(vertex_claude),
+        Some(ApiFamily::AnthropicMessages)
+    );
+    assert_eq!(platform(vertex_claude), Platform::Vertex);
+    assert_eq!(
+        model_in_path(vertex_claude).as_deref(),
+        Some("claude-sonnet-4-5@20250929")
+    );
+    assert!(streams_by_path(vertex_claude));
+
+    let vertex_gemini = "/vertex/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-pro:generateContent";
+    assert_eq!(
+        detect_family(vertex_gemini),
+        Some(ApiFamily::GeminiGenerateContent)
+    );
+    assert!(!streams_by_path(vertex_gemini));
+
+    let google = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse";
+    assert_eq!(
+        detect_family(google),
+        Some(ApiFamily::GeminiGenerateContent)
+    );
+    assert_eq!(platform(google), Platform::GoogleAi);
+    assert_eq!(model_in_path(google).as_deref(), Some("gemini-2.5-flash"));
+    assert!(streams_by_path(google));
+
+    let invoke = "/model/anthropic.claude-sonnet-4-5-20250929-v1%3A0/invoke-with-response-stream";
+    assert_eq!(detect_family(invoke), Some(ApiFamily::AnthropicMessages));
+    assert_eq!(platform(invoke), Platform::Bedrock);
+    assert_eq!(
+        model_in_path(invoke).as_deref(),
+        Some("anthropic.claude-sonnet-4-5-20250929-v1:0")
+    );
+    assert!(streams_by_path(invoke));
+
+    let converse = "/bedrock/model/amazon.nova-pro-v1:0/converse";
+    assert_eq!(detect_family(converse), Some(ApiFamily::BedrockConverse));
+    assert!(!streams_by_path(converse));
+    assert!(streams_by_path("/model/m/converse-stream"));
+
+    assert_eq!(platform("/v1/messages"), Platform::Direct);
+    assert_eq!(model_in_path("/v1/chat/completions"), None);
+}
+
+#[test]
+fn the_cloud_platforms_neighbours_are_not_families() {
+    for path in [
+        "/v1beta/models/gemini-2.5-pro:countTokens",
+        "/v1beta/models/text-embedding-004:embedContent",
+        "/v1beta/models/gemini-2.5-pro:batchGenerateContent",
+        "/v1/projects/p/locations/l/publishers/anthropic/models/claude:countTokens",
+        "/v1/projects/p/locations/l/publishers/meta/models/llama:rawPredict",
+        "/model/m/apply-guardrail",
+        "/model/m",
+        "/v1beta/models",
+    ] {
+        assert_eq!(detect_family(path), None, "{path}");
+    }
+}
+
+#[test]
 fn walker_for_returns_the_walker_that_speaks_that_family() {
     for family in [
         ApiFamily::OpenAiChat,
         ApiFamily::OpenAiResponses,
         ApiFamily::AnthropicMessages,
+        ApiFamily::GeminiGenerateContent,
+        ApiFamily::BedrockConverse,
     ] {
         assert_eq!(walker_for(family).family(), family);
     }

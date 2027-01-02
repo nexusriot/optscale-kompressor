@@ -50,6 +50,7 @@
 #![forbid(unsafe_code)]
 
 pub mod advisor;
+pub mod agents;
 pub mod analysis;
 pub mod breakdown;
 pub mod cache;
@@ -63,6 +64,7 @@ pub mod health;
 pub mod history;
 pub mod insights;
 pub mod live;
+pub mod measured;
 pub mod prefix;
 pub mod purge;
 pub mod quality;
@@ -70,6 +72,7 @@ pub mod reader;
 pub mod retention;
 pub mod schema;
 pub mod scorecards;
+pub mod shaping;
 pub mod traffic;
 pub mod writer;
 
@@ -79,13 +82,14 @@ pub use config::{
 };
 pub use error::StatsError;
 pub use events::{
-    BackupEvent, Event, MaintenanceEvent, OptimizationEvent, ProtectedRefEvent, ProxyRequestEvent,
-    RetrievalEvent, StoreSample, Surface,
+    BackupEvent, Elided, ElisionsEvent, Event, MaintenanceEvent, OptimizationEvent,
+    ProcessStartEvent, ProtectedRefEvent, ProxyRequestEvent, RetrievalEvent, RetrieveRoundsEvent,
+    RoundUsage, StoreSample, Surface,
 };
 pub use reader::{
-    Bucket, BucketRow, DailyRollup, ModeTotals, ProviderCoverage, ProxyRow, RefCount,
-    RequestEconomy, RetrievalSummary, SessionOutcome, StatsReader, Summary, SurfaceTotals,
-    TypeCoverage,
+    Bucket, BucketRow, CursorConversation, CursorReport, CursorSource, DailyRollup, Fetched,
+    ModeTotals, ProviderCoverage, ProxyRow, RefCount, RequestEconomy, RetrievalSummary,
+    SessionOutcome, StatsReader, Summary, SurfaceTotals, ToolRow, TypeCoverage,
 };
 pub use retention::PruneCounts;
 pub use writer::{StatsHandle, StatsSink, StatsWriter, Upkeep, null_sink, spawn};
@@ -94,6 +98,8 @@ pub use writer::{StatsHandle, StatsSink, StatsWriter, Upkeep, null_sink, spawn};
 mod advisor_tests;
 #[cfg(test)]
 mod analysis_tests;
+#[cfg(test)]
+mod measured_tests;
 #[cfg(test)]
 mod prefix_tests;
 #[cfg(test)]

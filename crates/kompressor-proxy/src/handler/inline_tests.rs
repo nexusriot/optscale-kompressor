@@ -53,17 +53,18 @@ fn repeated_markers_are_read_once_even_on_misses() {
         .collect();
     let mut reads = Vec::new();
     let query = "disk full";
-    let hits = matching_fragments(&messages, query, &ids[..1], |id| {
-        reads.push(*id);
-        if id == &ids[1] {
-            None
-        } else if id == &ids[2] {
-            Some("unrelated".into())
-        } else {
-            Some("full disk".into())
-        }
+    let hits = matching_fragments(&messages, query, &ids[..1], |batch| {
+        reads.push(batch.to_vec());
+        batch
+            .iter()
+            .map(|id| match id {
+                id if id == &ids[1] => None,
+                id if id == &ids[2] => Some("unrelated".into()),
+                _ => Some("full disk".into()),
+            })
+            .collect()
     });
-    assert_eq!(reads, ids[1..7]);
+    assert_eq!(reads, [ids[1..].to_vec()], "one read, each marker once");
     assert_eq!(hits.len(), 4);
     assert_eq!(hits[0], (ids[3], estimate_tokens("full disk", "")));
     assert!(

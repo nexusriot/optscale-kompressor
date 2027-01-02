@@ -33,7 +33,7 @@ accept the same `from`/`to` pair. Analysis uses retained raw events; daily
 archives cannot reconstruct turn history. Token reduction remains an estimate
 per request, not a monetary saving or a count of unique content.
 
-Sixteen more pages sit beside those on the statistics listener, linked from each
+Seventeen more pages sit beside those on the statistics listener, linked from each
 other and from every page's **Dashboards** link:
 
 - `/health`: one verdict for the last hour (or any window) — upstream incidents
@@ -41,7 +41,8 @@ other and from every page's **Dashboards** link:
   engine p95 and slots busy now, retrieval misses and budget-withheld asks, ref
   store fill against its cap, and dropped statistics — each judged ok, warn or
   bad against a fixed threshold and linked to the dashboard that explains it.
-  The Live page links to it.
+  The **Dashboards** links open here, and the Live page also links to it as
+  **Health**.
 - `/trends`: weekly (or daily, or monthly) net tokens removed, prompt-cache
   saving, input cost, conversations and errors for up to two years. It reads the
   daily archive as well as raw rows, so it reaches past the raw-row retention,
@@ -115,7 +116,7 @@ other and from every page's **Dashboards** link:
 - `/advisor`: which of the opt-in settings would pay on this traffic. One row
   per setting — pinned tool order, kept beta tokens, an OpenAI cache key,
   schema compaction, recompaction on a lapsed cache, the read decisions,
-  reasoning elision, and tool deferral, which is not built — with whether it
+  reasoning elision, and tool deferral — with whether it
   is on now, a verdict (turn on, not worth it, not enough data), the value to
   set, the figure the verdict rests on beside the bar it was held against, a
   ceiling on the saving, and the reason in a sentence. Under it, the figures
@@ -124,6 +125,17 @@ other and from every page's **Dashboards** link:
   optima; three of the figures (what compaction would remove, what a
   recompaction would rewrite, whether a client names its own cache key) are
   measured on every request without acting on them.
+
+- `/cursor`: what hook mode did for Cursor, per agent tool — results seen and
+  compressed, tokens in and the estimate removed, what shadow mode says it
+  would have removed, MCP results Cursor had already spilled to a file (out of
+  a hook's reach), and results over the spill threshold that reached the model
+  inline because they were compressed. Under it, usage per conversation from
+  the desktop's `stop` events (empty for CLI sessions). `kompressor stats
+  by-tool` prints the same per-tool rows; see [CURSOR.md](CURSOR.md). With
+  `stats.ingest.enabled` it also shows what other accounts' hooks send, who
+  sends, and what was fetched back. The tab is hidden where there is nothing
+  from Cursor and nothing is taken.
 
 - `/context-growth`: how large the prompt is on each turn, how it grows with a
   conversation's length, and what the part past 200K tokens costs at the least
@@ -158,7 +170,7 @@ statistics listener (`server.stats_listen`) as well.
 | `GET /v1/stats/analysis?from=&to=` | the analysis overview (`report`, `stats_dropped`, `retention_days`); defaults to the last 24 h |
 | `GET /v1/stats/analysis/retrievals?from=&to=` | retrieval amplification |
 | `GET /v1/stats/analysis/latency?from=&to=` | latency and reliability |
-| `GET /v1/stats/analysis/compare?from=&to=` | historical comparison; `compare_from`/`compare_to`, `model`, `mode`, `surface`, `experiment_id`, `run_id` |
+| `GET /v1/stats/analysis/compare?from=&to=` | historical comparison; `compare_from`/`compare_to`, `model`, `mode`, `surface`, `experiment_id`, `run_id`; `output_shaping` sets the two arms of `proxy.output_shaping` against each other within the window |
 | `GET /v1/stats/trends?window=26w&bucket=week` | per-period history from raw rows and the daily archive; `window` up to `104w`, `bucket` `day`, `week` or `month`, or `from=&to=` up to 730 days |
 | `GET /v1/stats/yield?window=24h` | tokens removed per content type (estimated by message share) and retrieval asks per fragment kind |
 | `GET /v1/stats/store-health?window=24h` | the ref store's census by kind, age and expiry, its size over time, minted versus asked handles, expired and missing asks |
@@ -172,8 +184,9 @@ statistics listener (`server.stats_listen`) as well.
 | `GET /v1/stats/models?window=24h` | per API family and model: client requests and pings, billed input split by how it was billed, engine runs, reduction and latency percentiles, retrieval rounds and tokens put back, net saving, upstream failures |
 | `GET /v1/stats/activity?window=7d` | requests, pings, pass-through, billed input, cache writes and engine savings per weekday and hour (UTC), the busiest cell and the busiest eight consecutive hours |
 | `GET /v1/stats/cohorts?window=7d` | conversations bucketed by client turns, each with its billed input, cost share, net saving and median length, and the share of conversations that carries half the cost |
-| `GET /v1/stats/prefix?window=24h` | compared requests and how many moved nothing; per prompt segment the turns the client changed it and the turns only the proxy did, with the prefix-change losses, tokens and cost put down to each; losses the observations cannot explain; request composition per model; volatile values in instructions; predicted-cold precision and recall per lifetime and margin |
+| `GET /v1/stats/prefix?window=24h` | compared requests and how many moved nothing; per prompt segment the turns the client changed it and the turns only the proxy did, with the prefix-change losses, tokens and cost put down to each; losses the observations cannot explain; request composition per model; volatile values in instructions; predicted-cold precision and recall per lifetime and margin; the provider's own account of a miss, where the client asked for one |
 | `GET /v1/stats/advisor?window=24h` | one `advice` row per opt-in setting: `verdict` (`turn_on`, `not_worth_it`, `not_enough_data`), `value` to set, `enabled` now, `built`, the `measure` and `threshold` with what they are a share of, a `saving` ceiling in input-equivalent tokens, `why`, and the `facts` behind it; plus `effects`, what the settings that are on did in the window |
+| `GET /v1/stats/cursor?window=24h` | hook-mode results per agent `tools` row (results, compressed, chars and tokens in, tokens removed, shadow estimate, spilled, kept inline, conversations), usage per Cursor conversation, `fetched` (asks, found, tokens put back) and `sources`, the accounts that send here; `source=<id>` narrows it to one |
 | `GET /v1/stats/context-growth?window=7d` | context per turn: median and largest, input and cost by size band and by each conversation's largest context, context by turn of the conversation, a timeline split at 200K tokens, the 50 costliest conversations |
 | `GET /v1/stats/missed-savings?window=7d` | tokens left alone by reason (per turn and distinct, share of the tokens shown in each half of the window), by kind over time, and by build |
 | `GET /v1/stats/tool-overhead?window=7d` | tool-definition bytes, count and share per request with estimated tokens and cost: over time, by model, by number of tools, and the 50 conversations with the costliest lists |
@@ -210,6 +223,11 @@ historical comparison, and latency/reliability tabs. Their JSON endpoints are
 `/v1/stats/analysis/retrievals`, `/v1/stats/analysis/compare`, and
 `/v1/stats/analysis/latency`, each accepting `from`/`to` and the existing tenant
 credentials. They are also available under `/v2`.
+
+`proxy.record_tool_sizes = true` files the **name** and rendered size of each
+tool a conversation carries, once per distinct tool list, for the tool table on
+`/prefix`. It is off by default because a name can reveal a private MCP server.
+Descriptions and schemas are never stored.
 
 Comparison accepts `compare_from`/`compare_to` for the baseline (default: the
 preceding equal-length window) and exact `model`, `mode`, `surface`,

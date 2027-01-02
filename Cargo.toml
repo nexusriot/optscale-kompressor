@@ -7,7 +7,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "2.8.1"
+version = "3.2.6"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -63,6 +63,10 @@ ring = "0.17"
 # sockets, and the open-file limit, without `unsafe` here.
 socket2 = "0.6"
 rustix = { version = "1", features = ["process"] }
+# The allocator of the Linux glibc binary. Unprefixed, so that SQLite and the
+# tree-sitter grammars, which call `malloc`, use it too. Background threads
+# return freed memory while the process is idle, when nothing allocates.
+tikv-jemallocator = { version = "0.7", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
 pem = "4"
 time = { version = "0.3", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -110,7 +114,9 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 #
 # Revisit when reqwest offers rustls without the platform verifier, or the
 # macOS builder gains an SDK.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream", "json"] }
+# `socks`: the `[network] socks5` route (`kompressor_core::network`). Only a
+# flag over hyper-util code reqwest already compiles in; no new crate.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream", "json", "socks"] }
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }

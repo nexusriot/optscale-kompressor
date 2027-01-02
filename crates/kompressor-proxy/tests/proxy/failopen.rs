@@ -159,15 +159,20 @@ async fn a_request_larger_than_the_cap_is_refused_rather_than_half_forwarded() {
 async fn an_unreachable_upstream_is_a_gateway_error_and_not_a_pretend_answer() {
     let harness = Harness::with(|config| {
         // a port nothing is listening on
-        config.proxy.upstreams[0].base_url = "http://127.0.0.1:1".to_string();
+        config.proxy.upstreams[0].base_url = "http://user:private-key@127.0.0.1:1".to_string();
     })
     .await;
 
     let reply = harness
-        .post("/v1/chat/completions", &chat_body("short"))
+        .post("/v1/chat/completions?key=private-key", &chat_body("short"))
         .await;
     assert_eq!(reply.status, 502);
     assert_eq!(reply.json()["error"]["type"], "kompressor_proxy_error");
+    let rows = crate::support::proxy_rows(&harness.events);
+    assert_eq!(rows[0].upstream, "http://127.0.0.1:1");
+    let error = rows[0].error.as_deref().expect("record the failure");
+    assert!(!error.contains("private-key"), "{error}");
+    assert!(!reply.text().contains("private-key"));
 }
 
 #[tokio::test]

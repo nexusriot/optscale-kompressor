@@ -123,10 +123,18 @@ impl Wait {
     /// after a final answer — and so needs no tighter cap than its due time;
     /// `background` (at most `max`) for any other wait, which may be one.
     pub(crate) fn cap(&self, background: u32, max: u32) -> u32 {
-        match self {
-            Wait::Wake(Some(_)) => max,
-            _ => background.min(max),
+        if self.may_be_a_dead_end() {
+            background.min(max)
+        } else {
+            max
         }
+    }
+
+    /// Whether the client may never come back from this wait: anything but a
+    /// wake due at a known time. These are the waits the background cap and
+    /// the `Prior` apply to.
+    pub(crate) fn may_be_a_dead_end(&self) -> bool {
+        !matches!(self, Wait::Wake(Some(_)))
     }
 }
 

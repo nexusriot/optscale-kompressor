@@ -527,3 +527,98 @@ fn the_output_is_never_longer_than_the_input() {
         }
     }
 }
+
+#[test]
+fn one_parse_budget_bounds_a_payload_however_many_ways_it_is_parsed() {
+    // Outside any scope nothing is bounded.
+    assert!(super::spend_parse_budget(usize::MAX));
+    let small = "x".repeat(10);
+    {
+        let _outer = super::parse_budget(&small);
+        assert!(super::spend_parse_budget(super::PARSE_BUDGET_FLOOR - 1));
+        {
+            // An inner scope shares the outer budget rather than
+            // starting a fresh one.
+            let _inner = super::parse_budget(&small);
+            assert!(super::spend_parse_budget(1));
+            assert!(!super::spend_parse_budget(1), "the budget is spent");
+        }
+        assert!(
+            !super::spend_parse_budget(1),
+            "still spent after the inner scope"
+        );
+    }
+    // The outermost scope's end ends the bound.
+    assert!(super::spend_parse_budget(usize::MAX));
+
+    // Sized by the payload past the floor, and capped.
+    let large = "x".repeat(super::PARSE_BUDGET_CAP);
+    {
+        let _scope = super::parse_budget(&large);
+        assert!(super::spend_parse_budget(super::PARSE_BUDGET_CAP));
+        assert!(!super::spend_parse_budget(1));
+    }
+}
+
+#[test]
+fn a_payload_nested_deeper_than_any_compiler_takes_is_not_parsed() {
+    let opts = options();
+    let source = python_function("accumulate", 40);
+    let run = |text: &str| {
+        let mut refs = opts.collector();
+        crush_code(
+            text,
+            &opts,
+            &Context::default(),
+            &mut refs,
+            Some(Language::Python),
+        )
+    };
+    let nested = |depth: usize| format!("{source}data = {}\n", "[".repeat(depth));
+    assert!(run(&nested(200)).is_some(), "as deep as CPython takes");
+    assert!(run(&nested(257)).is_none());
+}
+
+#[test]
+fn text_the_grammar_mostly_cannot_read_is_not_salvaged() {
+    let opts = options();
+    let mut source = python_function("accumulate", 40);
+    // Cut off mid-body: one error at the cut, salvaged as before.
+    source.push_str("def unfinished(x):\n    return (x +\n");
+    let run = |text: &str| {
+        let mut refs = opts.collector();
+        crush_code(
+            text,
+            &opts,
+            &Context::default(),
+            &mut refs,
+            Some(Language::Python),
+        )
+    };
+    assert!(run(&source).is_some(), "a cut-off file is still salvaged");
+    // The same file followed by more lines of noise than it has lines.
+    for _ in 0..120 {
+        source.push_str("\u{200b}ζωή 日本語 🦀 [====>  ] 42%\r\n");
+    }
+    assert!(run(&source).is_none());
+}
+
+#[test]
+fn a_spent_budget_declines_rather_than_compressing() {
+    let opts = options();
+    let source = python_function("accumulate", 40);
+    let run = || {
+        let mut refs = opts.collector();
+        crush_code(
+            &source,
+            &opts,
+            &Context::default(),
+            &mut refs,
+            Some(Language::Python),
+        )
+    };
+    assert!(run().is_some(), "the fixture must compress");
+    let _scope = super::parse_budget(&source);
+    assert!(super::spend_parse_budget(super::PARSE_BUDGET_FLOOR));
+    assert!(run().is_none());
+}

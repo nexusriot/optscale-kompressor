@@ -29,6 +29,8 @@
 //! is lost whatever else changed with it. When several changed at once the
 //! later ones are not counted against that loss.
 
+mod provider;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,8 @@ use crate::context::{
     LapseOutcome, PrefixObservation, Volatile,
 };
 use crate::reader::{StatsReader, ratio};
+
+pub use provider::{Disagreement, Labelled, NewDrops, ProviderReport, ToolReport};
 
 /// Margins a predicted lapse is scored at, in seconds past the lifetime.
 pub const MARGINS_S: [u32; 4] = [0, 30, 60, 120];
@@ -251,6 +255,9 @@ pub struct PrefixReport {
     pub volatile: VolatileSummary,
     pub cold: Vec<ColdScore>,
     pub recompactions: Recompactions,
+    /// The provider's own account of the same requests.
+    #[serde(default)]
+    pub provider: ProviderReport,
 }
 
 /// The earliest changed segment and the side that changed it.
@@ -422,7 +429,7 @@ impl Compositions {
         entry.tools_compacted_requests += u64::from(seen.tools_compacted_bytes > 0);
         *self.tools_seen.entry(key).or_default() += u64::from(seen.tools_count);
         entry.tool_search_requests += u64::from(seen.tool_search);
-        if seen.tools_deferred > 0 || seen.tool_search {
+        if seen.tools_deferred > 0 || seen.tool_search || seen.tools_proxy_deferred > 0 {
             entry.deferring_requests += 1;
         } else if seen.tools_count >= MANY_TOOLS {
             entry.undeferred_requests += 1;
@@ -601,6 +608,7 @@ impl StatsReader {
         let mut composition = Compositions::default();
         let mut volatile_conversations: HashSet<&str> = HashSet::new();
         let mut scores = Scores::new();
+        let mut provider = provider::Provider::default();
         let mut by_request: HashMap<&str, &PrefixObservation> = HashMap::new();
         // The largest ledger each conversation reported: a ledger only grows.
         let mut ledgers: HashMap<&str, u32> = HashMap::new();
@@ -628,6 +636,10 @@ impl StatsReader {
 
             score_lapse(&mut scores, row, &lost);
         }
+        // Newest first as read; what is new on a turn is told from the one before.
+        for row in observed.iter().rev() {
+            provider.add(row, lost.contains(row.request_id.as_str()));
+        }
         report.volatile.conversations = volatile_conversations.len() as u64;
         report.recompactions.conversations = ledgers.len() as u64;
         report.recompactions.stale_reads = ledgers.values().map(|held| u64::from(*held)).sum();
@@ -636,6 +648,7 @@ impl StatsReader {
 
         report.composition = composition.finish();
         report.cold = finish_scores(scores);
+        report.provider = provider.finish();
         drop(volatile_conversations);
         let source = PrefixSource {
             observed,

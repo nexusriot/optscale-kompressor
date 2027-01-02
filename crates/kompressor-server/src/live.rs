@@ -243,6 +243,7 @@ pub fn stats_listener_router(state: Arc<ServerState>) -> Router {
     let routes = live_routes()
         .merge(crate::refs::refs_routes())
         .merge(crate::maintenance::maintenance_routes())
+        .merge(crate::ingest::ingest_routes())
         .with_state(state.clone());
     let router = Router::new()
         .route("/", get(page_at_root))

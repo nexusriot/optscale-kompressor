@@ -11,7 +11,7 @@ mod reports;
 mod source;
 mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kompressor_core::Config;
 use kompressor_stats::Bucket;
@@ -30,6 +30,8 @@ pub(crate) enum Report {
     },
     ByType,
     ByProvider,
+    /// Hook mode, per agent tool: docs/CURSOR.md.
+    ByTool,
     Retrievals,
     Request {
         id: String,
@@ -56,6 +58,20 @@ pub(crate) struct StatsArgs {
     pub from: Option<String>,
     pub to: Option<String>,
     pub json: bool,
+}
+
+/// The configuration of the installed hooks, for the report about them.
+///
+/// It is rarely one the search path finds, and what that finds instead is
+/// another database, where the honest answer is "no hook-mode results". A
+/// configuration the caller named, here or in the environment, still wins.
+fn hooks_config(report: &Report, explicit: Option<&Path>) -> Option<PathBuf> {
+    let named =
+        explicit.is_some() || std::env::var_os("KOMPRESSOR_CONFIG").is_some_and(|v| !v.is_empty());
+    if named || !matches!(report, Report::ByTool) {
+        return None;
+    }
+    crate::hook::install::installed_config()
 }
 
 /// Run one statistics report.
@@ -99,8 +115,16 @@ pub(crate) fn stats(args: StatsArgs) -> CliResult {
             // Only this command looks there, and only when nothing nearer was
             // found. Putting it in `Config::discover` instead made six hermetic
             // CLI tests change their output the moment that file existed.
+            let hooks = hooks_config(&args.report, args.config.as_deref());
+            if let Some(hooks) = &hooks {
+                eprintln!(
+                    "kompressor: reading what the installed hooks record, named by {}. \
+                     --config or --stats chooses another database",
+                    hooks.display()
+                );
+            }
             let chosen = choose_config(
-                args.config.clone(),
+                args.config.clone().or(hooks),
                 Config::discover(),
                 Config::system_path(),
             )?;
@@ -140,6 +164,7 @@ pub(crate) fn stats(args: StatsArgs) -> CliResult {
         Report::Summary => reports::summary(query),
         Report::Histogram { bucket } => reports::histogram(query, bucket),
         Report::ByType => reports::by_type(query),
+        Report::ByTool => reports::by_tool(query),
         Report::ByProvider => reports::by_provider(query),
         Report::Retrievals => reports::retrievals(query),
         Report::Request { id } => reports::request(query, &id),

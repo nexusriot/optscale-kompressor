@@ -22,7 +22,7 @@ use kompressor_engine::types::Mode;
 use kompressor_stats::breakdown::ConversationOrder;
 use kompressor_stats::context::{
     DRIFT_BETA, DRIFT_HISTORY, DRIFT_SYSTEM, DRIFT_TOOL_DEFS, DRIFT_TOOL_ORDER, PrefixObservation,
-    ProxyTiming, RunContext, Volatile,
+    ProxyTiming, RunContext, ToolSize, Volatile,
 };
 use kompressor_stats::dashboards::{StoredRef, TrendBucket};
 use kompressor_stats::health::{BackupWatch, Runtime};
@@ -259,6 +259,7 @@ fn request(time_ms: i64, id: &str, route: &Route) -> ProxyRequestEvent {
         total_ms: None,
         error: None,
         keep_warm: false,
+        output_shaping: None,
     }
 }
 
@@ -499,6 +500,38 @@ fn observation(step: &Step, here: &Turn<'_>, idle: i64) -> PrefixObservation {
         stale_read_bytes: if lapsed { text / 8 } else { 0 },
         superseded_read_bytes: if lapsed { text / 12 } else { 0 },
         quiet_read_bytes: if lapsed { text / 10 } else { 0 },
+        tools_proxy_deferred: 0,
+        tools_proxy_deferred_bytes: 0,
+        provider_asked: at == 0 && turn > 0,
+        provider_diff: (at == 0 && turn > 0).then(|| {
+            match (turn, step.drift_in | step.drift_out) {
+                (5, _) => "pending",
+                (_, 0) => "match",
+                _ => "messages_changed",
+            }
+            .to_string()
+        }),
+        provider_missed: None,
+        thinking_dropped: (at == 0).then_some(u32::from(turn == 7)),
+        thinking_drop_reasons: if at == 0 && turn == 7 {
+            [("prefix".to_string(), 1)].into()
+        } else {
+            std::collections::BTreeMap::new()
+        },
+        thinking_mismatched: (at == 0).then_some(0),
+        mismatch_policy: (at == 0).then(|| "drop_block".to_string()),
+        thinking_prefix: (at == 0 && turn == 7).then(|| "promotion".to_string()),
+        sibling: None,
+        sibling_opening: 0,
+        sibling_wait_ms: None,
+        tool_sizes: if at == 0 && turn == 0 {
+            vec![ToolSize {
+                name: "Bash".into(),
+                bytes: 9_000,
+            }]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -987,6 +1020,12 @@ fn the_seed_reaches_what_the_reports_are_about() {
         ("prefix", "/losses/none_seen/events"),
         ("prefix", "/losses/unobserved/events"),
         ("prefix", "/recompactions/predicted_wrong"),
+        ("prefix", "/provider/agreed"),
+        ("prefix", "/provider/lapsed"),
+        ("prefix", "/provider/thinking_dropped"),
+        ("prefix", "/provider/new_drops/0/blocks"),
+        ("prefix", "/provider/prefix_trips/0/requests"),
+        ("prefix", "/provider/tools/0/bytes"),
         ("prefix", "/volatile/conversations"),
         ("retrieval_analysis", "/withheld"),
         ("retrieval_analysis", "/expired"),

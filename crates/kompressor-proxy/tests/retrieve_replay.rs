@@ -314,3 +314,17 @@ async fn past_the_kept_hashes_a_spliced_history_is_still_not_drift_of_ours() {
         last.drift_out
     );
 }
+
+#[tokio::test]
+async fn off_turns_never_replay_a_previous_private_retrieval() {
+    let harness = Harness::with(replaying(true)).await;
+    mount_model(&harness).await;
+    harness.post("/v1/messages", &history(0)).await;
+    let body = history(1);
+    harness
+        .post_with("/v1/messages", &body, &[("x-kompressor-mode", "off")])
+        .await;
+    let sent = harness.upstream_json().await;
+    assert!(answered(&sent[1].to_string()));
+    assert_eq!(sent[2], body);
+}

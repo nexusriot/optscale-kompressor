@@ -1,0 +1,9 @@
+Register the hooks and the retrieval server with an agent
+
+Usage: kompressor hook install <COMMAND>
+
+Commands:
+  cursor  Cursor, desktop and CLI: ~/.cursor/hooks.json and ~/.cursor/mcp.json
+
+Options:
+  -h, --help  Print help

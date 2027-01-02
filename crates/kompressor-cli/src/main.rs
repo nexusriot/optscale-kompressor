@@ -16,10 +16,13 @@ mod backup;
 mod bench;
 mod compress;
 mod db;
+mod doctor;
 mod error;
 mod explain;
 mod fdlimit;
+mod forward;
 mod highlight;
+mod hook;
 mod input;
 mod report;
 mod restore;
@@ -33,15 +36,29 @@ use clap::Parser;
 use kompressor_core::Config;
 
 use crate::args::{
-    BenchAction, ClaudeModeArg, Cli, Command, DbCmd, McpCmd, SetupAction, SetupCmd, StatsReport,
+    BenchAction, BenchCmd, ClaudeModeArg, Cli, Command, DbCmd, HookCmd, HookInstallAgent,
+    HookScopeAgent, HookStatusAgent, McpCmd, SetupAction, SetupCmd, StatsReport,
 };
 use crate::error::{CliError, CliResult};
+
+/// glibc's malloc keeps an arena for each thread that allocates and seldom
+/// gives a freed one back, so a proxy that compresses on many blocking threads
+/// stays near its peak for good. Measured with 40 conversations at a time, 25
+/// seconds after the last request: 432 MB held with glibc, 140 MB of it left by
+/// a `malloc_trim`, against 162 MB with jemalloc, whose peak in a short burst
+/// is about a quarter higher. `MALLOC_ARENA_MAX=2` slowed compression enough to
+/// miss hundreds of deadlines.
+///
+/// Only where the allocator it replaces is glibc's: the others are unmeasured.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() {
     let cli = Cli::parse();
     if let Err(error) = run(cli) {
         // The agent's own failure is not ours to announce.
-        if !matches!(error, CliError::AgentExit(_)) {
+        if !matches!(error, CliError::AgentExit(_) | CliError::Quiet(_)) {
             eprintln!("kompressor: {error}");
         }
         std::process::exit(error.code());
@@ -77,74 +94,10 @@ fn run(cli: Cli) -> CliResult {
             grep: args.grep,
             json: args.json,
         }),
-        Command::Stats(args) => {
-            let json = args.format == "json";
-            stats::stats(stats::StatsArgs {
-                report: match args.report {
-                    StatsReport::Summary => stats::Report::Summary,
-                    StatsReport::Histogram { bucket } => stats::Report::Histogram { bucket },
-                    StatsReport::ByType => stats::Report::ByType,
-                    StatsReport::ByProvider => stats::Report::ByProvider,
-                    StatsReport::Retrievals => stats::Report::Retrievals,
-                    StatsReport::Request { id } => stats::Report::Request { id },
-                    StatsReport::Store => stats::Report::Store,
-                    StatsReport::Cache => stats::Report::Cache,
-                    StatsReport::Skips => stats::Report::Skips,
-                    StatsReport::Conversations { limit, sort } => stats::Report::Conversations {
-                        limit,
-                        order: match sort.as_str() {
-                            "turns" => kompressor_stats::breakdown::ConversationOrder::Turns,
-                            "saved" => kompressor_stats::breakdown::ConversationOrder::Saved,
-                            "recent" => kompressor_stats::breakdown::ConversationOrder::Recent,
-                            _ => kompressor_stats::breakdown::ConversationOrder::Cost,
-                        },
-                    },
-                    StatsReport::Report { bucket } => stats::Report::Html { bucket },
-                },
-                stats_path: args.stats_path,
-                config: args.config,
-                tenant: args.tenant,
-                from: args.from,
-                to: args.to,
-                json,
-            })
-        }
-        Command::Bench(args) => match args.action {
-            BenchAction::Replay {
-                corpus,
-                mode,
-                save,
-                compare,
-                check_determinism,
-                json,
-                config,
-            } => bench::replay_corpus(bench::ReplayArgs {
-                corpus,
-                mode,
-                config,
-                save,
-                compare,
-                check_determinism,
-                json,
-            }),
-            BenchAction::Extract {
-                from,
-                out,
-                min_bytes,
-                exclude,
-                task,
-                max_control_ratio,
-                json,
-            } => bench::extract_corpus(bench::ExtractArgs {
-                from,
-                out,
-                min_bytes,
-                exclude,
-                task,
-                max_control_ratio,
-                json,
-            }),
-        },
+        Command::Stats(args) => run_stats(args),
+        Command::Bench(args) => run_bench(args),
+        Command::Hook(command) => run_hook(command),
+        Command::Doctor(args) => doctor::run(args.config.as_deref(), args.json),
         Command::Wrap(args) => wrap::wrap(wrap::WrapArgs {
             agent: args.agent,
             args: args.args,
@@ -246,6 +199,141 @@ fn run(cli: Cli) -> CliResult {
             );
             Ok(())
         }
+    }
+}
+
+/// `kompressor bench`: one arm per action, no logic of its own.
+fn run_bench(args: BenchCmd) -> CliResult {
+    match args.action {
+        BenchAction::Replay {
+            corpus,
+            mode,
+            save,
+            compare,
+            check_determinism,
+            json,
+            config,
+        } => bench::replay_corpus(bench::ReplayArgs {
+            corpus,
+            mode,
+            config,
+            save,
+            compare,
+            check_determinism,
+            json,
+        }),
+        BenchAction::Extract {
+            from,
+            out,
+            min_bytes,
+            exclude,
+            task,
+            max_control_ratio,
+            json,
+        } => bench::extract_corpus(bench::ExtractArgs {
+            from,
+            out,
+            min_bytes,
+            exclude,
+            task,
+            max_control_ratio,
+            json,
+        }),
+        BenchAction::Price {
+            conversations,
+            config,
+            fixed_chars,
+            outside_tokens,
+            json,
+        } => bench::price_corpus(bench::PriceArgs {
+            conversations,
+            config,
+            fixed_chars,
+            outside_tokens,
+            json,
+        }),
+    }
+}
+
+/// `kompressor stats`: one arm per report.
+fn run_stats(args: args::StatsCmd) -> CliResult {
+    let json = args.format == "json";
+    if let StatsReport::Forward {
+        dry_run,
+        from_start,
+    } = args.report
+    {
+        return forward::run(forward::ForwardArgs {
+            config: args.config,
+            stats_path: args.stats_path,
+            dry_run,
+            from_start,
+        });
+    }
+    stats::stats(stats::StatsArgs {
+        report: match args.report {
+            StatsReport::Summary => stats::Report::Summary,
+            StatsReport::Histogram { bucket } => stats::Report::Histogram { bucket },
+            StatsReport::ByType => stats::Report::ByType,
+            StatsReport::ByTool | StatsReport::Forward { .. } => stats::Report::ByTool,
+            StatsReport::ByProvider => stats::Report::ByProvider,
+            StatsReport::Retrievals => stats::Report::Retrievals,
+            StatsReport::Request { id } => stats::Report::Request { id },
+            StatsReport::Store => stats::Report::Store,
+            StatsReport::Cache => stats::Report::Cache,
+            StatsReport::Skips => stats::Report::Skips,
+            StatsReport::Conversations { limit, sort } => stats::Report::Conversations {
+                limit,
+                order: match sort.as_str() {
+                    "turns" => kompressor_stats::breakdown::ConversationOrder::Turns,
+                    "saved" => kompressor_stats::breakdown::ConversationOrder::Saved,
+                    "recent" => kompressor_stats::breakdown::ConversationOrder::Recent,
+                    _ => kompressor_stats::breakdown::ConversationOrder::Cost,
+                },
+            },
+            StatsReport::Report { bucket } => stats::Report::Html { bucket },
+        },
+        stats_path: args.stats_path,
+        config: args.config,
+        tenant: args.tenant,
+        from: args.from,
+        to: args.to,
+        json,
+    })
+}
+
+/// `kompressor hook`: one arm per action, no logic of its own.
+fn run_hook(command: HookCmd) -> CliResult {
+    match command {
+        HookCmd::Cursor(args) => hook::run_cursor(hook::CursorArgs {
+            config: args.config,
+            shadow: args.shadow,
+        }),
+        HookCmd::Emit(args) => hook::run_emit(hook::EmitArgs {
+            file: args.file,
+            status: args.status,
+            config: args.config,
+            request: args.request,
+            conversation: args.conversation,
+            model: args.model,
+        }),
+        HookCmd::Install {
+            agent: HookInstallAgent::Cursor(args),
+        } => hook::install::install(hook::install::InstallArgs {
+            project: args.project,
+            print: args.print,
+            shadow: args.shadow,
+            force: args.force,
+            allow_list: args.allow_list,
+            forward: args.forward,
+            config: args.config,
+        }),
+        HookCmd::Uninstall {
+            agent: HookScopeAgent::Cursor { project },
+        } => hook::install::uninstall(project),
+        HookCmd::Status {
+            agent: HookStatusAgent::Cursor { project, config },
+        } => hook::install::status(project, config.as_deref()),
     }
 }
 

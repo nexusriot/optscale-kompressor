@@ -1,0 +1,13 @@
+Hook mode: compress an agent's tool output from the agent's own hooks
+
+Usage: kompressor hook <COMMAND>
+
+Commands:
+  cursor     Answer one Cursor hook event: JSON on stdin, one JSON reply on stdout. Always exits 0; any failure is the empty reply
+  emit       Print a captured command output compressed, delete it, exit with --status. The tail of a rewritten shell command
+  install    Register the hooks and the retrieval server with an agent
+  uninstall  Remove exactly what `hook install` wrote
+  status     What is installed, what else answers the same events, whether the store is reachable, and when a hook last ran
+
+Options:
+  -h, --help  Print help

@@ -396,35 +396,68 @@ fn apply(fragment: &str, range: &RetrieveRange) -> String {
             if pattern.is_empty() {
                 return String::new();
             }
-            let lines: Vec<&str> = fragment.lines().collect();
-            // Both ends of the context window advance monotonically. Visit
-            // each selected line once, even if every line matches and every
-            // window spans the entire fragment.
-            let mut selected = Vec::new();
-            let mut covered = 0;
-            for (index, line) in lines.iter().enumerate() {
-                if line.contains(pattern.as_str()) {
-                    let low = index.saturating_sub(*context).max(covered);
-                    // Saturating, like the lower bound beside it. `context` is
-                    // an unrestricted `usize` off the wire, so `index + context`
-                    // overflows on a large valid integer: a debug build panics,
-                    // and a release build wraps to a `high` below `low`, which
-                    // selects nothing and returns the lines *around* the match
-                    // without the matching line itself. A huge context means
-                    // "all of it", which is what this now gives.
-                    let high = index
-                        .saturating_add(*context)
-                        .min(lines.len().saturating_sub(1));
-                    covered = high + 1;
-                    selected.extend_from_slice(&lines[low..covered]);
-                    if covered == lines.len() {
-                        break;
-                    }
-                }
+            if let Some(matches) = grep_json_array(fragment, pattern, *context) {
+                return matches;
             }
-            selected.join("\n")
+            let lines: Vec<&str> = fragment.lines().collect();
+            grep_items(&lines, pattern, *context)
         }
     }
+}
+
+fn grep_items(lines: &[impl AsRef<str>], pattern: &str, context: usize) -> String {
+    // Both ends of the context window advance monotonically. Visit
+    // each selected line once, even if every line matches and every
+    // window spans the entire fragment.
+    let mut selected: Vec<&str> = Vec::new();
+    let mut covered = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if line.as_ref().contains(pattern) {
+            let low = index.saturating_sub(context).max(covered);
+            // Saturating, like the lower bound beside it. `context` is
+            // an unrestricted `usize` off the wire, so `index + context`
+            // overflows on a large valid integer: a debug build panics,
+            // and a release build wraps to a `high` below `low`, which
+            // selects nothing and returns the lines *around* the match
+            // without the matching line itself. A huge context means
+            // "all of it", which is what this now gives.
+            let high = index
+                .saturating_add(context)
+                .min(lines.len().saturating_sub(1));
+            covered = high + 1;
+            selected.extend(lines[low..covered].iter().map(AsRef::as_ref));
+            if covered == lines.len() {
+                break;
+            }
+        }
+    }
+    selected.join("\n")
+}
+
+/// `grep` over a fragment that is a JSON array: by element, not by line.
+///
+/// The items an array elision removes are retained as one compact JSON
+/// array — a single line — so a line grep that matched anything returned all
+/// of it. Measured through Cursor: `grep "\"id\":517,"` over 279 omitted
+/// records handed back the whole 27,010-character fragment, more than the
+/// compression had saved. Here each element is matched on its compact
+/// serialisation (the form the fragment is stored in, so a pattern copied
+/// from the marker or the visible items matches), and the matching elements,
+/// with `context` neighbours on each side, come back one per line.
+///
+/// `None` when the fragment is not a JSON array, for the line grep to handle.
+fn grep_json_array(fragment: &str, pattern: &str, context: usize) -> Option<String> {
+    if !fragment.trim_start().starts_with('[') {
+        return None;
+    }
+    let serde_json::Value::Array(items) = serde_json::from_str(fragment).ok()? else {
+        return None;
+    };
+    let rendered: Vec<String> = items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap_or_default())
+        .collect();
+    Some(grep_items(&rendered, pattern, context))
 }
 
 fn cap(text: String, max_chars: usize) -> (String, bool) {
@@ -438,3 +471,7 @@ fn cap(text: String, max_chars: usize) -> (String, bool) {
 #[cfg(test)]
 #[path = "retrieve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "retrieve_json_grep_tests.rs"]
+mod json_grep_tests;

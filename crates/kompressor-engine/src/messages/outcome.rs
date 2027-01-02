@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::MessageContent;
+use super::compress::count_tokens;
+use super::{Message, MessageContent};
 use crate::detect::detect_result;
 use crate::options::EngineOptions;
 use crate::read_lifecycle::ReadDecision;
@@ -50,7 +51,15 @@ pub enum Outcome {
     /// The one worth chasing: the content reached the engine and the engine
     /// had nothing for it.
     NoCompressibleContent,
+    /// The caller's deadline passed before the engine was done, and the
+    /// messages were forwarded as they arrived. See
+    /// [`CompressStats::timed_out`].
+    TimedOut,
 }
+
+/// The outcome of a run that ran out of time, and the reason its messages were
+/// skipped.
+const TIMED_OUT: &str = "timed_out";
 
 impl Outcome {
     pub fn as_str(self) -> &'static str {
@@ -58,6 +67,7 @@ impl Outcome {
             Outcome::Compressed => "compressed",
             Outcome::PrefixFrozen => "prefix_frozen",
             Outcome::AllProtected => "all_protected",
+            Outcome::TimedOut => TIMED_OUT,
             Outcome::Discarded => "discarded",
             Outcome::NoCompressibleContent => "no_compressible_content",
         }
@@ -103,6 +113,9 @@ pub struct CompressStats {
     ///   two maps reconcile against `skipped_messages` without double counting.
     /// * `below_min_chars` — shorter than `min_compress_chars`; the engine
     ///   never looked at it.
+    /// * `above_max_bytes` — longer than `max_compress_bytes`; the engine
+    ///   never looked at it either, so no one payload can spend the request's
+    ///   compress deadline.
     /// * `declined:<type>` — the compressors ran on content detected as
     ///   `<type>` and none of them shrank it. This is the key that answers the
     ///   diff question.
@@ -119,6 +132,8 @@ pub struct CompressStats {
     ///   message of this conversation already elided. The model reading the
     ///   same bytes again is the same demand as a fetch, made through its own
     ///   tools instead of ours.
+    /// * `timed_out` — the caller's deadline passed first, so nothing is known
+    ///   about the message but its size.
     pub skipped_by_reason: BTreeMap<String, u32>,
     /// The same partition, weighted by tokens instead of messages.
     ///
@@ -170,6 +185,12 @@ pub struct CompressStats {
     /// [`read_key`]: super::read_key
     #[serde(skip_serializing)]
     pub read_decisions: Vec<(u64, ReadDecision)>,
+    /// Messages the net-cost gate decided for the first time on this run, by
+    /// [`read_key`](super::read_key), with the inputs it decided them against. The caller pins
+    /// them and hands them back on every later run — see [`crate::gate`].
+    /// Empty without a gate.
+    #[serde(skip_serializing)]
+    pub gate_pins: Vec<(u64, crate::gate::GatePin)>,
     pub protected_ref_reasons: BTreeSet<String>,
     pub protected_ref_messages: u32,
     pub router_version: &'static str,
@@ -207,6 +228,11 @@ pub(super) fn decline_reason(content: &MessageContent, role: &str, opts: &Engine
     if chars_len(text) < opts.min_compress_chars {
         return "below_min_chars".to_string();
     }
+    // Before detection, which would read the whole of a payload the bound
+    // exists to leave unread.
+    if opts.above_max_bytes(text) {
+        return "above_max_bytes".to_string();
+    }
     format!(
         "declined:{}",
         detect_result(text, role, opts).content_type.as_str()
@@ -230,8 +256,38 @@ impl CompressStats {
             .or_insert(0) += tokens;
     }
 
+    /// What to record for `messages` when the deadline passes before the
+    /// engine is done with them: their size, and nothing removed.
+    pub fn timed_out(messages: &[Message], mode: Mode) -> CompressStats {
+        let mut stats = CompressStats {
+            mode,
+            ratio: 1.0,
+            router_version: "algorithmic-v2-rs",
+            ..Default::default()
+        };
+        for message in messages {
+            stats.skipped_messages += 1;
+            if message.content.is_opaque() {
+                stats.skip("opaque", 0);
+                continue;
+            }
+            let tokens = count_tokens(&message.content, &message.role);
+            stats.chars_in += message.content.text_len() as u64;
+            stats.tokens_in += tokens;
+            stats.skip(TIMED_OUT, tokens);
+        }
+        stats.chars_out = stats.chars_in;
+        stats.tokens_out = stats.tokens_in;
+        stats
+    }
+
     /// Name what this run did, so a zero can be acted on.
     pub fn outcome(&self) -> Outcome {
+        // First: a request out of time can still send what is remembered of
+        // its history (`recall_messages`), and is a timeout all the same.
+        if self.skipped_by_reason.contains_key(TIMED_OUT) {
+            return Outcome::TimedOut;
+        }
         if self.compressed_messages > 0 {
             return Outcome::Compressed;
         }
@@ -243,6 +299,67 @@ impl CompressStats {
             return Outcome::AllProtected;
         }
         Outcome::NoCompressibleContent
+    }
+
+    /// Add another message's figures to these.
+    pub(super) fn absorb(&mut self, other: &CompressStats) {
+        fn add(into: &mut BTreeMap<String, u32>, from: &BTreeMap<String, u32>) {
+            for (name, count) in from {
+                match into.get_mut(name) {
+                    Some(held) => *held += count,
+                    None => {
+                        into.insert(name.clone(), *count);
+                    }
+                }
+            }
+        }
+        // Named one by one, so that a new field has to be thought about here.
+        let CompressStats {
+            tokens_in,
+            tokens_out,
+            chars_in,
+            chars_out,
+            compressed_messages,
+            skipped_messages,
+            by_type,
+            protected_by_reason,
+            skipped_by_reason,
+            skipped_tokens_by_reason,
+            protected_refs,
+            kept_inline_refs,
+            read_decisions,
+            gate_pins,
+            protected_ref_reasons,
+            protected_ref_messages,
+            frozen_messages,
+            // Worked out over the whole request, by `finish`.
+            ratio: _,
+            mode: _,
+            refs_emitted: _,
+            ref_bytes_emitted: _,
+            router_version: _,
+        } = other;
+        self.tokens_in += tokens_in;
+        self.tokens_out += tokens_out;
+        self.chars_in += chars_in;
+        self.chars_out += chars_out;
+        self.compressed_messages += compressed_messages;
+        self.skipped_messages += skipped_messages;
+        self.protected_ref_messages += protected_ref_messages;
+        self.frozen_messages += frozen_messages;
+        add(&mut self.by_type, by_type);
+        add(&mut self.protected_by_reason, protected_by_reason);
+        add(&mut self.skipped_by_reason, skipped_by_reason);
+        add(&mut self.skipped_tokens_by_reason, skipped_tokens_by_reason);
+        self.protected_refs.extend(protected_refs);
+        self.kept_inline_refs.extend(kept_inline_refs);
+        self.read_decisions.extend(read_decisions);
+        self.gate_pins.extend(gate_pins);
+        for reason in protected_ref_reasons {
+            if !self.protected_ref_reasons.contains(reason) {
+                self.protected_ref_reasons.insert(reason.clone());
+            }
+        }
     }
 
     pub(super) fn finish(mut self, mode: Mode, refs: &RefCollector) -> Self {

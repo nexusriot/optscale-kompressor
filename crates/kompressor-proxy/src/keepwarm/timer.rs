@@ -8,7 +8,7 @@ use tokio::task::AbortHandle;
 
 use super::ZERO_REFUSAL_MEMORY;
 use super::ping::Ping;
-use super::returns::{Odds, Returns, TRACKED, WaitKind};
+use super::returns::{Odds, Returns, ReturnsRecord, TRACKED, WaitKind};
 use super::send::{Outcome, send};
 use crate::ProxyState;
 
@@ -33,6 +33,8 @@ pub struct KeepWarm {
     /// [`cache_keep_warm_learned_stop`](kompressor_core::config::ProxyConfig::cache_keep_warm_learned_stop)
     /// decides on.
     returns: Mutex<Returns>,
+    /// How old those counts are, when they are any: see [`Counting`].
+    counting: Mutex<Option<Counting>>,
     /// Waits whose pings were stopped short of their cap for not being worth
     /// their price.
     learned_stops: std::sync::atomic::AtomicU64,
@@ -40,6 +42,23 @@ pub struct KeepWarm {
     /// how many messages it carried. What [`Self::arm`] checks a timer
     /// against; see [`Self::overtaken`].
     latest: Mutex<HashMap<u64, (Instant, usize)>>,
+    /// How each conversation's background waits have ended, for
+    /// `proxy.cache_keep_warm_background_prior`. Empty while that is off.
+    pub(super) priors: Mutex<super::prior::Priors>,
+}
+
+/// Since when the returns have been counted: the age they came with from a
+/// state file, and when this process read them or filed its first wait.
+#[derive(Clone, Copy)]
+struct Counting {
+    carried: Duration,
+    since: Instant,
+}
+
+impl Counting {
+    fn age(&self) -> Duration {
+        self.carried.saturating_add(self.since.elapsed())
+    }
 }
 
 /// How many conversations' latest requests are remembered, and for how long.
@@ -88,6 +107,18 @@ pub(crate) struct Schedule {
     pub(crate) odds: Option<Odds>,
 }
 
+impl Schedule {
+    /// When a wait that started at `cached_at` has outlasted this schedule:
+    /// one interval after its last ping, when another would have been due.
+    /// A client back by then found its cache alive. See `Prior`.
+    pub(crate) fn covers_until(&self, cached_at: Instant) -> Instant {
+        cached_at
+            + self
+                .interval
+                .saturating_mul(self.max_pings.saturating_add(1))
+    }
+}
+
 impl KeepWarm {
     /// Stop pinging `conversation`. Called as the client's next request in it
     /// arrives, before that request is sent, with that request's message count
@@ -108,6 +139,7 @@ impl KeepWarm {
             return;
         };
         let now = Instant::now();
+        self.score_pending(conversation, messages, now);
         self.returned(conversation, messages, now);
         self.arrived(conversation, messages, now);
         if armed
@@ -204,6 +236,48 @@ impl KeepWarm {
         if let Ok(mut returns) = self.returns.lock() {
             returns.record(kind, interval, after);
         }
+        if let Ok(mut counting) = self.counting.lock() {
+            counting.get_or_insert_with(|| Counting {
+                carried: Duration::ZERO,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// The waits long enough for a ping that the returns were counted over,
+    /// and how long ago the counting began.
+    pub fn counted(&self) -> (u64, Duration) {
+        let waits = self.returns.lock().map_or(0, |returns| returns.waits());
+        let counting = self.counting.lock().ok().and_then(|counting| *counting);
+        (waits, counting.map_or(Duration::ZERO, |since| since.age()))
+    }
+
+    /// The returns for the state file, `None` before any wait was filed.
+    /// Timers, their credentials and the waits still open are not kept: they
+    /// end with the process.
+    pub(crate) fn snapshot(&self, interval: Duration) -> Option<ReturnsRecord> {
+        let counting = (*self.counting.lock().ok()?)?;
+        let returns = self.returns.lock().ok()?;
+        Some(returns.record_of(interval, counting.age()))
+    }
+
+    /// Take up the returns a state file holds, written `behind` ago. Counts
+    /// that cannot be used are left out with the reason.
+    pub(crate) fn restore(
+        &self,
+        record: &ReturnsRecord,
+        interval: Duration,
+        behind: Duration,
+    ) -> Result<(), &'static str> {
+        let (counts, carried) = record.restore(interval, behind)?;
+        if let (Ok(mut returns), Ok(mut counting)) = (self.returns.lock(), self.counting.lock()) {
+            *returns = counts;
+            *counting = Some(Counting {
+                carried,
+                since: Instant::now(),
+            });
+        }
+        Ok(())
     }
 
     /// Whether ping `ping` of a wait is worth what it costs. See

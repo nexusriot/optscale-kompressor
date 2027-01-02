@@ -11,6 +11,8 @@ pub enum RefsBackend {
     #[default]
     Sqlite,
     Memory,
+    /// A Redis server shared by several proxies; see [`RefsConfig::redis_url`].
+    Redis,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +39,18 @@ pub struct RefsConfig {
     /// that tenant's fragments, and with `auth.mode = "none"` anyone who can
     /// reach the listener can.
     pub browse: bool,
+    /// `redis://[user[:password]@]host[:port][/db]`, read when `backend =
+    /// "redis"`. `rediss://` is refused. The password is redacted by
+    /// `check-config`.
+    pub redis_url: String,
+    /// Prepended to every key, so deployments can share a server.
+    pub redis_prefix: String,
+    /// Pool acquisition, connect, read and write timeout for each Redis call.
+    #[serde(with = "humantime_serde")]
+    pub redis_timeout: Duration,
+    /// Maximum Redis connections, including idle and connecting ones.
+    /// Zero is treated as one.
+    pub redis_pool: usize,
 }
 
 impl Default for RefsConfig {
@@ -49,6 +63,10 @@ impl Default for RefsConfig {
             purge_interval: Duration::from_secs(60),
             max_bytes: 1024 * 1024 * 1024,
             browse: false,
+            redis_url: "redis://127.0.0.1:6379/0".to_string(),
+            redis_prefix: "kompressor".to_string(),
+            redis_timeout: Duration::from_secs(2),
+            redis_pool: 8,
         }
     }
 }
@@ -71,6 +89,28 @@ pub struct StatsFileConfig {
     /// no breakdown loses a request. Zero, the default, keeps it as long as
     /// the request; a value no shorter than `retention_days` changes nothing.
     pub context_retention_days: u32,
+    pub ingest: StatsIngestConfig,
+}
+
+/// `[stats.ingest]`: take the statistics of other accounts' hooks
+/// (docs/CURSOR.md). A page any local user can post to, so off until asked
+/// for, like the other routes that change something.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatsIngestConfig {
+    /// Serve `POST /v1/stats/ingest`.
+    pub enabled: bool,
+    /// New rows one source may add per day.
+    pub max_rows_per_day: u32,
+}
+
+impl Default for StatsIngestConfig {
+    fn default() -> Self {
+        StatsIngestConfig {
+            enabled: false,
+            max_rows_per_day: 50_000,
+        }
+    }
 }
 
 impl Default for StatsFileConfig {
@@ -84,6 +124,7 @@ impl Default for StatsFileConfig {
             flush_interval: Duration::from_millis(100),
             retention_days: 90,
             context_retention_days: 0,
+            ingest: StatsIngestConfig::default(),
         }
     }
 }

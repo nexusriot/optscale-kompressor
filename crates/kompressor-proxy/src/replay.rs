@@ -182,6 +182,16 @@ pub struct ReplayLedger {
 }
 
 impl ReplayLedger {
+    /// About how many bytes the ledger takes, its message text as JSON. See
+    /// [`crate::footprint`].
+    pub(crate) fn bytes(&self) -> usize {
+        use crate::footprint::{list, locked, table};
+        locked(&self.conversations, |map| {
+            let held = |c: &Conversation| list(&c.exchanges) + c.bytes;
+            table(map) + map.values().map(held).sum::<usize>()
+        })
+    }
+
     /// Exchanges of `conversation` that `messages` (the client's, as it sent
     /// them) still has room for: anchor message unchanged, answer present.
     pub(crate) fn plan(&self, conversation: u64, messages: &[Value]) -> Plan {

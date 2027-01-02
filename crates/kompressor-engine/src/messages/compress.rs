@@ -1,10 +1,16 @@
 //! The pass itself.
 
 mod promote;
+mod protect;
+mod recall;
+
+use protect::protection_for;
+pub use recall::{compress_messages_from, recall_messages};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::memo::{Made, Remembered};
 use super::outcome::{CompressStats, decline_reason};
 use super::read::{READ_AGAIN_MAX_TOKENS, ReadLedger, read_key};
 use super::{Message, MessageContent, PrefixCache, Protection, RequestOptions};
@@ -21,39 +27,6 @@ use crate::text::chars_len;
 use crate::tokens::estimate_tokens;
 use crate::types::{Context, Kind};
 
-/// Why a message was not compressed.
-fn protection_for(
-    index: usize,
-    message: &Message,
-    opts: &EngineOptions,
-    req: &RequestOptions,
-) -> Option<String> {
-    if index < req.effective_frozen() {
-        return Some("frozen".to_string());
-    }
-    // An operator's own flag, which no cache state changes.
-    if message.meta.protected {
-        return Some("flagged".to_string());
-    }
-    // A cache breakpoint on the message is load-bearing for exactly the reason
-    // one on a block is — its bytes are in a cache key — and stops being so
-    // for exactly the same reason. `cache_control` protects at three levels:
-    // the frozen count (`effective_frozen`), this flag, and `TextSlot`. All
-    // three had to learn the same distinction, and lifting any two of them
-    // changed nothing measurable, because the third still held.
-    if message.meta.cache_control && req.prefix_cache == PrefixCache::Warm {
-        return Some("flagged".to_string());
-    }
-    if opts.is_protected_role(&message.role) {
-        // The model's own analysis and plan turns are the agent's working
-        // memory: clipping them makes it re-investigate every turn, which costs
-        // far more than compression saves. System and developer turns carry the
-        // instructions.
-        return Some(format!("role:{}", message.role.trim().to_ascii_lowercase()));
-    }
-    None
-}
-
 /// Compress a conversation in place.
 pub fn compress_messages(
     messages: &mut [Message],
@@ -61,7 +34,16 @@ pub fn compress_messages(
     req: &RequestOptions,
     refs: &mut RefCollector,
 ) -> CompressStats {
-    let mut pass = Pass::new(messages, opts, req, refs);
+    run(Pass::new(messages, opts, req, refs), messages, 0).0
+}
+
+/// Go through the messages from `from` on. The ones ahead of it are in place.
+fn run(
+    mut pass: Pass<'_>,
+    messages: &mut [Message],
+    from: usize,
+) -> (CompressStats, Vec<Remembered>) {
+    let (opts, req) = (pass.opts, pass.req);
     // Only a later eligible text can consult the cross-turn index. Keep
     // every earlier ordinal (including opaque messages) when it can.
     let last_fold = if opts.enable_cross_turn_dedup {
@@ -77,10 +59,14 @@ pub fn compress_messages(
     } else {
         0
     };
-    for index in 0..messages.len() {
+    for message in &messages[..from.min(last_fold)] {
+        pass.show(message);
+    }
+    for index in from..messages.len() {
         pass.message(index, messages, index < last_fold);
     }
-    pass.finish()
+    let results = pass.results.take().unwrap_or_default();
+    (pass.finish(), results)
 }
 
 /// What the messages of one request share as they are gone through in order.
@@ -89,8 +75,17 @@ struct Pass<'a> {
     req: &'a RequestOptions<'a>,
     refs: &'a mut RefCollector,
     stats: CompressStats,
-    protected_ref_ids: BTreeSet<RefId>,
-    kept_inline_ids: BTreeSet<RefId>,
+    /// The message in hand's own share of `stats`, and what else a later run
+    /// needs in order to take its result as it is.
+    made: Made,
+    /// Every message's result so far, when the caller wants them.
+    results: Option<Vec<Remembered>>,
+    /// What each message is known by, for `results`. Empty without them.
+    keys: Vec<super::memo::Key>,
+    /// A hash of what the caller wants inline, for `results`.
+    wanted: u64,
+    /// Fragments of messages that were recalled, and their bytes.
+    recalled_refs: (u32, u64),
     // Every handle an earlier message of this request elided, or carries from
     // an earlier elision. Taken before any keep-inline rollback, so a message's
     // answer depends only on the messages ahead of it, and those are the
@@ -101,6 +96,8 @@ struct Pass<'a> {
     ledger: Option<ReadLedger<'a>>,
     // Taken before anything is rewritten: a key names the message as it arrived.
     read_keys: Vec<u64>,
+    // The net-cost gate's pins are found by the same key. Empty without a gate.
+    gate_keys: Vec<u64>,
     decisions: BTreeMap<usize, ReadDecision>,
     read_states: BTreeMap<usize, ReadState>,
     preceding_user_text: String,
@@ -152,6 +149,17 @@ impl<'a> Pass<'a> {
                 .collect()
         } else {
             Vec::new()
+        };
+        // The net-cost gate's pins are found by the same key, taken at the same
+        // moment: before anything is rewritten.
+        let gate_keys: Vec<u64> = match (&opts.elision_gate, ledger.is_some()) {
+            (None, _) => Vec::new(),
+            (Some(_), true) => read_keys.clone(),
+            (Some(_), false) => messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| read_key(index, message))
+                .collect(),
         };
         let mut decisions: BTreeMap<usize, ReadDecision> = BTreeMap::new();
         if let Some(ledger) = ledger {
@@ -208,11 +216,15 @@ impl<'a> Pass<'a> {
             req,
             refs,
             stats: CompressStats::default(),
-            protected_ref_ids: BTreeSet::new(),
-            kept_inline_ids: BTreeSet::new(),
+            made: Made::default(),
+            results: None,
+            keys: Vec::new(),
+            wanted: 0,
+            recalled_refs: (0, 0),
             elided_before: BTreeSet::new(),
             ledger,
             read_keys,
+            gate_keys,
             decisions,
             read_states,
             preceding_user_text: req.context.to_string(),
@@ -223,13 +235,30 @@ impl<'a> Pass<'a> {
     /// Take one message through every decision. The order of the steps is the
     /// contract: each reads what the ones before it left behind.
     fn message(&mut self, index: usize, messages: &mut [Message], remember: bool) {
+        let mark = self.refs.mark();
+        let refused_before = self.refs.oversized_refusals();
         self.process(index, messages);
+        let made = std::mem::take(&mut self.made);
+        self.stats.absorb(&made.stats);
+        if let Some(results) = &mut self.results {
+            let minted = self.refs.pairs()[mark.pairs..]
+                .iter()
+                .map(|(id, fragment)| (*id, fragment.len() as u64))
+                .collect();
+            let refused = self.refs.oversized_refusals() - refused_before;
+            results.push(made.remember(self.keys[index], &messages[index], minted, refused));
+        }
         if remember {
-            match &messages[index].content {
-                MessageContent::Text(text) => self.seen.push(text),
-                MessageContent::Blocks(slots) if slots.len() == 1 => self.seen.push(&slots[0].text),
-                other => self.seen.push(&other.joined_text()),
-            }
+            self.show(&messages[index]);
+        }
+    }
+
+    /// Let later messages point at what this one shipped.
+    fn show(&mut self, message: &Message) {
+        match &message.content {
+            MessageContent::Text(text) => self.seen.push(text),
+            MessageContent::Blocks(slots) if slots.len() == 1 => self.seen.push(&slots[0].text),
+            other => self.seen.push(&other.joined_text()),
         }
     }
 
@@ -250,8 +279,20 @@ impl<'a> Pass<'a> {
         let mut work = self.begin(index, message);
         self.replace_stale_read(index, message, &mut work);
         let opts_here = self.options_for(&work);
+        let (opts_here, gate_pin) = self.gated_options(index, opts_here);
+        let consulted_before = self.refs.gate_consulted();
         if !work.compressed_here {
             self.compress_content(index, message, &opts_here, &mut work);
+        }
+        if let Some(pin) = gate_pin
+            && self.refs.gate_consulted() != consulted_before
+        {
+            self.made.stats.gate_pins.push(pin);
+        }
+        // A candidate for keeping a fragment inline is priced by the gate too,
+        // and does not say so.
+        if self.refs.gate_consulted() != consulted_before || !self.req.keep_inline.is_empty() {
+            self.made.gate = opts_here.elision_gate.as_ref().map(|gate| gate.current);
         }
         self.fold_against_earlier(message, &mut work);
         // A compression that would re-elide something already fetched back is
@@ -259,6 +300,7 @@ impl<'a> Pass<'a> {
         // purpose: `seen` must hold the bytes this message really ships, or a
         // later message folds against text that is not there.
         self.refuse_re_elision(&mut work);
+        self.note_what_was_elided(&work);
         self.keep_inline_if_worth_it(index, messages, &opts_here, &mut work);
 
         let message = &messages[index];
@@ -267,24 +309,54 @@ impl<'a> Pass<'a> {
     }
 
     fn finish(mut self) -> CompressStats {
-        self.stats.protected_refs = self.protected_ref_ids.into_iter().collect();
-        self.stats.kept_inline_refs = self.kept_inline_ids.into_iter().collect();
-        self.stats.finish(self.opts.mode, self.refs)
+        self.stats.absorb(&self.made.stats);
+        for ids in [
+            &mut self.stats.protected_refs,
+            &mut self.stats.kept_inline_refs,
+        ] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let mut stats = self.stats.finish(self.opts.mode, self.refs);
+        stats.refs_emitted += self.recalled_refs.0;
+        stats.ref_bytes_emitted += self.recalled_refs.1;
+        stats
+    }
+
+    /// Keep the handles an earlier message now holds, for the later ones.
+    fn note_elided(&mut self, ids: &[RefId]) {
+        self.elided_before.extend(ids.iter().copied());
+        if self.results.is_some() {
+            self.made.elided.extend_from_slice(ids);
+        }
+    }
+
+    /// Keep what a demand for a fragment would be weighed against, so that a
+    /// later run can tell whether one arrived.
+    fn note_what_was_elided(&mut self, work: &Work) {
+        self.made.read_again.clone_from(&work.read_again);
+        self.made.wanted = self.wanted;
+        if self.results.is_some() && work.compressed_here {
+            self.made.stashed = self.refs.pairs()[work.inline_mark.pairs..]
+                .iter()
+                .map(|(id, fragment)| (*id, estimate_tokens(fragment, &work.role)))
+                .collect();
+        }
     }
 
     /// Nothing in it can be read, and nothing later can point at it.
     fn skip_opaque(&mut self) {
-        self.stats.skipped_messages += 1;
-        self.stats.skip("opaque", 0);
+        self.made.stats.skipped_messages += 1;
+        self.made.stats.skip("opaque", 0);
     }
 
     /// Count the message as it arrived, and note the latest user text.
     fn count_arrival(&mut self, message: &Message) -> (u64, u32) {
         let role = &message.role;
         let chars_before = message.content.text_len() as u64;
-        self.stats.chars_in += chars_before;
+        self.made.stats.chars_in += chars_before;
         let tokens = count_tokens(&message.content, role);
-        self.stats.tokens_in += tokens;
+        self.made.stats.tokens_in += tokens;
 
         if role.eq_ignore_ascii_case("user")
             && let MessageContent::Text(text) = &message.content
@@ -304,9 +376,10 @@ impl<'a> Pass<'a> {
         // Taken before `reason` is moved into `protected_ref_reasons`.
         let skipped_as = format!("protected:{reason}");
         if reason == "frozen" {
-            self.stats.frozen_messages += 1;
+            self.made.stats.frozen_messages += 1;
         }
         *self
+            .made
             .stats
             .protected_by_reason
             .entry(reason.clone())
@@ -316,18 +389,18 @@ impl<'a> Pass<'a> {
             let found = refs_in(text);
             if !found.is_empty() {
                 carried = true;
-                self.elided_before.extend(found.iter().copied());
-                self.protected_ref_ids.extend(found);
+                self.note_elided(&found);
+                self.made.stats.protected_refs.extend(found);
             }
         }
         if carried {
-            self.stats.protected_ref_reasons.insert(reason);
-            self.stats.protected_ref_messages += 1;
+            self.made.stats.protected_ref_reasons.insert(reason);
+            self.made.stats.protected_ref_messages += 1;
         }
-        self.stats.skipped_messages += 1;
-        self.stats.skip(&skipped_as, tokens);
-        self.stats.tokens_out += tokens;
-        self.stats.chars_out += chars_before;
+        self.made.stats.skipped_messages += 1;
+        self.made.stats.skip(&skipped_as, tokens);
+        self.made.stats.tokens_out += tokens;
+        self.made.stats.chars_out += chars_before;
     }
 
     /// Note what later steps compare against, before any of them changes it.
@@ -428,6 +501,38 @@ impl<'a> Pass<'a> {
         } else {
             Cow::Borrowed(self.opts)
         }
+    }
+
+    /// The options with the net-cost gate's inputs as this message was first
+    /// decided against them, and the pin to report when it is seen for the
+    /// first time.
+    fn gated_options(
+        &self,
+        index: usize,
+        opts_here: Cow<'a, EngineOptions>,
+    ) -> (Cow<'a, EngineOptions>, Option<(u64, crate::gate::GatePin)>) {
+        // Under the net-cost gate a message is decided against the inputs it
+        // was first decided against, whatever the conversation has grown to
+        // since: that is what keeps its bytes the same on every later turn.
+        // One seen for the first time is decided against today's, and they
+        // are reported for the caller to pin if the gate was consulted.
+        let (Some(gate), Some(key)) = (&opts_here.elision_gate, self.gate_keys.get(index)) else {
+            return (opts_here, None);
+        };
+        let pinned = gate.pinned.get(key).copied();
+        let pin = pinned.unwrap_or(gate.current);
+        let gate_pin = pinned.is_none().then_some((*key, pin));
+        if pin == gate.current {
+            return (opts_here, gate_pin);
+        }
+        let gated = EngineOptions {
+            elision_gate: Some(crate::gate::ElisionGate {
+                current: pin,
+                ..gate.clone()
+            }),
+            ..opts_here.as_ref().clone()
+        };
+        (Cow::Owned(gated), gate_pin)
     }
 
     /// Hand each text of the message to the compressors.
@@ -545,6 +650,7 @@ impl<'a> Pass<'a> {
         if self.opts.enable_cross_turn_dedup
             && !self.seen.is_empty()
             && let Some(text) = foldable
+            && !self.opts.above_max_bytes(text)
             && let Some(folded) = self.seen.fold(text, self.opts)
         {
             *text = folded;
@@ -585,7 +691,7 @@ impl<'a> Pass<'a> {
                 })
                 .collect()
         };
-        self.elided_before.extend(stashed_here.iter().copied());
+        self.note_elided(&stashed_here);
     }
 
     fn fragment_tokens(&self, id: &RefId, role: &str) -> u32 {
@@ -613,7 +719,8 @@ impl<'a> Pass<'a> {
                 work.matured().then_some(ReadDecision::Matured)
             };
             if let Some(made) = made {
-                self.stats
+                self.made
+                    .stats
                     .read_decisions
                     .push((self.read_keys[index], made));
                 if made == ReadDecision::Matured && work.compressed_here {
@@ -626,14 +733,16 @@ impl<'a> Pass<'a> {
     /// Count the message as it ships, and say why when nothing was taken.
     fn count_departure(&mut self, message: &Message, work: Work, before: (u64, u32)) {
         let role = &work.role;
+        self.made.changed = work.compressed_here;
         if work.compressed_here {
-            self.stats.tokens_out += count_tokens(&message.content, role);
-            self.stats.chars_out += message.content.text_len() as u64;
-            self.stats.compressed_messages += 1;
+            self.made.stats.tokens_out += count_tokens(&message.content, role);
+            self.made.stats.chars_out += message.content.text_len() as u64;
+            self.made.stats.compressed_messages += 1;
             let mut seen = BTreeSet::new();
             for kind in work.applied {
                 if seen.insert(kind) {
                     *self
+                        .made
                         .stats
                         .by_type
                         .entry(kind.as_str().to_string())
@@ -641,7 +750,7 @@ impl<'a> Pass<'a> {
                 }
             }
         } else {
-            self.stats.skipped_messages += 1;
+            self.made.stats.skipped_messages += 1;
             let reason = if work.kept_inline {
                 work.kept_reason.to_string()
             } else if self.refs.gated() > work.gated_before {
@@ -652,58 +761,11 @@ impl<'a> Pass<'a> {
                 decline_reason(&message.content, role, self.opts)
             };
             let (chars, tokens) = before;
-            self.stats.skip(&reason, tokens);
-            self.stats.tokens_out += tokens;
-            self.stats.chars_out += chars;
+            self.made.stats.skip(&reason, tokens);
+            self.made.stats.tokens_out += tokens;
+            self.made.stats.chars_out += chars;
         }
     }
-}
-
-/// Build a recovery candidate with the source bodies in `keep` held inline. Callers
-/// can price it in a scratch collector before accepting the promotion. A
-/// fallback route must not hide a demanded body again; otherwise the caller
-/// must price and retain the original message instead.
-fn compress_preserving_code(
-    original: &MessageContent,
-    role: &str,
-    opts: &EngineOptions,
-    req: &RequestOptions,
-    keep: &[RefId],
-    refs: &mut RefCollector,
-) -> Option<(MessageContent, Vec<Kind>)> {
-    let mut candidate = original.clone();
-    let mut scratch = refs.scratch();
-    scratch.preserve_code(keep);
-    let mut applied = Vec::new();
-    let mut changed = false;
-    let mut compress = |text: &mut String| {
-        let ctx = Context::for_role(role);
-        let (out, kind) =
-            compress_content(text, role, opts, None, &mut scratch, &ctx, &mut applied);
-        if let Some(kind) = kind {
-            *text = out.into_owned();
-            applied.push(kind);
-            changed = true;
-        }
-    };
-    match &mut candidate {
-        MessageContent::Text(text) => compress(text),
-        MessageContent::Blocks(slots) => {
-            for slot in slots {
-                let lifted = slot.protection == Protection::WhileCached
-                    && req.prefix_cache == PrefixCache::Cold;
-                if !slot.protected || lifted {
-                    compress(&mut slot.text);
-                }
-            }
-        }
-        MessageContent::Opaque => return None,
-    }
-    if !changed || scratch.pairs().iter().any(|(id, _)| keep.contains(id)) {
-        return None;
-    }
-    refs.adopt(scratch);
-    Some((candidate, applied))
 }
 
 pub(super) fn texts_of(content: &MessageContent) -> Vec<&str> {

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use kompressor_engine::refs::RefId;
 use kompressor_proxy::failopen::Stage;
-use kompressor_stats::events::Event;
+use kompressor_stats::events::{Event, OptimizationEvent};
 use kompressor_store::memory::MemoryRefStore;
 use kompressor_store::types::{Lookup, PutMeta, RefStore, StoreError, StoreStats, Tenant};
 use serde_json::json;
@@ -110,13 +110,17 @@ fn forwarded_whole(upstream: &str, payload: &str) -> bool {
     value["messages"][3]["content"] == payload
 }
 
-fn optimizations(harness: &Harness) -> usize {
+/// The optimization rows filed since this was last asked.
+fn filed(harness: &Harness) -> Vec<OptimizationEvent> {
     harness
         .events
         .drain()
-        .iter()
-        .filter(|event| matches!(event, Event::Optimization(_)))
-        .count()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Optimization(event) => Some(event),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A store that stalls costs the request its saving, never its latency, and
@@ -179,11 +183,251 @@ async fn a_stalled_store_falls_the_request_open_instead_of_stalling_the_runtime(
         store.writes.load(Ordering::SeqCst) >= 1,
         "the store was reached"
     );
+    let filed = filed(&harness);
+    assert_eq!(filed.len(), 1, "the timeout is filed, once");
+    assert_eq!(filed[0].outcome.as_deref(), Some("timed_out"));
     assert_eq!(
-        optimizations(&harness),
-        0,
-        "an abandoned result recorded a compression"
+        (filed[0].tokens_out, filed[0].messages_compressed),
+        (filed[0].tokens_in, 0),
+        "an abandoned result recorded a saving"
     );
+    assert!(
+        filed[0].tokens_in > 0 && filed[0].engine_ms >= 300.0,
+        "how much was left alone, and how long it was waited for"
+    );
+}
+
+/// Two turns of one Claude conversation, the second carrying the first's
+/// history. `opening` tells conversations apart.
+fn claude_turn(opening: &str, n: usize) -> serde_json::Value {
+    let mut messages = vec![json!({"role": "user", "content": opening})];
+    for i in 0..n {
+        messages.push(json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": format!("toolu_{i}"), "name": "read_file",
+             "input": {"path": format!("/var/log/app{i}.log")}}
+        ]}));
+        messages.push(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": format!("toolu_{i}"),
+             "content": log_payload(300 + i)}
+        ]}));
+    }
+    json!({"model": "claude-sonnet-4-5", "max_tokens": 1024, "messages": messages})
+}
+
+/// A conversation the provider holds in its compressed form is worth waiting
+/// for: forwarding the original would write the whole history to its cache
+/// again. One that has sent nothing compressed has nothing to lose, and keeps
+/// the short deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_cached_compressed_is_given_longer_than_a_new_one() {
+    let store = StallingStore::stalling(Duration::from_millis(1_500));
+    store.slow.store(false, Ordering::SeqCst);
+    let harness = Harness::with_store(
+        |config| {
+            config.proxy.compress_timeout = Duration::from_millis(1_000);
+            config.proxy.compress_timeout_cached = Duration::from_secs(20);
+        },
+        store.clone(),
+    )
+    .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-5", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "output_tokens": 1,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 5000}
+        })))
+        .mount(&harness.server)
+        .await;
+    let outcomes = || -> Vec<String> {
+        filed(&harness)
+            .into_iter()
+            .filter_map(|event| event.outcome)
+            .collect()
+    };
+
+    harness
+        .post("/v1/messages", &claude_turn("What failed?", 1))
+        .await;
+    assert_eq!(outcomes(), ["compressed"]);
+
+    // From here on every compression outlasts the short deadline.
+    store.slow.store(true, Ordering::SeqCst);
+    harness
+        .post("/v1/messages", &claude_turn("What failed?", 2))
+        .await;
+    assert_eq!(outcomes(), ["compressed"], "the cached conversation");
+    assert_eq!(harness.failopen.count(Stage::Compress), 0);
+    assert_eq!(harness.failopen.count(Stage::AfterCompressed), 0);
+
+    harness
+        .post("/v1/messages", &claude_turn("Summarise this log.", 1))
+        .await;
+    assert_eq!(outcomes(), ["timed_out"], "the new conversation");
+    assert_eq!(harness.failopen.count(Stage::Compress), 1);
+    assert_eq!(harness.failopen.count(Stage::AfterCompressed), 0);
+}
+
+/// The original in place of what earlier turns sent is a changed history: a
+/// thinking block signed behind the compressed one no longer stands behind it,
+/// and neither does one signed on that turn once the next is compressed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timeout_changes_what_a_thinking_block_is_bound_to() {
+    let store = StallingStore::stalling(Duration::from_millis(1_500));
+    store.slow.store(false, Ordering::SeqCst);
+    let harness = Harness::with_store(
+        |config| {
+            config.proxy.compress_timeout = Duration::from_millis(1_000);
+            config.proxy.compress_timeout_cached = Duration::from_millis(1_000);
+            config.proxy.frozen_prefix = kompressor_core::config::FrozenPrefix::FirstSeen;
+        },
+        store.clone(),
+    )
+    .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "output_tokens": 1,
+                      "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 50}
+        })))
+        .mount(&harness.server)
+        .await;
+    let mut causes = Vec::new();
+    for (turn, slow) in [(0, false), (1, false), (2, false), (3, true), (4, false)] {
+        store.slow.store(slow, Ordering::SeqCst);
+        let mut body = claude_turn("What failed?", turn);
+        body["model"] = json!("claude-opus-5-6");
+        for message in body["messages"].as_array_mut().unwrap() {
+            if message["role"] == "assistant" {
+                message["content"].as_array_mut().unwrap().insert(
+                    0,
+                    json!({"type": "thinking", "thinking": "", "signature": "s"}),
+                );
+            }
+        }
+        harness.post("/v1/messages", &body).await;
+        for row in support::proxy_rows(&harness.events) {
+            causes.push(row.prefix.unwrap().thinking_prefix);
+        }
+    }
+    let timeout = Some("timeout".to_string());
+    assert_eq!(causes, [None, None, None, timeout.clone(), timeout]);
+}
+
+/// The messages the provider received, request by request.
+async fn sent(harness: &Harness) -> Vec<Vec<serde_json::Value>> {
+    harness
+        .upstream_bodies()
+        .await
+        .iter()
+        .map(|body| {
+            let body: serde_json::Value = serde_json::from_str(body).expect("JSON upstream");
+            body["messages"].as_array().expect("messages").clone()
+        })
+        .collect()
+}
+
+async fn remembering(store: Arc<StallingStore>, memo: bool) -> Harness {
+    let harness = Harness::with_store(
+        |config| {
+            config.proxy.compress_timeout = Duration::from_millis(1_000);
+            config.proxy.compress_timeout_cached = Duration::from_millis(1_000);
+            config.proxy.frozen_prefix = kompressor_core::config::FrozenPrefix::FirstSeen;
+            config.proxy.message_memo = memo;
+            config.server.max_inflight_compressions = if memo { 1 } else { 4 };
+        },
+        store,
+    )
+    .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "output_tokens": 1,
+                      "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 50}
+        })))
+        .mount(&harness.server)
+        .await;
+    harness
+}
+
+/// `proxy.message_memo`: a turn out of time still sends the history as it was
+/// cached, and the turns after it send what it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_memo_a_timeout_loses_only_its_own_turn() {
+    for memo in [false, true] {
+        let store = StallingStore::stalling(Duration::from_millis(1_500));
+        let harness = remembering(store.clone(), memo).await;
+        for (turn, slow) in [(1, false), (2, false), (3, true), (4, false), (5, false)] {
+            store.slow.store(slow, Ordering::SeqCst);
+            harness
+                .post("/v1/messages", &claude_turn("What failed?", turn))
+                .await;
+        }
+        let sent = sent(&harness).await;
+        let grew = |turn: usize| sent[turn].starts_with(&sent[turn - 1]);
+        let tail = |turn: usize| sent[turn].last().unwrap()["content"][0]["content"].clone();
+        assert_eq!(tail(2), log_payload(302), "its own turn went whole");
+        assert!(grew(1) && grew(4), "nothing happened there");
+        // Without it, the timeout breaks the prefix, and so does the turn
+        // that compresses the history again.
+        assert_eq!((grew(2), grew(3)), (memo, memo));
+        let outcomes: Vec<_> = filed(&harness)
+            .into_iter()
+            .map(|event| (event.outcome.unwrap(), event.messages_compressed))
+            .collect();
+        assert_eq!(outcomes[2], ("timed_out".to_string(), 2 * u32::from(memo)));
+        let counts = harness.state.memos().counts();
+        assert_eq!(counts.rescued, u64::from(memo));
+        assert_eq!(counts.different, 0);
+    }
+}
+
+/// A permit that never came free is a timeout like the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_memo_a_saturated_engine_still_sends_the_cached_history() {
+    let store = StallingStore::stalling(Duration::from_millis(1_500));
+    store.slow.store(false, Ordering::SeqCst);
+    let harness = remembering(store.clone(), true).await;
+    harness
+        .post("/v1/messages", &claude_turn("What failed?", 2))
+        .await;
+    store.slow.store(true, Ordering::SeqCst);
+    let (other, next) = (
+        claude_turn("Something else.", 1),
+        claude_turn("What failed?", 3),
+    );
+    tokio::join!(harness.post("/v1/messages", &other), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        harness.post("/v1/messages", &next).await;
+    });
+    let sent = sent(&harness).await;
+    assert!(sent.last().unwrap().starts_with(&sent[0]));
+    assert_eq!(harness.failopen.count(Stage::Admission), 1);
+}
+
+/// A handle is only sent again while its fragment can be fetched.
+#[tokio::test]
+async fn a_swept_fragment_is_compressed_again_and_not_remembered() {
+    let store = StallingStore::stalling(Duration::ZERO);
+    let harness = remembering(store.clone(), true).await;
+    harness
+        .post("/v1/messages", &claude_turn("What failed?", 2))
+        .await;
+    let held = || store.stats().unwrap().live_refs;
+    let before = held();
+    assert!(before > 0);
+    store.purge_expired(u64::MAX).unwrap();
+    assert_eq!(held(), 0);
+    harness
+        .post("/v1/messages", &claude_turn("What failed?", 2))
+        .await;
+    let sent = sent(&harness).await;
+    assert_eq!(sent[1], sent[0]);
+    assert_eq!(held(), before, "every handle in it can be fetched");
+    assert_eq!(harness.state.memos().counts().rescued, 0);
 }
 
 /// At the permit limit, a request is forwarded uncompressed rather than

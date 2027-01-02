@@ -30,6 +30,7 @@ fn event(time_ms: i64, tenant: &str, read: u32, write: u32, keep_warm: bool) -> 
         total_ms: (!keep_warm).then_some(1_000.0),
         error: None,
         keep_warm,
+        output_shaping: None,
     })
 }
 

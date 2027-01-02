@@ -175,6 +175,8 @@ impl StreamTurn {
             ApiFamily::OpenAiChat => self.observe_chat(value),
             ApiFamily::OpenAiResponses => self.observe_responses(value),
             ApiFamily::AnthropicMessages => self.observe_anthropic(value),
+            // No retrieve tool is offered here; nothing to decide.
+            ApiFamily::GeminiGenerateContent | ApiFamily::BedrockConverse => Signal::None,
         };
         (signal, self.touched.take())
     }
@@ -305,6 +307,8 @@ impl StreamTurn {
                 }
                 json!({"content": blocks})
             }
+            // The retrieve loop never runs on these families.
+            ApiFamily::GeminiGenerateContent | ApiFamily::BedrockConverse => json!({}),
         }
     }
 }

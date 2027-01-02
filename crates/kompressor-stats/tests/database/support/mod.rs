@@ -166,5 +166,6 @@ pub(crate) fn proxy(time_ms: i64, tenant: &str, request_id: &str) -> Event {
         total_ms: Some(840.0),
         error: None,
         keep_warm: false,
+        output_shaping: None,
     })
 }

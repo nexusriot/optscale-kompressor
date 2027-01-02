@@ -5,6 +5,7 @@ use kompressor_wire::ApiFamily;
 use serde_json::Value;
 
 use super::turn_chat::ChatCompletion;
+use crate::diagnostics::Answer;
 use crate::sse::SseFrame;
 use crate::turn;
 
@@ -31,6 +32,7 @@ pub(super) fn observe_terminal(
         && !data.contains("stop")
         && !data.contains("response.")
         && !data.contains("finish_reason")
+        && !data.contains("finishReason")
     {
         return;
     }
@@ -74,6 +76,18 @@ pub(super) fn observe_terminal(
                 }
                 !chat.finished.is_empty() && chat.open.is_empty()
             }
+            // Gemini ends a candidate with a `finishReason` in its last chunk.
+            ApiFamily::GeminiGenerateContent => value
+                .as_ref()
+                .and_then(|v| v.get("candidates"))
+                .and_then(Value::as_array)
+                .is_some_and(|candidates| {
+                    candidates
+                        .iter()
+                        .any(|c| c.get("finishReason").is_some_and(|r| !r.is_null()))
+                }),
+            // Converse streams are AWS event-stream frames, never SSE.
+            ApiFamily::BedrockConverse => false,
         };
         if complete {
             *terminal = Some(true);
@@ -104,6 +118,15 @@ fn usage_pointer(family: ApiFamily, value: &Value) -> Option<&'static str> {
                 .map(|_| "/usage"),
             _ => None,
         },
+        // Cumulative on every chunk; the caller keeps the maximum.
+        ApiFamily::GeminiGenerateContent => value
+            .get("usageMetadata")
+            .filter(|usage| usage.is_object())
+            .map(|_| "/usageMetadata"),
+        ApiFamily::BedrockConverse => value
+            .get("usage")
+            .filter(|usage| usage.is_object())
+            .map(|_| "/usage"),
     }
 }
 
@@ -125,6 +148,20 @@ pub(super) fn frame_stop_reason(family: ApiFamily, frame: &SseFrame) -> Option<S
         .pointer("/delta/stop_reason")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// Take what an Anthropic event says of the request's prefix and thinking.
+/// Only the events that can say anything are parsed for it.
+pub(super) fn observe_answer(family: ApiFamily, frame: &SseFrame, answer: &mut Answer) {
+    if family != ApiFamily::AnthropicMessages {
+        return;
+    }
+    let data = frame.data();
+    if (data.contains("message_start") || data.contains("input_transformations"))
+        && let Some(event) = frame.json()
+    {
+        answer.event(&event);
+    }
 }
 
 /// An OpenAI chunk that carries usage and nothing else.

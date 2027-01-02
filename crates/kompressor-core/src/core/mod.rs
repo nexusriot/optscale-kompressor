@@ -14,7 +14,7 @@ mod retrieve;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kompressor_engine::messages::{CompressStats, Message};
+use kompressor_engine::messages::{CompressStats, Message, Remembered};
 use kompressor_engine::options::EngineOptionsPatch;
 use kompressor_engine::{EngineOptions, Mode, RefCollector};
 use kompressor_stats::writer::StatsSink;
@@ -67,6 +67,10 @@ pub struct Computed {
     original: Option<Vec<Message>>,
     time_ms: i64,
     engine_ms: f64,
+    /// What was made of each message, on a run given a memo.
+    pub remembered: Vec<Remembered>,
+    /// How many of the messages were taken from the memo.
+    pub recalled: usize,
 }
 
 /// A computed result whose fragments have been through the store.
@@ -89,6 +93,16 @@ pub struct Retained {
     retained: bool,
 }
 
+impl Retained {
+    /// What to remember of each message, and how many were remembered
+    /// already. `None` when the fragments could not be stored, and the
+    /// originals go out instead.
+    pub fn take_remembered(&mut self) -> Option<(Vec<Remembered>, usize)> {
+        let made = std::mem::take(&mut self.computed.remembered);
+        self.retained.then_some((made, self.computed.recalled))
+    }
+}
+
 /// Where a compression came from, for attribution.
 #[derive(Clone, Debug, Default)]
 pub struct RequestInfo<'a> {
@@ -96,6 +110,33 @@ pub struct RequestInfo<'a> {
     pub api_family: Option<&'a str>,
     pub model: Option<&'a str>,
     pub provider: Option<&'a str>,
+}
+
+/// Who a hook-mode result belongs to, beyond what [`RequestInfo`] carries.
+///
+/// A hook is handed one tool result at a time with no message array around
+/// it, so the tool and the agent's own conversation id are the only way to
+/// group its rows afterwards. Every other surface passes the default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Attribution<'a> {
+    /// The agent's tool name: `Shell`, `MCP:<tool>`, `Read`.
+    pub tool: Option<&'a str>,
+    /// The agent's conversation id.
+    pub conversation: Option<&'a str>,
+    /// Measure only: retain nothing, and file the row as `mode = 'off'` so
+    /// the would-be removal is never read as a saving.
+    pub shadow: bool,
+    /// The most the agent would have put in front of the model without us.
+    ///
+    /// Cursor writes any tool result over 40,000 bytes to a file and hands
+    /// the model a reference instead, so for such a result the uncompressed
+    /// baseline was not the output: it was nothing inline. Counting the whole
+    /// output as removed claimed ~78k tokens for a `seq 1 20000` the model
+    /// would never have received (measured on the real CLI, 2026-11-25). For
+    /// a payload over this limit the row's `tokens_in` is set to its
+    /// `tokens_out` — no removal is claimed — while `chars_in` keeps the real
+    /// size, which is how a report tells such a result apart.
+    pub inline_limit_bytes: Option<usize>,
 }
 
 fn now_ms() -> i64 {
@@ -241,6 +282,23 @@ pub fn build_ref_store(config: &Config) -> Result<Arc<dyn RefStore>, crate::erro
         RefsBackend::Memory => Ok(Arc::new(
             MemoryRefStore::new().with_max_bytes(config.refs.max_bytes),
         )),
+        RefsBackend::Redis => {
+            use kompressor_store::redis::{RedisOptions, RedisRefStore};
+            let mut options = RedisOptions::new(&config.refs.redis_url).map_err(|e| {
+                crate::error::CoreError::Store(kompressor_store::StoreError::Redis(e))
+            })?;
+            options.prefix = config.refs.redis_prefix.clone();
+            options.timeout = config.refs.redis_timeout;
+            options.pool = config.refs.redis_pool;
+            let store = RedisRefStore::open(options)?;
+            // Shared with other proxies, so a retrieval racing its own write
+            // is served here rather than across the network.
+            Ok(Arc::new(
+                CachedRefStore::new(store)
+                    .with_capacity(config.refs.recent_cache_entries)
+                    .with_max_bytes(config.refs.recent_cache_bytes),
+            ))
+        }
         RefsBackend::Sqlite => {
             if let Some(parent) = config.refs.path.parent()
                 && !parent.as_os_str().is_empty()

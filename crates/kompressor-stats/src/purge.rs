@@ -187,6 +187,7 @@ pub fn purge(
         PurgeKind::Rows if scope.by_day_only() => {
             let cutoff = scope.before_ms.unwrap_or(0);
             let context_before = count(&tx, "request_context", &format!("time_ms < {cutoff}"))?;
+            count_sent(&tx, cutoff, &mut tables)?;
             let counts = crate::retention::maintain_on(&tx, cutoff, usize::MAX)?;
             let context_after = count(&tx, "request_context", &format!("time_ms < {cutoff}"))?;
             for (table, n) in [
@@ -212,8 +213,13 @@ pub fn purge(
                 "optimization_events",
                 "retrieval_events",
                 "protected_ref_events",
+                "retrieve_round_usage",
+                "elisions",
                 "request_context",
             ] {
+                if !crate::schema::has_table(&tx, table)? {
+                    continue;
+                }
                 let (filter, values) = filter(&scope, table);
                 let delete = || {
                     Ok(tx.execute(
@@ -233,6 +239,8 @@ pub fn purge(
                 }
                 tables.insert(table.to_string(), n as u64);
             }
+            delete_sent(&tx, &scope, &mut tables)?;
+            crate::agents::outbox::clamp(&tx)?;
         }
         PurgeKind::Context => {
             let (n, bytes) = trim_matching(&tx, &scope, usize::MAX)?;
@@ -258,6 +266,52 @@ pub fn purge(
         rolled_up,
         unavailable_labels,
     })
+}
+
+/// Count what users' hooks sent from before `cutoff`: read before the rows
+/// go, since the retention pass that deletes them does not say how many.
+fn count_sent(
+    conn: &Connection,
+    cutoff: i64,
+    tables: &mut BTreeMap<String, u64>,
+) -> Result<(), StatsError> {
+    if !crate::schema::has_table(conn, "agent_sources")? {
+        return Ok(());
+    }
+    for table in crate::retention::AGENT_TABLES {
+        let n = count(conn, table, &format!("time_ms < {cutoff}"))?;
+        tables.insert(table.to_string(), n);
+    }
+    Ok(())
+}
+
+/// Delete what users' hooks sent. It carries no run or experiment, so only a
+/// delete that names neither can mean these rows.
+fn delete_sent(
+    conn: &Connection,
+    scope: &PurgeScope,
+    tables: &mut BTreeMap<String, u64>,
+) -> Result<(), StatsError> {
+    if scope.run_id.is_some()
+        || scope.experiment_id.is_some()
+        || !crate::schema::has_table(conn, "agent_sources")?
+    {
+        return Ok(());
+    }
+    for table in crate::retention::AGENT_TABLES {
+        let (filter, values) = filter(scope, table);
+        let n = conn.execute(
+            &format!("DELETE FROM {table} AS t WHERE {filter}"),
+            params_from_iter(values),
+        )?;
+        tables.insert(table.to_string(), n as u64);
+    }
+    if scope.before_ms.is_none()
+        && let Some(tenant) = &scope.tenant
+    {
+        conn.execute("DELETE FROM agent_sources WHERE tenant = ?1", [tenant])?;
+    }
+    Ok(())
 }
 
 /// Empty the copy of the settings on up to `limit` requests from before

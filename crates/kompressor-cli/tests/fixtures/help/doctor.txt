@@ -1,0 +1,8 @@
+Check this setup: config, proxy listener, stores, agents, base-URL variables. Exit 0 healthy, 1 warnings, 2 failures
+
+Usage: kompressor doctor [OPTIONS]
+
+Options:
+      --config <CONFIG>  Configuration file, found the way every other command finds it when omitted
+      --json             One JSON object: `{version, exit_code, checks: [{check, status, detail, remedy}]}`
+  -h, --help             Print help

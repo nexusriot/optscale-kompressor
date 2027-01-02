@@ -168,6 +168,9 @@ pub struct RefCollector {
     max_ref_bytes: usize,
     pairs: Vec<(RefId, String)>,
     seen: HashSet<RefId>,
+    /// Fragments an earlier run stashed for messages this one took from it,
+    /// with the text of those that came up again. See [`RefCollector::carry`].
+    carried: HashMap<RefId, Option<String>>,
     /// The kind of payload being compressed, as the route that is running
     /// reported it. Stamped on each fragment `stash` retains.
     kind: Kind,
@@ -193,6 +196,10 @@ pub struct RefCollector {
     /// everything the payload stashed, so nothing else is left to say why it
     /// went out uncompressed.
     gated: usize,
+    /// Payloads the net-cost gate was asked about, admitted or not. Sticky
+    /// like `gated`; what tells `compress_messages` a message's decision
+    /// depended on the gate's inputs, and so must be pinned.
+    gate_consulted: usize,
 }
 
 /// A point to roll a collector back to.
@@ -231,12 +238,14 @@ impl RefCollector {
             max_ref_bytes,
             pairs: Vec::new(),
             seen: HashSet::new(),
+            carried: HashMap::new(),
             kind: Kind::Text,
             kinds: HashMap::new(),
             stashed: Vec::new(),
             oversized_attempts: 0,
             oversized_refusals: 0,
             gated: 0,
+            gate_consulted: 0,
         }
     }
 
@@ -248,12 +257,14 @@ impl RefCollector {
             max_ref_bytes: 0,
             pairs: Vec::new(),
             seen: HashSet::new(),
+            carried: HashMap::new(),
             kind: Kind::Text,
             kinds: HashMap::new(),
             stashed: Vec::new(),
             oversized_attempts: 0,
             oversized_refusals: 0,
             gated: 0,
+            gate_consulted: 0,
         }
     }
 
@@ -293,13 +304,29 @@ impl RefCollector {
             self.oversized_refusals += 1;
             return None;
         }
+        if crate::markers::is_bare_marker(fragment) {
+            // Never an original: see `is_bare_marker`. Counted as an attempt
+            // the store could not honour, like an oversized one, so a
+            // recoverable payload that would ship it behind a marker ships
+            // whole instead. Not a *size* refusal, so not reported as one.
+            self.oversized_attempts += 1;
+            return None;
+        }
         let id = ref_for(fragment);
-        if self.seen.insert(id) {
+        if let Some(text) = self.carried.get_mut(&id) {
+            text.get_or_insert_with(|| fragment.to_owned());
+        } else if self.seen.insert(id) {
             self.pairs.push((id, fragment.to_owned()));
             self.kinds.insert(id, self.kind);
         }
         self.stashed.push(id);
         Some(id)
+    }
+
+    /// Take a fragment as already retained, for a message this run does not go
+    /// through again: stashing it answers its handle and holds no second copy.
+    pub(crate) fn carry(&mut self, id: RefId) {
+        self.carried.insert(id, None);
     }
 
     /// A position to roll back to.
@@ -337,6 +364,11 @@ impl RefCollector {
         self.oversized_refusals += other.oversized_refusals;
     }
 
+    /// Count refusals an earlier run met, for a message taken from it.
+    pub(crate) fn note_refusals(&mut self, refused: usize) {
+        self.oversized_refusals += refused;
+    }
+
     /// Payloads `min_elision_saving_chars` has shipped whole so far.
     pub fn gated(&self) -> usize {
         self.gated
@@ -344,6 +376,15 @@ impl RefCollector {
 
     pub(crate) fn note_gated(&mut self) {
         self.gated += 1;
+    }
+
+    /// Payloads the net-cost gate has been asked about so far.
+    pub fn gate_consulted(&self) -> usize {
+        self.gate_consulted
+    }
+
+    pub(crate) fn note_gate_consulted(&mut self) {
+        self.gate_consulted += 1;
     }
 
     pub fn forgive_oversized(&mut self) {
@@ -419,12 +460,14 @@ impl RefCollector {
             max_ref_bytes: self.max_ref_bytes,
             pairs: Vec::new(),
             seen: HashSet::new(),
+            carried: HashMap::new(),
             kind: self.kind,
             kinds: HashMap::new(),
             stashed: Vec::new(),
             oversized_attempts: 0,
             oversized_refusals: 0,
             gated: 0,
+            gate_consulted: 0,
         }
     }
 
@@ -470,6 +513,7 @@ impl RefCollector {
             .iter()
             .find(|(other, _)| *other == id)
             .map(|(_, fragment)| fragment.as_str())
+            .or_else(|| self.carried.get(&id)?.as_deref())
     }
 
     /// Record what kind of payload the fragments stashed from here on come

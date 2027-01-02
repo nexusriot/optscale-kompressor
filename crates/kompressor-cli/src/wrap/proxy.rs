@@ -138,6 +138,9 @@ pub(crate) fn write_config(
     config.server.proxy_listen.clear();
     config.server.stats_listen.clear();
     config.proxy.intercept.listen = None;
+    // One state file per process: the service this configuration describes
+    // writes that one.
+    config.proxy.state_path.clear();
 
     let dir = paths.run_dir();
     super::paths::ensure_dir(&dir)

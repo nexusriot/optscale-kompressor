@@ -45,6 +45,11 @@ pub(crate) struct Segments {
     pub(super) tool_search: bool,
     pub(super) messages_bytes: u64,
     pub(super) reasoning_bytes: u64,
+    /// The last message that carries signed Anthropic reasoning, counted as
+    /// `hashes.messages` is. A block whose text is empty is signed too.
+    pub(crate) last_thinking: Option<usize>,
+    /// Bytes from that message to the end of the conversation.
+    pub(crate) since_thinking_bytes: u64,
     /// Whether any marker the provider reads asks for a one-hour entry.
     pub(crate) one_hour: bool,
     /// Conversation items the request carried, instructions left out.
@@ -70,6 +75,11 @@ pub(crate) fn tool_name(tool: &Value) -> &str {
         .or_else(|| tool.pointer("/function/name").and_then(Value::as_str))
         .or_else(|| tool.get("type").and_then(Value::as_str))
         .unwrap_or("")
+}
+
+/// Whether the provider leaves `tool` out of the rendered prompt.
+pub(crate) fn is_deferred(tool: &Value) -> bool {
+    tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether `tool` is a provider's native tool-search tool: Anthropic's
@@ -176,6 +186,20 @@ fn reasoning_in(item: &Value) -> u64 {
     total
 }
 
+/// Whether a message carries a signed Anthropic thinking block.
+fn holds_thinking(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+        })
+}
+
 /// [`beta_hash`], for the body capture: when two requests' beta sets differ,
 /// so do these, and nothing of the header can be read back from one.
 pub(crate) fn beta_fingerprint(headers: &HeaderMap) -> u64 {
@@ -249,6 +273,7 @@ impl Segments {
         // The conversation, and the instructions some families carry in it.
         let conversation_key = match family {
             ApiFamily::OpenAiResponses => "input",
+            ApiFamily::GeminiGenerateContent => "contents",
             _ => "messages",
         };
         let empty = Vec::new();
@@ -258,9 +283,14 @@ impl Segments {
             .unwrap_or(&empty);
 
         let mut system = Fnv::new();
-        for key in ["system", "instructions"] {
+        for key in [
+            "system",
+            "instructions",
+            "systemInstruction",
+            "system_instruction",
+        ] {
             if let Some(value) = body.get(key) {
-                hash_value(&mut system, value, false);
+                hash_system(&mut system, value);
                 segments.system_bytes += size_of(value);
             }
         }
@@ -288,6 +318,11 @@ impl Segments {
             }
             segments.messages_bytes += size_of(item);
             segments.reasoning_bytes += reasoning_in(item);
+            if holds_thinking(item) {
+                segments.last_thinking = Some(segments.hashes.messages_count - 1);
+                segments.since_thinking_bytes = 0;
+            }
+            segments.since_thinking_bytes += size_of(item);
         }
         segments.hashes.rest = rest.0;
         // A Responses request may carry its whole input as one string.
@@ -308,7 +343,7 @@ impl Segments {
             .and_then(Value::as_array)
             .unwrap_or(&empty)
         {
-            if tool.get("defer_loading").and_then(Value::as_bool) == Some(true) {
+            if is_deferred(tool) {
                 segments.tools_deferred += 1;
                 continue;
             }
@@ -345,13 +380,19 @@ impl Segments {
     /// request, it was most of what observing one cost.
     pub(crate) fn scan_volatile(&mut self, body: &Value, family: ApiFamily) {
         let mut strings: Vec<&str> = Vec::new();
-        for key in ["system", "instructions"] {
+        for key in [
+            "system",
+            "instructions",
+            "systemInstruction",
+            "system_instruction",
+        ] {
             if let Some(value) = body.get(key) {
                 collect_strings(value, &mut strings);
             }
         }
         let conversation_key = match family {
             ApiFamily::OpenAiResponses => "input",
+            ApiFamily::GeminiGenerateContent => "contents",
             _ => "messages",
         };
         if let Some(items) = body.get(conversation_key).and_then(Value::as_array) {
@@ -365,7 +406,7 @@ impl Segments {
             strings.extend(
                 tools
                     .iter()
-                    .filter(|tool| tool.get("defer_loading").and_then(Value::as_bool) != Some(true))
+                    .filter(|tool| !is_deferred(tool))
                     .filter_map(tool_description),
             );
         }
@@ -374,6 +415,37 @@ impl Segments {
             scan_volatile(text.as_bytes(), &mut found);
         }
         self.volatile = found;
+    }
+}
+
+/// How the block Claude Code puts in front of its system prompt opens. It
+/// carries the client's version and a checksum of the request, so it differs
+/// on nearly every one, and the provider's cache reads straight past it:
+/// 24,290 of 24,297 compared turns reported a `system` change while the cache
+/// kept hitting.
+const BILLING_BLOCK: &str = "x-anthropic-billing-header:";
+
+/// Whether `block` is the client's billing line rather than instructions.
+pub(crate) fn is_billing_block(block: &Value) -> bool {
+    block
+        .get("text")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.starts_with(BILLING_BLOCK))
+}
+
+/// Hash the instructions, the client's billing line left out. Only the first
+/// block is looked at: that is where the client puts it, and the same words
+/// anywhere else are somebody's instructions.
+pub(crate) fn hash_system(hash: &mut Fnv, value: &Value) {
+    match value.as_array().and_then(|blocks| blocks.split_first()) {
+        Some((first, rest)) if is_billing_block(first) => {
+            hash.mark(b'[');
+            for block in rest {
+                hash_value(hash, block, false);
+            }
+            hash.mark(b']');
+        }
+        _ => hash_value(hash, value, false),
     }
 }
 
@@ -415,5 +487,37 @@ fn collect_strings<'a>(value: &'a Value, into: &mut Vec<&'a str>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the thinking guard adds to a request beside the comparison made
+    /// for every one: finding the last signed block of a 1 MB history.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "timing means nothing in a debug build")]
+    fn finding_the_last_thinking_block_takes_under_a_millisecond() {
+        let text = "a line of output from a tool\n".repeat(35);
+        let messages: Vec<Value> = (0..1_000)
+            .map(|at| {
+                serde_json::json!({"role": "assistant", "content": [
+                    {"type": "text", "text": format!("{at}")},
+                    {"type": "tool_result", "content": text},
+                ]})
+            })
+            .collect();
+        let mut took: Vec<_> = (0..200)
+            .map(|_| {
+                let began = std::time::Instant::now();
+                let found = messages.iter().filter(|each| holds_thinking(each)).count();
+                assert_eq!(std::hint::black_box(found), 0);
+                began.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        println!("p50 {:?}, p99 {:?}", took[100], took[197]);
+        assert!(took[197] < std::time::Duration::from_millis(1));
     }
 }

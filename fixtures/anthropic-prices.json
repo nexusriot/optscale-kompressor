@@ -1,0 +1,33 @@
+{
+  "checked": "2026-12-29",
+  "source": [
+    "https://platform.claude.com/docs/en/about-claude/pricing",
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching#cache-limitations"
+  ],
+  "units": "input and output: dollars per million tokens. read, write_5m, write_1h: multiples of input. min_cacheable: tokens. over: the prices of a whole request whose prompt, cache reads and writes included, is longer than prompt_tokens. The longest matching id prefix wins.",
+  "write_5m": 1.25,
+  "write_1h": 2.0,
+  "unknown_min_cacheable": 1024,
+  "models": {
+    "claude-fable-5-2": {"input": 8.0, "read": 0.025, "output": 40.0, "min_cacheable": 512},
+    "claude-fable-5-1": {"input": 10.0, "read": 0.025, "output": 50.0, "min_cacheable": 512},
+    "claude-fable-5": {"input": 10.0, "read": 0.1, "output": 50.0, "min_cacheable": 512},
+    "claude-mythos-5-2": {"input": 8.0, "read": 0.025, "output": 40.0, "min_cacheable": 512},
+    "claude-mythos-5-1": {"input": 10.0, "read": 0.025, "output": 50.0, "min_cacheable": 512},
+    "claude-mythos-5": {"input": 10.0, "read": 0.1, "output": 50.0, "min_cacheable": 512},
+    "claude-opus-5-6": {"input": 4.0, "read": 0.05, "output": 20.0, "min_cacheable": 512},
+    "claude-opus-5-5": {"input": 4.0, "read": 0.05, "output": 20.0, "min_cacheable": 512},
+    "claude-opus-5": {"input": 5.0, "read": 0.1, "output": 25.0, "min_cacheable": 512},
+    "claude-opus-4-8": {"input": 5.0, "read": 0.1, "output": 25.0, "min_cacheable": 1024},
+    "claude-opus-4-7": {"input": 5.0, "read": 0.1, "output": 25.0, "min_cacheable": 2048},
+    "claude-opus-4-6": {"input": 5.0, "read": 0.1, "output": 25.0, "min_cacheable": 4096},
+    "claude-opus-4-5": {"input": 5.0, "read": 0.1, "output": 25.0, "min_cacheable": 4096},
+    "claude-sonnet-5-6": {"input": 2.0, "read": 0.05, "output": 10.0, "min_cacheable": 512},
+    "claude-sonnet-5-5": {"input": 2.0, "read": 0.05, "output": 10.0, "min_cacheable": 512},
+    "claude-sonnet-5": {"input": 2.0, "read": 0.1, "output": 10.0, "min_cacheable": 1024},
+    "claude-sonnet-4-6": {"input": 3.0, "read": 0.1, "output": 15.0, "min_cacheable": 1024},
+    "claude-haiku-5-5": {"input": 0.1, "read": 0.1, "output": 0.5, "min_cacheable": 512,
+                         "over": {"prompt_tokens": 100000, "input": 0.5, "output": 2.5}},
+    "claude-haiku-4-5": {"input": 1.0, "read": 0.1, "output": 5.0, "min_cacheable": 4096}
+  }
+}

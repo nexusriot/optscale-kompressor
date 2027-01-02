@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use kompressor_wire::ApiFamily;
 
+use crate::diagnostics::Answer;
 use crate::failopen::{FailOpen, Stage};
 use crate::retrieve::{Budget, Retriever};
 use crate::turn::{self, ModelToolCall, Turn};
@@ -37,9 +38,23 @@ pub(crate) struct Relayed {
     pub(crate) injected_tokens: u32,
     /// The usage the client was shown, which is the summed usage.
     pub(crate) usage: Option<Value>,
+    /// Each round's own usage, round 0 first, for the rounds whose response
+    /// was read: what `retrieve_round_usage` is filed from.
+    pub(crate) round_usage: Vec<Value>,
     /// What the loop appended to the request, when it ran a round and the
     /// client was given an answer: for `proxy.retrieve_replay`.
     pub(crate) exchange: Option<Vec<Value>>,
+    /// What the first round's answer said of the prefix it was sent.
+    pub(crate) answer: Answer,
+}
+
+/// What the rounds of one request leave behind besides the client's response.
+#[derive(Default)]
+struct Seen {
+    /// Each round's own usage as it is read, before it is folded into the sum:
+    /// the sum cannot say which round read what.
+    usage: Vec<Value>,
+    answer: Answer,
 }
 
 /// Forward the request and, where the model asks for it, fetch fragments back.
@@ -56,6 +71,7 @@ pub(crate) async fn run(
     max_body: usize,
 ) -> Result<Relayed, BodyError> {
     let base = crate::replay::message_count(outbound.json());
+    let mut seen = Seen::default();
     let mut relayed = rounds(
         &mut outbound,
         response,
@@ -64,14 +80,45 @@ pub(crate) async fn run(
         budget,
         failopen,
         max_body,
+        &mut seen,
     )
     .await?;
+    relayed.round_usage = seen.usage;
+    relayed.answer = seen.answer;
     if relayed.rounds > 0 && relayed.status.is_success() {
         relayed.exchange = crate::replay::appended(outbound.json(), base);
     }
     Ok(relayed)
 }
 
+/// Send round after round until one is the client's.
+///
+/// Deliberately not kept: the response of a round that is still running.
+///
+/// A previous version held the last completed round and relayed it when a
+/// later one failed, so the client got an answer rather than an error. But
+/// the loop only continues past a round when that round asked to retrieve,
+/// so the held body *always* contained a `optscale_kompressor_retrieve` call — a tool
+/// the client never declared. Handing one over is the failure this design
+/// exists to prevent: codex answers `unsupported call: optscale_kompressor_retrieve`,
+/// then runs to its output cap building a huge argument string and the next
+/// request 400s. It is why `stream_buffer_timeout` ships at 0.
+///
+/// So a mid-loop failure is reported as the failure it is. The client sees a
+/// provider-shaped error and retries; it does not see a turn it cannot act
+/// on.
+///
+/// The budget being spent is not an exception to that. An earlier version
+/// relayed the round after a refusal whatever it contained, and a model that
+/// answered the refusal by calling `optscale_kompressor_retrieve` again put the tool
+/// straight into the client's hands — the very failure described above,
+/// reached by a different door. Measured against codex: the router answers
+/// `unsupported call: optscale_kompressor_retrieve` and the turn is wasted.
+///
+/// So a refusal is answered like any other call, and the loop continues. A
+/// model that ignores the refusal indefinitely cannot be allowed to spin, so
+/// the refusals are counted and the request fails visibly once they run out.
+#[allow(clippy::too_many_arguments)]
 async fn rounds(
     outbound: &mut Outbound,
     mut response: reqwest::Response,
@@ -80,36 +127,12 @@ async fn rounds(
     mut budget: Budget,
     failopen: &FailOpen,
     max_body: usize,
+    seen: &mut Seen,
 ) -> Result<Relayed, BodyError> {
     let mut rounds = 0u32;
     let mut injected = 0u32;
     // usage of the rounds the client will never see
     let mut earlier_usage = json!({});
-    // Deliberately not kept: the response of a round that is still running.
-    //
-    // A previous version held the last completed round and relayed it when a
-    // later one failed, so the client got an answer rather than an error. But
-    // the loop only continues past a round when that round asked to retrieve,
-    // so the held body *always* contained a `optscale_kompressor_retrieve` call — a tool
-    // the client never declared. Handing one over is the failure this design
-    // exists to prevent: codex answers `unsupported call: optscale_kompressor_retrieve`,
-    // then runs to its output cap building a huge argument string and the next
-    // request 400s. It is why `stream_buffer_timeout` ships at 0.
-    //
-    // So a mid-loop failure is reported as the failure it is. The client sees a
-    // provider-shaped error and retries; it does not see a turn it cannot act
-    // on.
-    //
-    // The budget being spent is not an exception to that. An earlier version
-    // relayed the round after a refusal whatever it contained, and a model that
-    // answered the refusal by calling `optscale_kompressor_retrieve` again put the tool
-    // straight into the client's hands — the very failure described above,
-    // reached by a different door. Measured against codex: the router answers
-    // `unsupported call: optscale_kompressor_retrieve` and the turn is wasted.
-    //
-    // So a refusal is answered like any other call, and the loop continues. A
-    // model that ignores the refusal indefinitely cannot be allowed to spin, so
-    // the refusals are counted and the request fails visibly once they run out.
     let mut refusals = 0u32;
 
     loop {
@@ -142,6 +165,11 @@ async fn rounds(
             // a success we cannot read is still a success; relay it
             return Ok(finish(status, headers, body, rounds, injected, None));
         };
+        seen.usage
+            .push(turn::usage_of(&parsed).cloned().unwrap_or(Value::Null));
+        if rounds == 0 && family == ApiFamily::AnthropicMessages {
+            seen.answer = Answer::of(&parsed);
+        }
 
         // Client-side execution and requests carrying no handle still come
         // through here, so that what the provider billed is recorded either
@@ -188,9 +216,9 @@ async fn rounds(
                 return Ok(refusals_exhausted(rounds, injected));
             }
         }
-        let (results, round_tokens) = answer(retriever, &calls, spent, budget.remaining());
+        let (results, round_tokens) = answer(retriever, &calls, spent, &budget, outbound);
 
-        if !ask_again(outbound, family, &parsed, &results) {
+        if !ask_again(outbound, family, &parsed, &results, retriever, rounds + 1) {
             // Deliberately NOT failopen.record: that counter means "forwarded
             // the request as it arrived", and logs exactly those words. This
             // path now answers 502 rather than handing over a response holding
@@ -208,7 +236,6 @@ async fn rounds(
                 "kompressor: could not build the next retrieval round",
             ));
         }
-
         if let Some(usage) = turn::usage_of(&parsed) {
             turn::add_usage(&mut earlier_usage, usage);
         }
@@ -237,13 +264,14 @@ fn without_our_calls(
     }
 }
 
-/// Answer one round's calls out of `remaining` tokens, or refuse them all when
-/// the budget is `spent`. Returns the answers and what they cost.
+/// Answer one round's calls out of what `budget` has left, or refuse them all
+/// when it is `spent`. Returns the answers and what they cost.
 fn answer(
     retriever: &Retriever,
     calls: &[ModelToolCall],
     spent: bool,
-    remaining: u32,
+    budget: &Budget,
+    outbound: &Outbound,
 ) -> (Vec<(ModelToolCall, String)>, u32) {
     let mut results = Vec::with_capacity(calls.len());
     let mut round_tokens = 0u32;
@@ -251,7 +279,7 @@ fn answer(
     // measured against what is left and refused when it does not fit, so a
     // single oversized fragment — or several ordinary ones — cannot carry
     // the request past the ceiling before anything checks.
-    let mut left = remaining;
+    let mut left = budget.remaining();
     for call in calls {
         let (payload, tokens) = if spent {
             retriever.refuse(call)
@@ -274,15 +302,24 @@ fn answer(
         round_tokens = round_tokens.saturating_add(tokens);
         results.push((call.clone(), payload));
     }
+    // `proxy.retrieve_attach_siblings`: what is left of the allowance may
+    // carry the rest of each asked-for output, so the next round need not.
+    if !spent && let Some(submission) = outbound.json() {
+        let attached = retriever.attach_siblings(submission, &mut results, left);
+        round_tokens = round_tokens.saturating_add(attached.tokens);
+    }
     (results, round_tokens)
 }
 
-/// Extend the request with a round and its answers. False when it cannot be.
+/// Extend the request with a round and its answers, and put that submission
+/// in the body capture when one is armed. False when it cannot be extended.
 fn ask_again(
     outbound: &mut Outbound,
     family: ApiFamily,
     parsed: &Value,
     results: &[(ModelToolCall, String)],
+    retriever: &Retriever,
+    round: u32,
 ) -> bool {
     let mut next = outbound.json().cloned().unwrap_or(Value::Null);
     // A provider may have answered a streaming request with JSON.
@@ -293,7 +330,11 @@ fn ask_again(
         object.remove("stream");
         object.remove("stream_options");
     }
-    turn::append_round(family, &mut next, parsed, results) && outbound.set_json(next)
+    let built = turn::append_round(family, &mut next, parsed, results) && outbound.set_json(next);
+    if built && let Some(submission) = outbound.json() {
+        retriever.capture_round(round, submission);
+    }
+    built
 }
 
 /// How many rounds of "no" the loop will send before giving up on the model
@@ -332,7 +373,9 @@ fn loop_error(rounds: u32, injected: u32, code: &str, message: &str) -> Relayed 
         rounds,
         injected_tokens: injected,
         usage: None,
+        round_usage: Vec::new(),
         exchange: None,
+        answer: Answer::default(),
     }
 }
 
@@ -381,6 +424,8 @@ fn finish(
         rounds,
         injected_tokens: injected,
         usage,
+        round_usage: Vec::new(),
         exchange: None,
+        answer: Answer::default(),
     }
 }

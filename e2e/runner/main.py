@@ -32,6 +32,7 @@ from .efficiency import (
     html_is_compressed_rather_than_waved_through,
     json_behind_a_harness_frame_is_still_json,
 )
+from .headroom_port import headroom_port
 from .http import API, PROVIDER, wait_for
 from .keep_warm import keep_warm
 from .modes import (
@@ -78,6 +79,7 @@ SECTIONS = (
     (keep_warm, "Keep-warm"),
     (strict_lossless_round_trips, "Strict lossless"),
     (efficiency, "Compression efficiency"),
+    (headroom_port, "The Headroom port"),
 )
 
 

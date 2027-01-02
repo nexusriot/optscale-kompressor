@@ -383,7 +383,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -405,7 +407,9 @@
           }
         ],
         "retrieval_calls": 1,
-        "retrieval_execution_ms": 4.5440000000000005
+        "retrieval_execution_ms": 4.5440000000000005,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -427,7 +431,9 @@
           }
         ],
         "retrieval_calls": 3,
-        "retrieval_execution_ms": 7.775
+        "retrieval_execution_ms": 7.775,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -449,7 +455,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -471,7 +479,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -493,7 +503,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -515,7 +527,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -537,7 +551,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -559,7 +575,9 @@
           }
         ],
         "retrieval_calls": 3,
-        "retrieval_execution_ms": 13.439
+        "retrieval_execution_ms": 13.439,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -581,7 +599,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -613,7 +633,9 @@
           }
         ],
         "retrieval_calls": 3,
-        "retrieval_execution_ms": 17.913999999999998
+        "retrieval_execution_ms": 17.913999999999998,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -635,7 +657,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -657,7 +681,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -679,7 +705,9 @@
           }
         ],
         "retrieval_calls": 2,
-        "retrieval_execution_ms": 7.681
+        "retrieval_execution_ms": 7.681,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -701,7 +729,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -728,7 +758,9 @@
           }
         ],
         "retrieval_calls": 3,
-        "retrieval_execution_ms": 14.523
+        "retrieval_execution_ms": 14.523,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -750,7 +782,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -772,7 +806,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -794,7 +830,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -816,7 +854,9 @@
           }
         ],
         "retrieval_calls": 4,
-        "retrieval_execution_ms": 21.776
+        "retrieval_execution_ms": 21.776,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -838,7 +878,9 @@
           }
         ],
         "retrieval_calls": 1,
-        "retrieval_execution_ms": 3.497
+        "retrieval_execution_ms": 3.497,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -865,7 +907,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -887,7 +931,9 @@
           }
         ],
         "retrieval_calls": 1,
-        "retrieval_execution_ms": 9.447
+        "retrieval_execution_ms": 9.447,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -909,7 +955,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -931,7 +979,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -953,7 +1003,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -975,7 +1027,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1007,7 +1061,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1034,7 +1090,9 @@
           }
         ],
         "retrieval_calls": 2,
-        "retrieval_execution_ms": 9.436
+        "retrieval_execution_ms": 9.436,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1056,7 +1114,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1078,7 +1138,9 @@
           }
         ],
         "retrieval_calls": 2,
-        "retrieval_execution_ms": 10.584
+        "retrieval_execution_ms": 10.584,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1100,7 +1162,9 @@
           }
         ],
         "retrieval_calls": 4,
-        "retrieval_execution_ms": 19.768
+        "retrieval_execution_ms": 19.768,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1122,7 +1186,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1149,7 +1215,9 @@
           }
         ],
         "retrieval_calls": 1,
-        "retrieval_execution_ms": 7.01
+        "retrieval_execution_ms": 7.01,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1171,7 +1239,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1193,7 +1263,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1215,7 +1287,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1237,7 +1311,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1259,7 +1335,9 @@
           }
         ],
         "retrieval_calls": 1,
-        "retrieval_execution_ms": 4.821
+        "retrieval_execution_ms": 4.821,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1281,7 +1359,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1303,7 +1383,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1325,7 +1407,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1347,7 +1431,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1369,7 +1455,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1391,7 +1479,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1418,7 +1508,9 @@
           }
         ],
         "retrieval_calls": 3,
-        "retrieval_execution_ms": 13.277
+        "retrieval_execution_ms": 13.277,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {
@@ -1440,7 +1532,9 @@
           }
         ],
         "retrieval_calls": 0,
-        "retrieval_execution_ms": 0.0
+        "retrieval_execution_ms": 0.0,
+        "retrieval_siblings_attached": 0,
+        "retrieval_sibling_tokens": 0
       }
     },
     {

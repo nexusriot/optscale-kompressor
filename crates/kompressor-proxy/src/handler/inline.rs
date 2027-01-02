@@ -26,6 +26,9 @@ fn message_text(message: &Message) -> Cow<'_, str> {
 /// store reads and a hundred expansions because one word matched.
 const WANTED_PER_REQUEST: usize = 4;
 
+/// Fragments read from the store at a time while looking for those.
+pub(crate) const PEEK_BATCH: usize = 16;
+
 /// Trim the inline set to what a request can afford to carry.
 ///
 /// The engine's own guard asks whether one message is worth keeping whole. It
@@ -314,8 +317,8 @@ pub(super) fn wanted_fragments(
     }
 
     let already = state.prefixes.retrieved(Some(conversation));
-    let wanted = matching_fragments(messages, &query, &already, |id| {
-        state.core.peek(identity, id)
+    let wanted = matching_fragments(messages, &query, &already, |ids| {
+        state.core.peek_many(identity, ids)
     });
     if !wanted.is_empty() {
         tracing::debug!(
@@ -334,7 +337,7 @@ fn matching_fragments(
     messages: &[Message],
     query: &str,
     already: &[RefId],
-    mut peek: impl FnMut(&RefId) -> Option<String>,
+    mut peek: impl FnMut(&[RefId]) -> Vec<Option<String>>,
 ) -> Vec<(RefId, u32)> {
     let mut seen: HashSet<_> = already.iter().copied().collect();
     let mut candidates = messages
@@ -349,15 +352,24 @@ fn matching_fragments(
     let Some(query) = QueryWords::new(query) else {
         return Vec::new();
     };
-    candidates
-        .filter_map(|id| {
-            let fragment = peek(&id)?;
-            query
-                .matches(&fragment)
-                .then(|| (id, estimate_tokens(&fragment, "")))
-        })
-        .take(WANTED_PER_REQUEST)
-        .collect()
+    // Read by the batch: a long history names hundreds, and one read each was
+    // a store lookup each, every turn. Bounded, because the search usually
+    // ends early and no more than a batch is then held or read for nothing.
+    let mut wanted = Vec::new();
+    loop {
+        let ids: Vec<RefId> = candidates.by_ref().take(PEEK_BATCH).collect();
+        if ids.is_empty() {
+            return wanted;
+        }
+        for (id, fragment) in ids.iter().zip(peek(&ids)) {
+            if let Some(fragment) = fragment.filter(|text| query.matches(text)) {
+                wanted.push((*id, estimate_tokens(&fragment, "")));
+                if wanted.len() == WANTED_PER_REQUEST {
+                    return wanted;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -33,6 +33,9 @@ pub(crate) struct Recorder {
     pub(crate) keep_warm: Option<KeepWarmPlan>,
     /// How the model stopped, where the path that relayed it could tell.
     pub(crate) stop_reason: Option<String>,
+    /// This request's body went upstream compressed, which the prefix tracker
+    /// is told once the request is filed (`Stage::AfterCompressed`).
+    pub(crate) compressed: bool,
     /// For the two things a response settles about a recompaction.
     pub(super) recompact: Arc<crate::recompact::Recompact>,
     /// This request's place among all requests, by arrival.
@@ -40,11 +43,22 @@ pub(crate) struct Recorder {
     /// This request was recompacted on a *predicted* lapse, so the provider's
     /// answer can be held against the prediction.
     pub(super) predicted_cold: bool,
+    /// Each round's own usage, round 0 first, where the relay kept it.
+    pub(crate) round_usage: Vec<Value>,
+    /// What the provider's answer said of this request's prefix.
+    pub(crate) answer: crate::diagnostics::Answer,
+    /// A restart may show on this request, for the answer to settle.
+    may_have_forgotten: Option<u64>,
+    guards: Arc<crate::guard::Guards>,
+    /// The sibling this request found writing its opening.
+    pub(super) behind: Option<crate::siblings::Behind>,
     /// What this request's retrieve loop appended, set by the path that ran
     /// it, and where to file it: `proxy.retrieve_replay`.
     pub(crate) exchange: Option<Vec<Value>>,
     pub(super) replay_anchor: Option<crate::replay::Anchor>,
     pub(super) replay: Arc<crate::replay::ReplayLedger>,
+    /// Told when the rounds of the retrieve loop will not be sent again.
+    drift: Arc<crate::drift::DriftTracker>,
     /// Counts this request among those under way for as long as it is.
     _under_way: kompressor_core::runtime::Entered,
 }
@@ -79,7 +93,7 @@ impl Recorder {
                 .unwrap_or("passthrough")
                 .to_string(),
             model: prepared.model.clone(),
-            upstream: upstream.to_string(),
+            upstream: kompressor_core::config::diagnostic_url(upstream),
             status: None,
             stream: prepared.stream,
             // Recorded because a stripped usage frame is a request the client
@@ -103,6 +117,7 @@ impl Recorder {
             total_ms: None,
             error: None,
             keep_warm: false,
+            output_shaping: prepared.output_shaping.map(|arm| arm.as_str().to_string()),
         };
         Recorder {
             _under_way: state.core.runtime().enter(event.stream),
@@ -114,14 +129,21 @@ impl Recorder {
             prefix: prepared.prefix,
             keep_warm: None,
             stop_reason: None,
+            compressed: prepared.sent_compressed,
             recompact: state.recompact.clone(),
             ticket: prepared.ticket,
             predicted_cold: prepared
                 .recompacted
                 .is_some_and(|(kind, _)| kind == crate::recompact::Cold::Predicted),
+            round_usage: Vec::new(),
+            answer: crate::diagnostics::Answer::default(),
+            may_have_forgotten: prepared.may_have_forgotten,
+            guards: state.guards.clone(),
+            behind: None,
             exchange: None,
             replay_anchor: prepared.replay_anchor,
             replay: state.replay.clone(),
+            drift: state.drift.clone(),
         }
     }
 
@@ -149,6 +171,21 @@ impl Recorder {
         let schedule = match self.stop_reason.as_deref() {
             Some("tool_use") => plan.schedule,
             Some("end_turn") => match plan.background {
+                Some(schedule)
+                    if plan.background_prior
+                        && !plan.state.keepwarm.background_wait(
+                            plan.ping.conversation,
+                            plan.ping.messages,
+                            schedule.covers_until(started),
+                        ) =>
+                {
+                    tracing::debug!(
+                        request_id = %plan.ping.request_id,
+                        "keep-warm not armed: this conversation's background waits \
+                         have not come back"
+                    );
+                    return;
+                }
                 Some(schedule) => schedule,
                 None => return,
             },
@@ -156,6 +193,100 @@ impl Recorder {
         };
         let keepwarm = plan.state.keepwarm.clone();
         keepwarm.arm(plan.state, plan.ping, schedule, started);
+    }
+
+    /// What the provider billed, in the columns of the row.
+    fn read_usage(&mut self, usage: &Value) {
+        // Gemini (`usageMetadata`) and Bedrock Converse spell the same
+        // numbers in camelCase. Gemini's prompt count includes the cached
+        // part, as OpenAI's does.
+        self.event.prompt_tokens = billed(
+            usage,
+            &[
+                "prompt_tokens",
+                "input_tokens",
+                "promptTokenCount",
+                "inputTokens",
+            ],
+        );
+        self.event.completion_tokens = billed(
+            usage,
+            &[
+                "completion_tokens",
+                "output_tokens",
+                "candidatesTokenCount",
+                "outputTokens",
+            ],
+        );
+        self.event.cache_read_tokens = billed(
+            usage,
+            &[
+                "cache_read_input_tokens",
+                "cachedContentTokenCount",
+                "cacheReadInputTokens",
+            ],
+        )
+        .or_else(|| {
+            usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+                .and_then(Value::as_u64)
+                .map(|tokens| tokens as u32)
+        });
+        self.event.cache_write_tokens = billed(
+            usage,
+            &["cache_creation_input_tokens", "cacheWriteInputTokens"],
+        );
+        // The TTL split, which prices the write: 1.25x input for five-minute
+        // entries, 2x for one-hour ones.
+        self.event.cache_write_1h_tokens = usage
+            .pointer("/cache_creation/ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64)
+            .map(|tokens| tokens as u32);
+    }
+
+    /// Each round's own usage, filed beside the row. Only where the loop took
+    /// a round: otherwise the one round is the row itself.
+    fn file_rounds(&self, rounds: u32) {
+        if rounds > 0 && !self.round_usage.is_empty() {
+            self.core.stats().send(Event::RetrieveRounds(
+                kompressor_stats::RetrieveRoundsEvent {
+                    time_ms: self.event.time_ms,
+                    tenant: self.event.tenant.clone(),
+                    request_id: self.event.request_id.clone(),
+                    rounds: self
+                        .round_usage
+                        .iter()
+                        .enumerate()
+                        .map(|(round, usage)| round_usage(round as u32, usage))
+                        .collect(),
+                },
+            ));
+        }
+    }
+
+    /// Whether the restart this request came after changed what a thinking
+    /// block is bound to: counted here and not when it was sent, because only
+    /// the answer tells. A request that got no verdict, for an overloaded
+    /// provider or a lost connection, is not counted.
+    fn settle_a_restart(&mut self, usage: Option<&Value>) {
+        let Some(since) = self.may_have_forgotten.take() else {
+            return;
+        };
+        let refused = self.event.status == Some(400);
+        // The first round's own figures: a later one writes what was fetched.
+        let not_read = self.round_usage.first().or(usage).map(|usage| {
+            let of = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            of("input_tokens").saturating_add(of("cache_creation_input_tokens"))
+        });
+        if let Some(seen) = self.event.prefix.as_mut()
+            && (refused || not_read.is_some())
+            && crate::thinkingprefix::forgot(seen, not_read, since)
+        {
+            let cause = crate::thinkingprefix::Cause::Restart.as_str();
+            seen.thinking_prefix = Some(cause.to_string());
+            self.guards.thinking_prefix(cause);
+        }
     }
 
     pub(super) fn finish(
@@ -187,27 +318,22 @@ impl Recorder {
             && let (Some(anchor), Some(exchange)) = (self.replay_anchor, self.exchange.take())
         {
             self.replay.record(anchor, exchange);
+        } else if rounds > 0
+            && let Some(prefix) = self.prefix
+        {
+            self.drift.hid_rounds(prefix, self.ticket);
         }
         self.event.error = error;
-        if let Some(usage) = usage {
-            self.event.prompt_tokens = billed(usage, &["prompt_tokens", "input_tokens"]);
-            self.event.completion_tokens = billed(usage, &["completion_tokens", "output_tokens"]);
-            self.event.cache_read_tokens =
-                billed(usage, &["cache_read_input_tokens"]).or_else(|| {
-                    usage
-                        .pointer("/prompt_tokens_details/cached_tokens")
-                        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-                        .and_then(Value::as_u64)
-                        .map(|tokens| tokens as u32)
-                });
-            self.event.cache_write_tokens = billed(usage, &["cache_creation_input_tokens"]);
-            // The TTL split, which prices the write: 1.25x input for five-minute
-            // entries, 2x for one-hour ones.
-            self.event.cache_write_1h_tokens = usage
-                .pointer("/cache_creation/ephemeral_1h_input_tokens")
-                .and_then(Value::as_u64)
-                .map(|tokens| tokens as u32);
+        if let Some(seen) = self.event.prefix.as_mut() {
+            self.answer.file(seen);
+            if let Some(behind) = &self.behind {
+                behind.file(seen);
+            }
         }
+        if let Some(usage) = usage {
+            self.read_usage(usage);
+        }
+        self.settle_a_restart(usage);
         // The provider has answered with usage: the tracker is about to hold
         // what it says of the prefix as it now stands, so a recompaction this
         // conversation was waiting on is settled — by this request if it was
@@ -274,6 +400,12 @@ impl Recorder {
             // wrote nothing" would have the next turn recompacted again.
             let cache_read = self.event.cache_read_tokens.filter(|_| !predates);
             self.prefixes.record(prefix, cache_read, prompt, rounds);
+            if let Some(prompt) = prompt {
+                self.prefixes.record_prompt(prefix, prompt, rounds);
+            }
+            if self.compressed {
+                self.prefixes.record_compressed(prefix);
+            }
             // The request that opened the conversation: what the provider
             // holds of it now is what another conversation opening with the
             // same bytes can keep alive, and so no evidence about this one.
@@ -298,7 +430,25 @@ impl Recorder {
             }
         }
         self.arm_keep_warm(started);
+        self.file_rounds(rounds);
         self.core.stats().send(Event::ProxyRequest(self.event));
+    }
+}
+
+/// One round's usage in the columns `proxy_requests` uses for the sum.
+fn round_usage(round: u32, usage: &Value) -> kompressor_stats::RoundUsage {
+    kompressor_stats::RoundUsage {
+        round,
+        input_tokens: billed(usage, &["prompt_tokens", "input_tokens"]),
+        cache_read_tokens: billed(usage, &["cache_read_input_tokens"]).or_else(|| {
+            usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+                .and_then(Value::as_u64)
+                .map(|tokens| tokens as u32)
+        }),
+        cache_write_tokens: billed(usage, &["cache_creation_input_tokens"]),
+        output_tokens: billed(usage, &["completion_tokens", "output_tokens"]),
     }
 }
 

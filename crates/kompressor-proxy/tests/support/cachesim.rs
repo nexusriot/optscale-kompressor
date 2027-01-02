@@ -10,12 +10,21 @@
 //! * The prompt is laid out in cache order — tools, then system, then messages
 //!   — one block per tool, system block and content block, and each prefix is
 //!   hashed. `cache_control` is left out of the hash, as it is not content.
-//! * A block carrying `cache_control` is a breakpoint. The lookup walks back up
-//!   to [`LOOKBACK`] blocks from each breakpoint for an entry an earlier request
-//!   wrote, and the longest live one is the cache read.
+//! * A block carrying `cache_control`, at any depth, is a breakpoint. One on the
+//!   body itself is automatic caching: it marks the last block that can hold
+//!   one. The lookup walks back over [`LOOKBACK`] positions from each breakpoint,
+//!   itself the first, for an entry an earlier request wrote; a run of parallel
+//!   `tool_use` or `tool_result` blocks is one position. The longest entry found
+//!   is the cache read.
 //! * Everything from there to the last breakpoint is written, each span at the
-//!   lifetime of the breakpoint that closes it, and a hit renews its entry.
-//! * Prefixes shorter than [`MIN_CACHEABLE`] tokens are neither read nor written.
+//!   lifetime of the breakpoint that closes it.
+//! * An entry can be read once the response that wrote it has started
+//!   ([`CacheSim::with_first_byte`]), so requests sent together each write it.
+//! * A read restarts the lifetime an entry was written with, whatever the
+//!   request asks for, both for the entry it found and for every live one
+//!   inside it, marked by this request or not. `scripts/bench/probe-renewal.py`
+//!   showed both on Opus 5.5 (2026-12-30).
+//! * Prefixes shorter than the model's minimum are neither read nor written.
 //! * Claude Code's billing header, a system block reading
 //!   `x-anthropic-billing-header: cc_version=…`, is left out entirely. Its
 //!   suffix changes from session to session, 81 values over the 917 requests
@@ -24,8 +33,20 @@
 //!   entry another trial wrote. The provider does not key the cache on it.
 //!   Counted as content, it kept conversations from sharing that prefix and
 //!   tripled the simulated cache writes.
+//! * A tool sent with `defer_loading: true` is not part of the tools section.
+//!   Its definition is rendered where the conversation refers to it, in the
+//!   block that carries the `tool_reference`, so loading one mid-conversation
+//!   leaves everything before it cached. In 46 captured Harbor runs Claude Code
+//!   loaded a deferred tool 99 times and no turn read back less for it; counted
+//!   as a change to `tools`, each one was billed as a full rewrite. A toolset
+//!   that defers through its `configs` is not modelled.
 //!
-//! Tokens are bytes of canonical JSON over four. That is not Anthropic's
+//! `scripts/bench/promptcache.py` is this model in Python. Both are held to
+//! `fixtures/cachesim-vectors.json`, one case per rule, and
+//! `scripts/bench/cachesim-calibrate.py` holds the model to what the provider
+//! billed for a captured run.
+//!
+//! Tokens are bytes of canonical JSON over a fitted rate. That is not Anthropic's
 //! tokenizer, so the dollar figures are estimates; both arms of a comparison are
 //! measured with the same ruler, which is what the comparison needs. The model
 //! never answers anything but "ok", so output, retrieval rounds and extra agent
@@ -34,15 +55,24 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 use wiremock::{Request, Respond, ResponseTemplate};
 
-/// How far back from a breakpoint the provider looks for an earlier entry.
+/// How many positions a lookup covers, the breakpoint's own being the first.
 pub(crate) const LOOKBACK: usize = 20;
-/// The shortest prefix the provider caches, in tokens.
-pub(crate) const MIN_CACHEABLE: u64 = 1024;
+/// The most breakpoints a request may carry.
+const MAX_BREAKPOINTS: usize = 4;
+/// Bytes per thousand tokens of tools and system: what the provider read where
+/// only they were cached, 2.80 bytes a token on three models of the saved runs.
+const OPENING_BYTES_PER_KTOKEN: u64 = 2_800;
+/// The same for messages, fitted so that whole prompts come to what the saved
+/// runs were billed, within 5% on each model.
+const MESSAGE_BYTES_PER_KTOKEN: u64 = 2_900;
+/// What a client or a model wrote as data: a `cache_control` or a
+/// `tool_reference` in there is not the API's.
+const OPAQUE: [&str; 2] = ["input", "input_schema"];
 /// Output tokens every answer reports. The same in every arm.
 pub(crate) const OUTPUT_TOKENS: u64 = 1;
 
@@ -61,12 +91,47 @@ pub(crate) struct Usage {
     /// the same conversation should be able to read, if nothing it repeats has
     /// changed and the entry has not expired.
     pub frontier: u64,
+    /// Leading blocks served from cache.
+    pub read_blocks: usize,
+    /// Leading blocks the last entry written ends at, or zero when nothing was
+    /// written. With `read_blocks`, what the shared vectors compare: neither
+    /// depends on how tokens are estimated.
+    pub written_to_block: usize,
 }
 
 impl Usage {
     pub(crate) fn prompt(&self) -> u64 {
         self.fresh + self.read + self.write_5m + self.write_1h
     }
+}
+
+/// `fixtures/anthropic-prices.json`, the table the scripts price from too.
+fn price_table() -> &'static Value {
+    static TABLE: OnceLock<Value> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../fixtures/anthropic-prices.json"))
+            .expect("the price table is JSON")
+    })
+}
+
+/// The table's row for `model`: the longest id that starts it, with
+/// `anthropic/<id>` read as `<id>`.
+fn price_row(model: &str) -> Option<&'static Value> {
+    let model = model.strip_prefix("anthropic/").unwrap_or(model);
+    let models = price_table()["models"].as_object()?;
+    models
+        .iter()
+        .filter(|(id, _)| model.starts_with(id.as_str()))
+        .max_by_key(|(id, _)| id.len())
+        .map(|(_, row)| row)
+}
+
+/// The shortest prefix the provider caches for `model`, in tokens.
+fn min_cacheable(model: &str) -> u64 {
+    price_row(model)
+        .and_then(|row| row["min_cacheable"].as_u64())
+        .or_else(|| price_table()["unknown_min_cacheable"].as_u64())
+        .expect("the table names a minimum")
 }
 
 /// Published per-million-token prices, in dollars.
@@ -79,33 +144,27 @@ pub(crate) struct Prices {
 }
 
 impl Prices {
-    /// Anthropic's list prices for `model`, checked 2026-11-02. An unknown
-    /// model is priced as Opus 5 / 4.8, the most expensive of the three rows,
-    /// which keeps a saving from looking larger than it is.
+    /// Anthropic's list prices for `model`. An unknown model is priced as the
+    /// most expensive row, which keeps a saving from looking larger than it
+    /// is. A row's price for long prompts is not modelled.
     pub(crate) fn for_model(model: &str) -> Prices {
-        let model = model.strip_prefix("anthropic/").unwrap_or(model);
-        if model.starts_with("claude-opus-5-5") {
+        let number = |value: &Value| value.as_f64().expect("a price");
+        let table = price_table();
+        let of = |row: &Value| {
+            let input = number(&row["input"]);
             Prices {
-                fresh: 4.0,
-                read: 0.20,
-                write_5m: 5.0,
-                write_1h: 8.0,
+                fresh: input,
+                read: input * number(&row["read"]),
+                write_5m: input * number(&table["write_5m"]),
+                write_1h: input * number(&table["write_1h"]),
             }
-        } else if model.starts_with("claude-sonnet-5-5") {
-            Prices {
-                fresh: 2.0,
-                read: 0.10,
-                write_5m: 2.5,
-                write_1h: 4.0,
-            }
-        } else {
-            Prices {
-                fresh: 5.0,
-                read: 0.50,
-                write_5m: 6.25,
-                write_1h: 10.0,
-            }
-        }
+        };
+        price_row(model).map(of).unwrap_or_else(|| {
+            let rows = table["models"].as_object().expect("models").values();
+            rows.map(of)
+                .max_by(|a, b| (a.fresh, a.read).partial_cmp(&(b.fresh, b.read)).unwrap())
+                .expect("the table has rows")
+        })
     }
 
     /// Input-side dollars for `usage`.
@@ -156,11 +215,26 @@ impl Ledger {
     }
 }
 
+/// A cached prefix, on the simulated clock.
+#[derive(Clone, Copy)]
+struct Entry {
+    expires: u64,
+    /// The lifetime it was written with, which a read restarts.
+    ttl: u64,
+    /// When the response that wrote it started.
+    available_at: u64,
+}
+
 #[derive(Default)]
 struct State {
-    /// Prefix hash → when the entry expires, on the simulated clock.
-    entries: HashMap<u64, u64>,
+    /// Entries by prefix hash.
+    entries: HashMap<u64, Entry>,
     now_ms: u64,
+    /// How long after a request its response starts. See
+    /// [`CacheSim::with_first_byte`].
+    first_byte_ms: u64,
+    /// Refuse what the API refuses. See [`CacheSim::strict`].
+    strict: bool,
     /// Every request answered, in order, with its model.
     log: Vec<(String, Usage)>,
 }
@@ -174,6 +248,21 @@ pub(crate) struct CacheSim {
 impl CacheSim {
     pub(crate) fn new() -> CacheSim {
         CacheSim::default()
+    }
+
+    /// Start every response `ms` after its request, on the simulated clock and
+    /// on the wire: until then what the request writes cannot be read. Zero,
+    /// the default, makes an entry readable as soon as it is written.
+    pub(crate) fn with_first_byte(self, ms: u64) -> CacheSim {
+        self.state.lock().unwrap().first_byte_ms = ms;
+        self
+    }
+
+    /// Answer breakpoints the API refuses — more than four, or a one-hour one
+    /// after a five-minute one — with its 400 instead of billing them.
+    pub(crate) fn strict(self) -> CacheSim {
+        self.state.lock().unwrap().strict = true;
+        self
     }
 
     /// Move the simulated clock forward.
@@ -201,66 +290,57 @@ impl CacheSim {
     }
 
     /// Bill one Messages request against the cache and remember what it wrote.
+    /// A body [`CacheSim::strict`] refuses is billed nothing and not logged.
     pub(crate) fn bill(&self, body: &Value) -> Usage {
+        self.try_bill(body).unwrap_or_default()
+    }
+
+    /// [`CacheSim::bill`], or why the API would have answered 400.
+    pub(crate) fn try_bill(&self, body: &Value) -> Result<Usage, String> {
         let blocks = blocks(body);
-        let model = body["model"].as_str().unwrap_or_default().to_string();
-
-        // Running hash and token count at the end of each block. The model is
-        // the seed: caches are per model.
-        let mut hasher = DefaultHasher::new();
-        model.hash(&mut hasher);
-        let mut seed = hasher.finish();
-        let mut hashes = Vec::with_capacity(blocks.len());
-        let mut cumulative = Vec::with_capacity(blocks.len());
-        let mut total = 0u64;
-        for block in &blocks {
-            let mut hasher = DefaultHasher::new();
-            seed.hash(&mut hasher);
-            block.text.hash(&mut hasher);
-            seed = hasher.finish();
-            hashes.push(seed);
-            total += tokens(&block.text);
-            cumulative.push(total);
-        }
-        let breakpoints: Vec<(usize, u64)> = blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, block)| block.ttl_ms.map(|ttl| (i, ttl)))
-            .collect();
-
         let mut state = self.state.lock().unwrap();
-        let now = state.now_ms;
-        state.entries.retain(|_, expires| *expires > now);
+        if state.strict
+            && let Some(refusal) = refusal(body, &blocks)
+        {
+            return Err(refusal);
+        }
+        let model = body["model"].as_str().unwrap_or_default().to_string();
+        let breakpoints = breakpoints(body, &blocks);
+        let (hashes, cumulative) = prefixes(&model, &blocks);
+        let total = cumulative.last().copied().unwrap_or(0);
 
+        let now = state.now_ms;
+        state.entries.retain(|_, entry| entry.expires > now);
+        let readable = |state: &State, i: usize| {
+            let entry = state.entries.get(&hashes[i]);
+            entry.is_some_and(|entry| entry.available_at <= now)
+        };
         // The longest live entry reachable from any breakpoint.
-        let mut hit: Option<usize> = None;
-        for &(at, _) in &breakpoints {
-            let lowest = at.saturating_sub(LOOKBACK - 1);
-            if let Some(found) = (lowest..=at)
-                .rev()
-                .find(|&i| state.entries.contains_key(&hashes[i]))
-            {
-                hit = hit.max(Some(found));
+        let hit = breakpoints
+            .iter()
+            .filter_map(|&(at, _)| reach(&blocks, at).find(|&i| readable(&state, i)))
+            .max();
+        if let Some(hit) = hit {
+            for hash in &hashes[..=hit] {
+                if let Some(entry) = state.entries.get_mut(hash)
+                    && entry.available_at <= now
+                {
+                    entry.expires = now + entry.ttl;
+                }
             }
         }
-        let read = hit.map_or(0, |i| cumulative[i]);
-        if let Some(i) = hit {
-            // A hit renews the entry it read, at the lifetime it was written with.
-            let lifetime = breakpoints
-                .iter()
-                .find(|&&(at, _)| at >= i)
-                .map_or(FIVE_MINUTES_MS, |&(_, ttl)| ttl);
-            state.entries.insert(hashes[i], now + lifetime);
-        }
 
+        let read = hit.map_or(0, |i| cumulative[i]);
         let mut usage = Usage {
             read,
+            read_blocks: hit.map_or(0, |i| i + 1),
             ..Usage::default()
         };
+        let minimum = min_cacheable(&model);
         let mut written_to = read;
         for &(at, ttl) in &breakpoints {
             let end = cumulative[at];
-            if end <= written_to || end < MIN_CACHEABLE {
+            if hit.is_some_and(|hit| at <= hit) || end < minimum {
                 continue;
             }
             let span = end - written_to;
@@ -269,41 +349,68 @@ impl CacheSim {
             } else {
                 usage.write_5m += span;
             }
-            state.entries.insert(hashes[at], now + ttl);
+            // Written twice while neither could be read: the first to start
+            // serves.
+            let starts = now + state.first_byte_ms;
+            let available_at = state
+                .entries
+                .get(&hashes[at])
+                .map_or(starts, |entry| entry.available_at.min(starts));
+            state.entries.insert(
+                hashes[at],
+                Entry {
+                    expires: now + ttl,
+                    ttl,
+                    available_at,
+                },
+            );
             written_to = end;
+            usage.written_to_block = at + 1;
         }
-        usage.fresh = total - usage.read - usage.write_5m - usage.write_1h;
+        usage.fresh = total - written_to;
         usage.frontier = breakpoints
             .last()
             .map_or(0, |&(at, _)| cumulative[at])
             .max(read);
         state.log.push((model, usage));
-        usage
+        Ok(usage)
     }
 }
 
 impl Respond for CacheSim {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-        let usage = self.bill(&body);
-        ResponseTemplate::new(200).set_body_json(json!({
-            "id": "msg_sim",
-            "type": "message",
-            "role": "assistant",
-            "model": body["model"],
-            "content": [{"type": "text", "text": "ok"}],
-            "stop_reason": "end_turn",
-            "usage": {
-                "input_tokens": usage.fresh,
-                "cache_read_input_tokens": usage.read,
-                "cache_creation_input_tokens": usage.write_5m + usage.write_1h,
-                "cache_creation": {
-                    "ephemeral_5m_input_tokens": usage.write_5m,
-                    "ephemeral_1h_input_tokens": usage.write_1h
-                },
-                "output_tokens": OUTPUT_TOKENS
+        let first_byte_ms = self.state.lock().unwrap().first_byte_ms;
+        let usage = match self.try_bill(&body) {
+            Ok(usage) => usage,
+            Err(refusal) => {
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": refusal}
+                }));
             }
-        }))
+        };
+        let delay = std::time::Duration::from_millis(first_byte_ms);
+        ResponseTemplate::new(200)
+            .set_delay(delay)
+            .set_body_json(json!({
+                "id": "msg_sim",
+                "type": "message",
+                "role": "assistant",
+                "model": body["model"],
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": usage.fresh,
+                    "cache_read_input_tokens": usage.read,
+                    "cache_creation_input_tokens": usage.write_5m + usage.write_1h,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": usage.write_5m,
+                        "ephemeral_1h_input_tokens": usage.write_1h
+                    },
+                    "output_tokens": OUTPUT_TOKENS
+                }
+            }))
     }
 }
 
@@ -311,29 +418,160 @@ impl Respond for CacheSim {
 struct Block {
     /// Canonical JSON, `cache_control` removed, with its role for messages.
     text: String,
-    /// The lifetime its `cache_control` asks for, when it is a breakpoint.
-    ttl_ms: Option<u64>,
+    /// The block's own `type`.
+    kind: String,
+    /// Which message it is in; `None` for tools and system.
+    message: Option<usize>,
+    /// The lifetime each `cache_control` in it asks for.
+    marks: Vec<u64>,
 }
 
-fn tokens(text: &str) -> u64 {
-    (text.len() as u64).div_ceil(4)
-}
-
-fn block(role: &str, value: &Value) -> Block {
-    let mut value = value.clone();
-    let ttl_ms = value.as_object_mut().and_then(|object| {
-        object.remove("cache_control").map(|control| {
-            if control["ttl"] == "1h" {
-                ONE_HOUR_MS
-            } else {
-                FIVE_MINUTES_MS
-            }
-        })
-    });
-    Block {
-        text: format!("{role}:{value}"),
-        ttl_ms,
+impl Block {
+    fn new(role: &str, value: &Value, message: Option<usize>) -> Block {
+        let mut marks = Vec::new();
+        let value = unmarked(value, &mut marks);
+        Block {
+            text: format!("{role}:{value}"),
+            kind: value["type"].as_str().unwrap_or_default().to_string(),
+            message,
+            marks,
+        }
     }
+
+    fn tokens(&self) -> u64 {
+        let rate = match self.message {
+            None => OPENING_BYTES_PER_KTOKEN,
+            Some(_) => MESSAGE_BYTES_PER_KTOKEN,
+        };
+        (self.text.len() as u64 * 1000).div_ceil(rate)
+    }
+
+    /// Whether a `cache_control` may sit on it. Thinking is cached with what
+    /// follows it and cannot be marked.
+    fn can_be_marked(&self) -> bool {
+        !matches!(self.kind.as_str(), "thinking" | "redacted_thinking")
+    }
+}
+
+/// `value` without its `cache_control`s, whose lifetimes go to `marks`, the
+/// innermost first.
+fn unmarked(value: &Value, marks: &mut Vec<u64>) -> Value {
+    match value {
+        Value::Object(object) => {
+            let kept = object
+                .iter()
+                .filter(|(key, _)| *key != "cache_control")
+                .map(|(key, item)| {
+                    let item = if OPAQUE.contains(&key.as_str()) {
+                        item.clone()
+                    } else {
+                        unmarked(item, marks)
+                    };
+                    (key.clone(), item)
+                })
+                .collect();
+            if let Some(control) = object.get("cache_control").filter(|c| c.is_object()) {
+                marks.push(lifetime(control));
+            }
+            Value::Object(kept)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| unmarked(item, marks)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn lifetime(control: &Value) -> u64 {
+    if control["ttl"] == "1h" {
+        ONE_HOUR_MS
+    } else {
+        FIVE_MINUTES_MS
+    }
+}
+
+/// Where automatic caching, a `cache_control` on the body, puts its marker:
+/// the last block that can hold one, and the lifetime asked for.
+fn automatic(body: &Value, blocks: &[Block]) -> Option<(usize, u64)> {
+    let control = body.get("cache_control").filter(|c| c.is_object())?;
+    let at = blocks.iter().rposition(Block::can_be_marked)?;
+    Some((at, lifetime(control)))
+}
+
+/// Every breakpoint in prompt order: its block and its lifetime.
+fn breakpoints(body: &Value, blocks: &[Block]) -> Vec<(usize, u64)> {
+    let marked = blocks.iter().enumerate();
+    let mut out: Vec<(usize, u64)> = marked
+        .filter_map(|(i, block)| Some((i, *block.marks.iter().max()?)))
+        .collect();
+    if let Some((at, ttl)) = automatic(body, blocks)
+        && blocks[at].marks.is_empty()
+    {
+        out.push((at, ttl));
+        out.sort_unstable();
+    }
+    out
+}
+
+/// Why the API would answer this body's breakpoints with a 400, if it would.
+fn refusal(body: &Value, blocks: &[Block]) -> Option<String> {
+    let mut asked: Vec<u64> = blocks.iter().flat_map(|b| b.marks.clone()).collect();
+    if let Some((at, ttl)) = automatic(body, blocks) {
+        match blocks[at].marks.last() {
+            Some(own) if *own != ttl => {
+                return Some(
+                    "automatic caching at another lifetime than the last block's own".to_string(),
+                );
+            }
+            Some(_) => {}
+            None => asked.push(ttl),
+        }
+    }
+    if asked.len() > MAX_BREAKPOINTS {
+        return Some(format!(
+            "{} blocks with cache_control, of at most {MAX_BREAKPOINTS}",
+            asked.len()
+        ));
+    }
+    asked
+        .windows(2)
+        .any(|pair| pair[0] < pair[1])
+        .then(|| "a ttl='1h' cache_control after a ttl='5m' one".to_string())
+}
+
+/// The running hash and token count at the end of each block. The model is the
+/// seed: caches are per model.
+fn prefixes(model: &str, blocks: &[Block]) -> (Vec<u64>, Vec<u64>) {
+    let mut hasher = DefaultHasher::new();
+    model.hash(&mut hasher);
+    let mut seed = hasher.finish();
+    let mut total = 0;
+    blocks
+        .iter()
+        .map(|block| {
+            let mut hasher = DefaultHasher::new();
+            seed.hash(&mut hasher);
+            block.text.hash(&mut hasher);
+            seed = hasher.finish();
+            total += block.tokens();
+            (seed, total)
+        })
+        .unzip()
+}
+
+/// The blocks a lookup from the breakpoint at `at` checks, nearest first.
+fn reach(blocks: &[Block], at: usize) -> impl Iterator<Item = usize> {
+    let mut position = 1;
+    (0..=at).rev().take_while(move |&i| {
+        if i < at {
+            let (here, after) = (&blocks[i], &blocks[i + 1]);
+            let together = matches!(here.kind.as_str(), "tool_use" | "tool_result")
+                && here.kind == after.kind
+                && here.message == after.message;
+            position += usize::from(!together);
+        }
+        position <= LOOKBACK
+    })
 }
 
 /// Claude Code's per-session billing header, which the provider does not
@@ -344,26 +582,73 @@ fn is_billing_header(part: &Value) -> bool {
         .is_some_and(|text| text.starts_with("x-anthropic-billing-header:"))
 }
 
+fn is_deferred(tool: &Value) -> bool {
+    tool["defer_loading"] == true
+}
+
+/// The tools rendered ahead of the system prompt: all but the deferred ones.
+pub(crate) fn resident_tools(body: &Value) -> Vec<&Value> {
+    let tools = body["tools"].as_array().into_iter().flatten();
+    tools.filter(|tool| !is_deferred(tool)).collect()
+}
+
+/// The deferred definitions the provider renders inside `part`, one for each
+/// `tool_reference` in it, however deep: a client's own search answers with
+/// them in a `tool_result`, the server's in a `tool_search_tool_result`.
+pub(crate) fn referenced_tools<'a>(body: &'a Value, part: &Value) -> Vec<&'a Value> {
+    match part {
+        Value::Object(object) if part["type"] == "tool_reference" => body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tool| is_deferred(tool) && Some(&tool["name"]) == object.get("tool_name"))
+            .collect(),
+        // What the model wrote as a call's arguments is not a reference.
+        Value::Object(object) => object
+            .iter()
+            .filter(|(key, _)| !OPAQUE.contains(&key.as_str()))
+            .flat_map(|(_, item)| referenced_tools(body, item))
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .flat_map(|item| referenced_tools(body, item))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn blocks(body: &Value) -> Vec<Block> {
     let mut out = Vec::new();
-    for tool in body["tools"].as_array().into_iter().flatten() {
-        out.push(block("tool", tool));
+    for tool in resident_tools(body) {
+        out.push(Block::new("tool", tool, None));
     }
+    let text = |text: &str| json!({"type": "text", "text": text});
     match &body["system"] {
-        Value::String(text) => out.push(block("system", &json!({"type": "text", "text": text}))),
+        Value::String(system) => out.push(Block::new("system", &text(system), None)),
         Value::Array(parts) => out.extend(
             parts
                 .iter()
                 .filter(|part| !is_billing_header(part))
-                .map(|part| block("system", part)),
+                .map(|part| Block::new("system", part, None)),
         ),
         _ => {}
     }
-    for message in body["messages"].as_array().into_iter().flatten() {
+    for (index, message) in body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         let role = message["role"].as_str().unwrap_or_default();
         match &message["content"] {
-            Value::String(text) => out.push(block(role, &json!({"type": "text", "text": text}))),
-            Value::Array(parts) => out.extend(parts.iter().map(|part| block(role, part))),
+            Value::String(content) => out.push(Block::new(role, &text(content), Some(index))),
+            Value::Array(parts) => out.extend(parts.iter().map(|part| {
+                let mut rendered = Block::new(role, part, Some(index));
+                for tool in referenced_tools(body, part) {
+                    rendered.text.push_str(&Block::new("tool", tool, None).text);
+                }
+                rendered
+            })),
             _ => {}
         }
     }

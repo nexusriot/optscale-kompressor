@@ -46,6 +46,19 @@ impl Fixture {
         }
     }
 
+    fn redis(now: u64, _max_bytes: Option<u64>) -> Fixture {
+        let clock = ManualClock::at(now);
+        let fake = redis::fake::FakeRedis::start(None);
+        let mut options = RedisOptions::new(&fake.url).expect("a fake url");
+        options.clock = clock.clock();
+        let store = RedisRefStore::open(options).expect("the fake answers");
+        Fixture {
+            store: Box::new(store),
+            clock,
+            _dir: None,
+        }
+    }
+
     fn store(&self) -> &dyn RefStore {
         self.store.as_ref()
     }
@@ -68,9 +81,45 @@ macro_rules! against_every_backend {
             fn sqlite() {
                 super::$body(super::Fixture::sqlite as super::Make);
             }
+
+            #[test]
+            fn redis() {
+                super::$body(super::Fixture::redis as super::Make);
+            }
         }
     )+};
 }
+
+/// The guarantees only the local backends make: a byte cap of their own,
+/// and browsing. Redis leaves the cap to `maxmemory` and is not browsed.
+macro_rules! against_local_backends {
+    ($($body:ident),+ $(,)?) => {$(
+        mod $body {
+            #[test]
+            fn memory() {
+                super::$body(super::Fixture::memory as super::Make);
+            }
+
+            #[test]
+            fn sqlite() {
+                super::$body(super::Fixture::sqlite as super::Make);
+            }
+        }
+    )+};
+}
+
+against_local_backends!(
+    the_byte_cap_evicts_the_least_recently_accessed_first,
+    browsing_lists_only_the_callers_tenant_newest_first,
+    browsing_hides_expired_rows_unless_asked_and_never_touches,
+    browsing_filters_by_search_kind_request_and_handle,
+    browsing_pages_and_orders_deterministically,
+    a_browse_preview_is_cut_on_a_character_boundary,
+    a_search_preview_is_a_window_around_the_first_match,
+    inspecting_an_expired_row_neither_deletes_nor_touches_it,
+    removing_deletes_only_the_named_tenants_rows,
+    a_census_lists_the_tenants_bookkeeping_newest_first_without_touching,
+);
 
 against_every_backend!(
     a_stored_fragment_round_trips_by_its_handle,
@@ -90,18 +139,11 @@ against_every_backend!(
     touch_many_extends_several_at_once_and_reports_how_many_it_found,
     touching_does_not_resurrect_an_expired_entry,
     purge_expired_removes_exactly_the_dead_rows_and_returns_the_count,
-    the_byte_cap_evicts_the_least_recently_accessed_first,
     stats_reports_live_rows_and_bytes,
     an_empty_batch_is_accepted_and_changes_nothing,
-    browsing_lists_only_the_callers_tenant_newest_first,
-    browsing_hides_expired_rows_unless_asked_and_never_touches,
-    browsing_filters_by_search_kind_request_and_handle,
-    browsing_pages_and_orders_deterministically,
-    a_browse_preview_is_cut_on_a_character_boundary,
-    a_search_preview_is_a_window_around_the_first_match,
-    inspecting_an_expired_row_neither_deletes_nor_touches_it,
-    removing_deletes_only_the_named_tenants_rows,
-    a_census_lists_the_tenants_bookkeeping_newest_first_without_touching,
+    groups_of_several_kinds_are_stored_together_in_order,
+    holding_extends_the_live_and_names_the_first_that_is_gone,
+    peeking_at_several_reads_the_live_ones_in_order_without_touching,
 );
 
 fn meta() -> PutMeta {
@@ -400,6 +442,103 @@ fn touch_many_extends_several_at_once_and_reports_how_many_it_found(make: Make) 
     f.clock.advance(90);
     assert!(f.store().get(&a(), &first, false).unwrap().is_hit());
     assert!(f.store().get(&a(), &second, false).unwrap().is_hit());
+}
+
+fn groups_of_several_kinds_are_stored_together_in_order(make: Make) {
+    let f = make(1_000, None);
+    let old = put(f.store(), &a(), "stored before", &meta());
+    f.clock.advance(5);
+    let log: Vec<_> = ["stored before", "a log"]
+        .map(|text| (ref_for(text), text.to_owned()))
+        .into();
+    let code = [(ref_for("code"), "code".to_owned())];
+    let other = PutMeta::new(Kind::SourceCode);
+    let groups = [
+        (&meta(), log.iter().collect()),
+        (&other, code.iter().collect()),
+    ];
+    assert_eq!(
+        f.store().put_groups(&a(), &groups).unwrap(),
+        Some(vec![1_000, 1_005, 1_005])
+    );
+    for (id, kind) in [
+        (old, Kind::Log),
+        (log[1].0, Kind::Log),
+        (code[0].0, Kind::SourceCode),
+    ] {
+        match f.store().get(&a(), &id, false).unwrap() {
+            Lookup::Hit(record) => assert_eq!(record.kind, kind.as_str()),
+            other => panic!("expected a hit, got {other:?}"),
+        }
+    }
+    // The same fragment as another kind is a change, and is written.
+    let moved = [(&other, log.iter().collect())];
+    f.store().put_groups(&a(), &moved).unwrap();
+    match f.store().get(&a(), &old, false).unwrap() {
+        Lookup::Hit(record) => assert_eq!(record.kind, Kind::SourceCode.as_str()),
+        other => panic!("expected a hit, got {other:?}"),
+    }
+}
+
+fn holding_extends_the_live_and_names_the_first_that_is_gone(make: Make) {
+    let f = make(1_000, None);
+    let policy = meta_with(100, 10_000);
+    let size = |text: &str| (ref_for(text), text.len() as u64);
+    put(f.store(), &a(), "one", &policy);
+    put(f.store(), &a(), "three", &policy);
+    f.clock.advance(90);
+    let asked = [size("one"), size("two"), size("three")];
+    assert_eq!(
+        f.store().hold_many(&a(), &asked).unwrap(),
+        Some(ref_for("two"))
+    );
+    // What is there was kept, on both sides of the one that is not.
+    f.clock.advance(90);
+    let there = [size("one"), size("three")];
+    assert_eq!(f.store().hold_many(&a(), &there).unwrap(), None);
+    assert_eq!(f.store().hold_many(&a(), &[]).unwrap(), None);
+    assert_eq!(
+        f.store().hold_many(&b(), &there).unwrap(),
+        Some(ref_for("one")),
+        "another tenant's fragments are not held"
+    );
+    let short = [(ref_for("one"), 2)];
+    assert_eq!(
+        f.store().first_unretained(&a(), &short).unwrap(),
+        Some(ref_for("one"))
+    );
+    f.clock.advance(101);
+    assert_eq!(
+        f.store().hold_many(&a(), &there).unwrap(),
+        Some(ref_for("one")),
+        "an expired entry is not resurrected"
+    );
+}
+
+fn peeking_at_several_reads_the_live_ones_in_order_without_touching(make: Make) {
+    let f = make(1_000, None);
+    let short = put(f.store(), &a(), "short", &meta_with(50, 10_000));
+    let long = put(f.store(), &a(), "long \u{e9}", &meta_with(100, 10_000));
+    let never = ref_for("never stored");
+    f.clock.advance(50);
+    let asked = [long, never, short, long];
+    let text = |t: &str| Some(t.to_owned());
+    assert_eq!(
+        f.store().peek_many(&a(), &asked).unwrap(),
+        [
+            text("long \u{e9}"),
+            None,
+            text("short"),
+            text("long \u{e9}")
+        ]
+    );
+    assert_eq!(f.store().peek_many(&b(), &asked).unwrap(), vec![None; 4]);
+    f.clock.advance(51);
+    assert_eq!(
+        f.store().peek_many(&a(), &asked).unwrap(),
+        vec![None; 4],
+        "neither was kept alive by being looked at"
+    );
 }
 
 fn touching_does_not_resurrect_an_expired_entry(make: Make) {

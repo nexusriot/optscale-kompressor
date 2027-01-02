@@ -978,17 +978,52 @@ function runningFacts(running) {
     + " (opened in " + took(one.took_ms) + ")");
   const memory = running.memory;
   const held = !memory ? "nothing: the proxy is not running in this process" : [
-    plural(memory.conversations, "conversation", "conversations") + " remembered, "
+    plural(memory.conversations, "conversation", "conversations") + " remembered"
+      + (memory.conversations ? " in about " + size(memory.conversation_bytes) : "") + ", "
       + count(memory.frozen) + " with a frozen prefix, " + count(memory.one_hour) + " on one-hour cache entries",
     plural(memory.keep_warm, "keep-warm timer", "keep-warm timers") + " running, "
       + (memory.zero_refusals ? plural(memory.zero_refusals, "ping", "pings") + " refused for asking no tokens, " : "")
       + plural(memory.recompacted, "conversation", "conversations") + " recompacted after a lapse",
+    memory.counted_waits
+      ? "keep-warm stop learned from " + plural(memory.counted_waits, "wait", "waits") + " over "
+        + (memory.counted_for_s < 172800 ? plural(Math.round(memory.counted_for_s / 3600), "hour", "hours")
+          : plural(Math.round(memory.counted_for_s / 86400), "day", "days"))
+      : "keep-warm stop: no waits counted yet",
     memory.prediction === "unused" ? "lapse prediction: not in use"
       : memory.prediction === "on"
         ? "lapse prediction: on, " + plural(memory.wrong_predictions, "wrong prediction", "wrong predictions") + " since start"
         : tagged("lapse prediction: switched off until restart, after "
             + plural(memory.wrong_predictions, "wrong prediction", "wrong predictions"), "warn"),
-    tagged("a restart forgets all of this", "muted"),
+    // Since start, like the wrong predictions: a guard trip is a rewrite that
+    // broke something the provider checks, so any at all is worth a look.
+    memory.guard_trips
+      ? tagged("stability guards: " + plural(memory.guard_trips, "trip", "trips") + " since start, "
+          + count(memory.guard_enforced) + " sent the client's original", "warn")
+      : "stability guards: no trips since start",
+    memory.thinking_prefix_trips
+      ? tagged("thinking blocks sent behind changed history: " + plural(memory.thinking_prefix_trips, "request", "requests")
+          + " since start, " + count(memory.thinking_prefix_withheld) + " prevented", "warn")
+      : "thinking blocks: history behind them unchanged since start"
+        + (memory.thinking_prefix_withheld ? ", " + count(memory.thinking_prefix_withheld) + " rewrites withheld for it" : ""),
+    memory.sibling_held
+      ? "sibling gate: " + plural(memory.sibling_held, "first request", "first requests") + " held, "
+        + took(Math.round(memory.sibling_wait_ms / memory.sibling_held)) + " each on average, "
+        + count(memory.sibling_timeouts) + " to the limit"
+      : "sibling gate: no request held since start",
+    memory.memo_compressed
+      ? "message memo: " + Math.round(100 * memory.memo_taken / memory.memo_compressed) + "% of messages remembered, "
+        + plural(memory.memo_conversations, "conversation", "conversations") + " in "
+        + (memory.memo_bytes / 1048576).toFixed(1) + " MiB, "
+        + plural(memory.memo_rescued, "timeout", "timeouts") + " kept their history"
+      : "message memo: not in use",
+    ...(memory.memo_checked ? [memory.memo_different
+      ? tagged("message memo: " + count(memory.memo_different) + " of " + count(memory.memo_checked)
+          + " checked turns differed from a full pass; turn proxy.message_memo off", "warn")
+      : "message memo: " + plural(memory.memo_checked, "turn", "turns") + " checked against a full pass, none differed"]
+      : []),
+    plural(memory.failopen_after_compressed, "request", "requests")
+      + " sent uncompressed after an earlier turn of the conversation went compressed",
+    tagged("a restart forgets all of this, except what proxy.state_path keeps", "muted"),
   ];
   return [
     ["Listening on", running.listeners.length

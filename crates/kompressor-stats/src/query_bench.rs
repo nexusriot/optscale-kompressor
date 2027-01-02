@@ -200,6 +200,7 @@ pub(crate) fn proxy(time: i64, tenant: &str, id: &str, host: &str, conversation:
         total_ms: Some(100.0),
         error: None,
         keep_warm: false,
+        output_shaping: None,
     })
 }
 

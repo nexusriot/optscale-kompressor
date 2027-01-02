@@ -71,6 +71,7 @@ machine that was set up on purpose:
 | `proxy.providers.anthropic.retrieve_tool` | `always` |
 | `proxy.providers.anthropic.frozen_prefix` | `first_seen` — the one that turns compression on for Claude Code |
 | `proxy.providers.anthropic.cache_ttl` | `adaptive` |
+| `proxy.providers.anthropic.retrieve_replay` | `true` |
 | `proxy.providers.anthropic.cache_keep_warm` | `true` |
 | `proxy.providers.anthropic.engine.enable_code_aware` | `true` |
 | `proxy.providers.anthropic.engine.min_elision_saving_chars` | 4000 |
@@ -255,6 +256,9 @@ the setup's afterwards.
   agents, and tells you to restart the service yourself.
 - **Claude Desktop's Chat tab** is not an API client and cannot be pointed at a
   proxy; [MCP-PROXY.md](MCP-PROXY.md) covers what can be done for it.
-- **Cursor and aider** are not wired. Cursor needs a base URL typed into its
-  settings (`kompressor wrap cursor` prints it), and aider is launched per
-  session, which is what `wrap` is for.
+- **Cursor and aider** are not wired by setup. Cursor cannot use the proxy at
+  all: its desktop editor and its CLI are compressed through Cursor's own
+  hooks instead (`kompressor hook install cursor`, or
+  `kompressor wrap cursor-agent` for one console session;
+  [CURSOR.md](CURSOR.md)). aider is launched per session, which is what `wrap`
+  is for.

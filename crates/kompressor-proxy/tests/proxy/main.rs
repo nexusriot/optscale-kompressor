@@ -9,6 +9,7 @@ mod headers;
 mod prefix;
 mod retrieve;
 mod routing;
+mod socks;
 
 #[path = "../support/mod.rs"]
 mod support;

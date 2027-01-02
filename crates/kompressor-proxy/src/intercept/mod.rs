@@ -35,6 +35,7 @@ use std::sync::Arc;
 use axum::Router;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
+use kompressor_core::network::Outbound;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
@@ -77,6 +78,7 @@ pub struct Intercept {
     address: SocketAddr,
     allow: AllowList,
     authority: Arc<Authority>,
+    outbound: Outbound,
 }
 
 impl Intercept {
@@ -118,7 +120,17 @@ impl Intercept {
             address,
             allow: AllowList::new(hosts),
             authority: Arc::new(authority),
+            outbound: Outbound::direct(),
         })
+    }
+
+    /// Dial tunnelled hosts this way: through the `[network]` SOCKS5 proxy
+    /// when one is set. With it, this listener is also how a client that
+    /// speaks only HTTP `CONNECT` proxies (Claude Code and Claude Desktop
+    /// both do) reaches a network whose way out is SOCKS5.
+    pub fn with_outbound(mut self, outbound: Outbound) -> Self {
+        self.outbound = outbound;
+        self
     }
 
     /// Where it is listening, for logging.
@@ -155,6 +167,7 @@ impl Intercept {
             listener,
             allow,
             authority,
+            outbound,
             ..
         } = self;
 
@@ -193,8 +206,10 @@ impl Intercept {
             let authority = Arc::clone(&authority);
             let router = router.clone();
             let stopping = stopping.clone();
+            let outbound = outbound.clone();
             connections.spawn(async move {
-                if let Err(error) = handle(stream, allow, authority, router, stopping).await {
+                let ended = handle(stream, allow, authority, router, stopping, outbound).await;
+                if let Err(error) = ended {
                     tracing::debug!(%peer, %error, "intercept connection ended");
                 }
             });
@@ -274,10 +289,11 @@ async fn handle(
     authority: Arc<Authority>,
     router: Router,
     stopping: tokio::sync::watch::Receiver<bool>,
+    outbound: Outbound,
 ) -> std::io::Result<()> {
     // Until a request is being served there is nothing to finish.
     let opened = tokio::select! {
-        opened = open(stream, allow, authority) => opened?,
+        opened = open(stream, allow, authority, outbound) => opened?,
         _ = stopped(stopping.clone()) => return Ok(()),
     };
     match opened {
@@ -292,6 +308,7 @@ async fn open(
     stream: TcpStream,
     allow: AllowList,
     authority: Arc<Authority>,
+    outbound: Outbound,
 ) -> std::io::Result<Option<(Decrypted, connect::Target)>> {
     tunnel::keep_alive(&stream);
     // A client that connects and says nothing must not hold a task and a
@@ -312,7 +329,7 @@ async fn open(
         // surface as a TLS handshake that dies for no stated reason, and the
         // client reports whatever it was doing at the time: for a token
         // refresh, "authentication failed".
-        let mut upstream = match tunnel::dial(&target).await {
+        let mut upstream = match tunnel::dial(&target, &outbound).await {
             Ok(upstream) => upstream,
             Err(error) => {
                 tracing::warn!(%target, %error, "could not reach a tunnelled host; answered 502");

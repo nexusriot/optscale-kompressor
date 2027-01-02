@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::HeaderMap;
 use kompressor_core::auth::Identity;
-use kompressor_core::config::{ColdRecompact, FrozenPrefix, RetrieveExecution};
+use kompressor_core::config::{ColdRecompact, FrozenPrefix, GuardMode, RetrieveExecution};
 use kompressor_engine::messages::{Message, PrefixCache};
 use kompressor_engine::read_lifecycle::{Maturity, ReadPolicy};
 use kompressor_stats::events::Event;
@@ -124,6 +124,7 @@ pub(super) fn prefix_identity(
     body: &Bytes,
     provider: &str,
     request_headers: &HeaderMap,
+    path_model: Option<&str>,
 ) -> Option<Identified> {
     // Identified with compression off too. The control arm of a comparison has
     // to be observed the way the treated arm is: without a conversation its
@@ -136,12 +137,8 @@ pub(super) fn prefix_identity(
     let walk = walker_for(family).walk(&value)?;
     let opening = conversation_opening(&walk.messages);
     let refs: Vec<&str> = opening.iter().map(String::as_str).collect();
-    let scope = [
-        identity.tenant.as_str(),
-        provider,
-        family.as_str(),
-        walk.model.as_deref().unwrap_or(""),
-    ];
+    let model = path_model.or(walk.model.as_deref()).unwrap_or("");
+    let scope = [identity.tenant.as_str(), provider, family.as_str(), model];
     let chain = prefixcache::identity_chain_in_scope(&refs, &scope);
     // Everything up to and including the first user message: enough to tell
     // conversations apart where their first ask differs, and — because a
@@ -165,10 +162,22 @@ pub(super) fn prefix_identity(
                 .collect()
         })
         .unwrap_or_default();
-    let messages = value
-        .get("messages")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    let mut incoming = crate::drift::Segments::sized(
+        &value,
+        body.len() as u64,
+        family,
+        request_headers,
+        state.drift.previous_messages(fingerprint),
+    );
+    // Drift already counts Responses input (including the string form)
+    // and Gemini contents. Anthropic replay uses raw message indices.
+    let messages = match family {
+        ApiFamily::OpenAiResponses | ApiFamily::GeminiGenerateContent => incoming.messages,
+        _ => value
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    };
     // Read before anything below touches the conversation's entry, and with
     // the message count `cold_turn` will ask `predicted_cold` about.
     let idle = state
@@ -180,20 +189,22 @@ pub(super) fn prefix_identity(
             continues,
             opened_with: state.prefixes.opened_with(fingerprint),
         });
-    let mut incoming = crate::drift::Segments::sized(
-        &value,
-        body.len() as u64,
-        family,
-        request_headers,
-        state.drift.previous_messages(fingerprint),
-    );
     // Only where it will be reported: the scan reads every byte of the
     // instructions and tool descriptions.
     if state.drift.opening_is_news(fingerprint, &incoming) {
         incoming.scan_volatile(&value, family);
     }
+    let asked = match family {
+        ApiFamily::AnthropicMessages => crate::diagnostics::Asked::of(&value),
+        _ => crate::diagnostics::Asked::default(),
+    };
     let text_bytes = opening.iter().map(|text| text.len() as u64).sum();
     let proxy = &state.core.config_for(Some(family.provider())).proxy;
+    let tool_sizes = if proxy.record_tool_sizes {
+        state.tool_lists.news(identity.tenant.as_str(), &value)
+    } else {
+        Vec::new()
+    };
     let reads = kompressor_engine::messages::read_opportunity(
         &walk.messages,
         &ReadPolicy {
@@ -213,12 +224,9 @@ pub(super) fn prefix_identity(
     // Recorded whatever the setting says, so that turning `frozen_prefix` on
     // mid-session finds a watermark describing what the client established
     // rather than whatever this turn happens to mark.
-    state.prefixes.floor_for(
-        fingerprint,
-        walk.frozen_message_count,
-        lineage,
-        walk.model.as_deref().unwrap_or(""),
-    );
+    state
+        .prefixes
+        .floor_for(fingerprint, walk.frozen_message_count, lineage, model);
     // Asked of the client's own messages: the anchors are in its numbering,
     // and its bytes are what the next turn will carry again.
     let replaying = replays(proxy, family);
@@ -239,7 +247,11 @@ pub(super) fn prefix_identity(
         replay_anchor,
         fingerprint,
         messages,
+        asked,
+        tool_sizes,
         incoming,
+        binds_thinking: family == ApiFamily::AnthropicMessages
+            && crate::thinkingprefix::binds(model),
         text_bytes,
         idle,
         tool_names,
@@ -255,6 +267,7 @@ pub(super) fn prefix_identity(
 /// Last in `prepare`, after every rewrite it makes, so the outgoing side is
 /// what the provider is sent. Parsing the outgoing body is the only cost that
 /// is not already paid, and a body forwarded as it arrived skips it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn observe_prefix(
     state: &ProxyState,
     family: Option<ApiFamily>,
@@ -263,6 +276,8 @@ pub(super) fn observe_prefix(
     sent_headers: Option<&HeaderMap>,
     original: &Bytes,
     identified: &Identified,
+    // Whether this request was to be rewritten at all, rather than carried.
+    rewriting: bool,
     prepared: &mut Prepared,
 ) {
     let Some(family) = family else { return };
@@ -315,6 +330,20 @@ pub(super) fn observe_prefix(
     );
     observation.reasoning_elided_bytes =
         u32::try_from(prepared.reasoning_elided_bytes).unwrap_or(u32::MAX);
+    identified.asked.note(&mut observation);
+    observation.thinking_prefix =
+        thinking_prefix_changed(state, identified, outgoing, &compared, rewriting, prepared)
+            .filter(|cause| {
+                // Not known yet: the provider's answer tells.
+                let waits = *cause == crate::thinkingprefix::Cause::Restart;
+                prepared.may_have_forgotten = waits.then_some(outgoing.since_thinking_bytes);
+                !waits
+            })
+            .map(|cause| {
+                state.guards.thinking_prefix(cause.as_str());
+                cause.as_str().to_string()
+            });
+    observation.tool_sizes.clone_from(&identified.tool_sizes);
     let clamp = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
     observation.tools_compactable_bytes = clamp(prepared.tools_compactable_bytes as u64);
     observation.stale_read_bytes = clamp(identified.reads.stale);
@@ -322,11 +351,69 @@ pub(super) fn observe_prefix(
     observation.quiet_read_bytes = clamp(identified.reads.matured);
     observation.tools_compacted_bytes =
         u32::try_from(prepared.tools_compacted_bytes).unwrap_or(u32::MAX);
+    observation.tools_proxy_deferred = prepared.tools_deferred.tools;
+    observation.tools_proxy_deferred_bytes = prepared.tools_deferred.bytes;
     if let Some((kind, held)) = prepared.recompacted {
         observation.recompacted = Some(kind.as_str().to_string());
         observation.ledger_reads = u32::try_from(held).unwrap_or(u32::MAX);
     }
     prepared.observation = Some(observation);
+}
+
+/// Whether this request puts something else in front of a thinking block than
+/// it was signed behind, under `proxy.guard_thinking_prefix`. See
+/// [`crate::thinkingprefix`].
+fn thinking_prefix_changed(
+    state: &ProxyState,
+    identified: &Identified,
+    outgoing: &crate::drift::Segments,
+    compared: &crate::drift::Compared,
+    rewriting: bool,
+    prepared: &Prepared,
+) -> Option<crate::thinkingprefix::Cause> {
+    let conversation = identified.fingerprint;
+    let gave_up = rewriting && crate::failopen::failed_open_here().is_some();
+    if gave_up {
+        state.drift.gave_up(conversation, prepared.ticket);
+    }
+    let proxy = &state
+        .core
+        .config_for(Some(identified.family.provider()))
+        .proxy;
+    if !identified.binds_thinking || !proxy.guard_thinking_prefix.checks() {
+        return None;
+    }
+    let restored = matches!(state.loaded(), crate::persist::Loaded::Restored { .. });
+    crate::thinkingprefix::check(
+        compared,
+        outgoing.last_thinking,
+        crate::thinkingprefix::Did {
+            // With the setting or without: a cache reported gone lifts the
+            // freeze off the history either way.
+            recompacted: prepared.recompacted.is_some()
+                || state.prefixes.state(conversation) == PrefixCache::Cold,
+            promoted: prepared.promoting,
+            gave_up,
+            // The state file holds what reproduces the compressed bytes, and
+            // no text, so not the retrieve exchanges that were replayed.
+            may_have_forgotten: rewriting
+                && (!restored
+                    || (proxy.retrieve_replay && state.prefixes.has_retrieved(conversation))),
+        },
+    )
+}
+
+/// Whether sent history is to be left alone for the thinking blocks bound to
+/// it: `proxy.guard_thinking_prefix = "enforce"`, and there are any.
+pub(super) fn history_is_bound(state: &ProxyState, found: &Identified) -> bool {
+    found.binds_thinking
+        && found.incoming.last_thinking.is_some()
+        && state
+            .core
+            .config_for(Some(found.family.provider()))
+            .proxy
+            .guard_thinking_prefix
+            == GuardMode::Enforce
 }
 
 /// Whether this request finds its conversation's provider cache gone, and
@@ -347,6 +434,14 @@ pub(super) fn cold_turn(
     ticket: u64,
 ) -> Option<(crate::recompact::Cold, crate::recompact::Reservation)> {
     let kind = cold_kind(state, family, found)?;
+    if history_is_bound(state, found) {
+        // A lapse the provider reported is counted where the engine is told
+        // of it, in `compress_walk`.
+        if kind == crate::recompact::Cold::Predicted {
+            state.guards.thinking_prefix_withheld("recompaction");
+        }
+        return None;
+    }
     let reservation = state.recompact.reserve(found.fingerprint, ticket)?;
     Some((kind, reservation))
 }

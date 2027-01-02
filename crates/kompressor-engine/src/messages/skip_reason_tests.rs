@@ -1158,3 +1158,37 @@ fn a_payload_the_saving_gate_ships_whole_says_so_rather_than_declining() {
         ["below_min_saving"]
     );
 }
+
+#[test]
+fn a_payload_over_the_byte_bound_is_skipped_unread_and_says_why() {
+    // Repeated lines: the fixture compresses to almost nothing without
+    // the bound, so a skip under it can only be the bound.
+    let log: String = (0..400).map(|i| format!("INFO tick {}\n", i % 3)).collect();
+    let other: String = (0..400).map(|i| format!("WARN tock {}\n", i % 4)).collect();
+    let run = |max_compress_bytes| {
+        let mut refs = RefCollector::new(1 << 20);
+        let mut messages = vec![msg("tool", &log), msg("tool", &other)];
+        let opts = EngineOptions {
+            max_compress_bytes,
+            ..opts()
+        };
+        let stats = compress_messages(&mut messages, &opts, &RequestOptions::default(), &mut refs);
+        (stats, messages)
+    };
+    let (unbounded, _) = run(0);
+    assert_eq!(
+        unbounded.compressed_messages, 2,
+        "the fixture must compress"
+    );
+
+    let (bounded, messages) = run(log.len().min(other.len()) - 1);
+    assert_eq!(bounded.compressed_messages, 0);
+    assert_eq!(bounded.skipped_by_reason.get("above_max_bytes"), Some(&2));
+    // Untouched, the cross-message fold included.
+    for (message, text) in messages.iter().zip([&log, &other]) {
+        assert!(matches!(&message.content, MessageContent::Text(sent) if sent == text));
+    }
+
+    // At the bound exactly, it is still compressed.
+    assert_eq!(run(log.len().max(other.len())).0.compressed_messages, 2);
+}

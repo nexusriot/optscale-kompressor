@@ -103,12 +103,26 @@ SELECT fragment, kind, request_id, created_at, last_accessed, ttl_seconds, max_l
 FROM refs WHERE tenant = ?1 AND ref = ?2
 ";
 
-// `length` of a blob comes from the row's header: the fragment is not read.
-// The deadlines are compared as `is_expired` does, dead being strictly past.
-const SQL_RETAINED: &str = "
-SELECT 1 FROM refs
-WHERE tenant = ?1 AND ref = ?2 AND length(fragment) = ?3
-  AND last_accessed + ttl_seconds >= ?4 AND created_at + max_lifetime >= ?4
+/// What [`batch`] needs to know about some rows. `length` of a blob comes from
+/// the row's header: the fragment is not returned.
+const SQL_HELD: &str = "
+SELECT ref, length(fragment), bytes, kind, created_at, last_accessed, ttl_seconds, max_lifetime
+FROM refs WHERE tenant = ?1 AND ref IN (SELECT value FROM json_each(?2))
+";
+
+const SQL_PEEK: &str = "
+SELECT ref, fragment FROM refs
+WHERE tenant = ?1 AND ref IN (SELECT value FROM json_each(?2))
+  AND last_accessed + ttl_seconds >= ?3 AND created_at + max_lifetime >= ?3
+";
+
+/// [`SQL_TOUCH`] for several rows, crediting the request that shipped them
+/// again when there is one.
+const SQL_REFRESH: &str = "
+UPDATE refs SET last_accessed = max(last_accessed, ?3), request_id = coalesce(?4, request_id)
+WHERE tenant = ?1 AND ref IN (SELECT value FROM json_each(?2))
+  AND last_accessed + ttl_seconds >= ?3
+  AND created_at + max_lifetime >= ?3
 ";
 
 const SQL_DELETE_ONE: &str = "DELETE FROM refs WHERE tenant = ?1 AND ref = ?2 RETURNING bytes";
@@ -119,10 +133,6 @@ DELETE FROM refs WHERE tenant = ?1 AND ref = ?2
   AND (last_accessed + ttl_seconds < ?3 OR created_at + max_lifetime < ?3)
 RETURNING bytes
 ";
-
-/// The stored size of one row, read before an upsert so the byte counter can
-/// charge the difference rather than the whole fragment again.
-const SQL_BYTES_OF: &str = "SELECT bytes FROM refs WHERE tenant = ?1 AND ref = ?2";
 
 /// Every row's bytes, live or not: what [`SqliteRefStore`] seeds its byte
 /// counter from, and reconciles it against on each purge.

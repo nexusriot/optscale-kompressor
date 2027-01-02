@@ -360,6 +360,7 @@ nothing. They all run before Harbor starts.
 | | |
 |---|---|
 | **Effective configuration** | generated into the dump, read back with `kompressor check-config`, and compared against what was asked for |
+| **Leftover agents** | aborting Harbor does not stop its task containers, and their agents go on calling the same address. The run stops, and names them, if a process in one still has this proxy's address; `ALLOW_LEFTOVER=1` starts all the same. The report's `left out` line gives what got through anyway: conversations already under way at their first request, which no other figure includes. One that had made a single tool call is not recognised |
 | **`/healthz` + `/readyz`** | per-subsystem: a proxy listening with a dead ref store mints no handles and still looks up |
 | **Compression self-test** | `/v1/compress/raw` over ripgrep output and a distinct-line log; asserts bytes fell **and**, in `recoverable`, that a handle was minted |
 | **Upstream preflight** | one tiny `/v1/responses` at the provider: the key and the model name are real |

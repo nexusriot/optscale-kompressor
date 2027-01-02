@@ -146,6 +146,7 @@ const VIEWS = [
   { id: "cohorts", title: "Conversation cohorts", api: "stats/cohorts" },
   { id: "prefix", title: "Prefix drift", api: "stats/prefix" },
   { id: "advisor", title: "Opt-in advisor", api: "stats/advisor" },
+  { id: "cursor", title: "Cursor", api: "stats/cursor" },
   { id: "context-growth", title: "Context growth", api: "stats/context-growth" },
   { id: "missed-savings", title: "Missed savings", api: "stats/missed-savings" },
   { id: "tool-overhead", title: "Tool overhead", api: "stats/tool-overhead" },
@@ -175,6 +176,8 @@ if (SETTINGS.refs) {
   $("refs-link").hidden = false;
 }
 for (const v of VIEWS) {
+  // Most deployments have no Cursor hooks; the page still opens by address.
+  if (v.id === "cursor" && v !== view && !(SETTINGS.cursor || {}).tab) continue;
   const a = document.createElement("a");
   a.textContent = v.title;
   a.href = withTenant(pagePath(v));
@@ -212,6 +215,8 @@ function windowMs(label) {
   return Number(m[1]) * unit;
 }
 
+// The Cursor view: one sender's rows, or everybody's.
+let cursorSource = "";
 function query(format) {
   const params = new URLSearchParams();
   if (tenant) params.set("tenant", tenant);
@@ -228,6 +233,7 @@ function query(format) {
     params.set("window", windowSelect.value);
   }
   if (view.id === "trends") params.set("bucket", $("bucket").value);
+  if (view.id === "cursor" && cursorSource) params.set("source", cursorSource);
   params.set("format", format);
   return params;
 }
@@ -618,6 +624,46 @@ RENDER.traffic = d => {
 };
 
 const SEGMENT_TEXT = { beta: "Beta headers", tool_set: "Tools added or removed", tool_order: "Tool order", tool_defs: "Tool definitions", system: "System prompt", history: "Earlier messages" };
+const PROVIDER_TEXT = { match: "Same prompt", model_changed: "Model changed", system_changed: "System prompt changed", tools_changed: "Tools changed", messages_changed: "Earlier messages changed", pending: "Comparison unfinished", not_found: "Earlier request not found", unavailable: "Could not compare" };
+const TRIP_TEXT = { recompaction: "A cold turn rewrote the conversation", promotion: "A fetched fragment was put back inline", timeout: "Compression ran out of time", restart: "The proxy restarted and sent something else", retrieve_round: "A hidden retrieve round vanished", tools: "Tool definitions changed", system: "System prompt changed", other: "None of the known causes" };
+const DROP_TEXT = { proxy: "The proxy changed something else", client: "The client changed the prompt", first_seen: "A new conversation arrived with them, as after a compaction", unexplained: "Nothing was seen to change" };
+const REASON_TEXT = { prefix: "The prompt before it changed", model: "Another model made it", organization: "Another account made it", other: "Another reason" };
+function providerSection(p) {
+  if (!p) return null;
+  const share = (a, b) => b ? pct(a / b) : "–";
+  const labels = (rows, text) => table([
+    ["What it said", r => text[r.label] || r.label, { text: true }],
+    ["Requests", r => n(r.requests)],
+  ], rows);
+  return section("What the provider says", tiles([
+    ["Verdicts", n(p.told), share(p.told, p.continuing) + " of continuing requests; " + n(p.asked) + " asked for one"],
+    ["Agrees with the proxy", share(p.agreed, p.comparable), "on whether the prompt changed, over " + n(p.comparable) + " requests", p.comparable && p.agreed / p.comparable < 0.95 ? "warn" : ""],
+    ["Expired", n(p.lapsed), "same prompt, and the prefix was not read back"],
+    ["Thinking blocks lost", n(p.thinking_lost), "each counted once; " + n(p.thinking_mismatched) + " let through unbound, over " + n(p.thinking_reported) + " requests that reported", p.thinking_lost ? "bad" : ""],
+    ["Proxy rewrites that cost thinking", n(p.rewritten_affected), "of " + n(p.rewritten) + " requests the proxy had changed", p.rewritten_affected ? "bad" : ""],
+  ]),
+    p.answers.length ? labels(p.answers, PROVIDER_TEXT) : null,
+    p.new_drops.length ? table([
+      ["Thinking lost when", r => DROP_TEXT[r.cause] || TRIP_TEXT[r.cause] || r.cause, { text: true }],
+      ["The provider's reason", r => REASON_TEXT[r.reason] || r.reason || "–", { text: true }],
+      ["Requests", r => n(r.requests)],
+      ["Blocks", r => n(r.blocks)],
+    ], p.new_drops) : null,
+    p.prefix_trips.length ? labels(p.prefix_trips, TRIP_TEXT) : null,
+    p.disagreements.length ? table([
+      ["Request", r => r.request_id, { text: true }],
+      ["Model", r => r.model, { text: true }],
+      ["The provider", r => PROVIDER_TEXT[r.provider] || r.provider, { text: true }],
+      ["The proxy", r => r.proxy.map(s => SEGMENT_TEXT[s] || s).join(", ") || "nothing moved", { text: true }],
+    ], p.disagreements) : null,
+    p.policies.length ? note("When a thinking block fails the prefix check, clients ask for: " + p.policies.map(r => r.label + " (" + n(r.requests) + ")").join(", ") + ".") : null,
+    p.tools.length ? table([
+      ["Tool", r => r.name, { text: true }],
+      ["Definition", r => bytes(r.bytes)],
+      ["In tool lists", r => n(r.lists)],
+    ], p.tools) : null,
+    note("Read from Anthropic's answers, and only where the client asked: cache diagnostics compare a request with the one the client names, and thinking blocks are reported under a beta header. The proxy asks for neither itself."));
+}
 RENDER.prefix = d => {
   if (!d.available) {
     return [note("This database was last written by a build that did not record prefix observations. They start with the first request a current build proxies.")];
@@ -675,6 +721,7 @@ RENDER.prefix = d => {
       ["Tokens lost", r => tok(r.lost_tokens)],
       ["Cost", r => tok(r.cost)],
     ], lossRows)),
+    providerSection(d.provider),
     section("What a request is made of", table([
       ["Model", r => r.model || "(none)", { text: true }],
       ["API family", r => r.api_family, { text: true }],
@@ -775,6 +822,72 @@ RENDER.advisor = d => {
       ["Reasoning elided", bytes(e.reasoning_elided_bytes), "over the window"],
     ]),
       note("All zero while everything is off. Compare with the ceilings above once a setting has been on for a while. The detail behind every row is on the Prefix drift page.")),
+  ];
+};
+
+RENDER.cursor = d => {
+  const sum = (rows, k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+  const tools = d.tools || [];
+  const conversations = d.conversations || [];
+  const sources = d.sources || [];
+  const fetched = d.fetched || { asks: 0, found: 0, tokens: 0 };
+  const removed = sum(tools, "tokens_removed");
+  const name = s => s.label || s.source.slice(0, 8);
+  const picker = sources.length > 1 && el("p", {}, el("label", {}, "Sent by ",
+    el("select", { onchange: event => { cursorSource = event.target.value; load(); } },
+      el("option", { value: "" }, "everybody"),
+      sources.map(s => el("option", { value: s.source, selected: s.source === cursorSource }, name(s))))));
+  const senders = sources.length > 0 && section("Sources", table([
+    ["Source", name, { text: true }],
+    ["Results in this window", s => n(s.results)],
+    ["Last received", s => ago(s.last_ms), { text: true }],
+    ["First received", s => time(s.first_ms), { text: true }],
+    ["Version", s => s.build || "–", { text: true }],
+  ], sources), note("Accounts on this machine whose hooks send their statistics here, about every 30 seconds while Cursor is open."));
+  if (!tools.length && !conversations.length) {
+    const install = "Install the hooks with `kompressor hook install cursor` (add --shadow to measure first); `kompressor hook status cursor` says whether Cursor is calling them.";
+    const empty = sources.length
+      ? "Nothing from Cursor in this window. The last statistics arrived " + ago(sources[0].last_ms) + "."
+      : (SETTINGS.cursor || {}).ingest
+        ? "This service takes Cursor statistics, and none have arrived yet. Hooks keep them in the user's own database until that user sends them here: `kompressor hook install cursor --forward URL`, with this page's address as the URL. `kompressor hook status cursor` shows the last attempt."
+        : "No Cursor results in this service's database. Hooks installed for a user record in that user's own database: `kompressor stats by-tool` reads it. To see them here, set stats.ingest.enabled for this service and reinstall the hooks with --forward. " + install;
+    return [picker, note(empty), senders];
+  }
+  return [
+    picker,
+    tiles([
+      ["Tool results seen", n(sum(tools, "results")), n(sum(tools, "conversations")) + " conversations"],
+      ["Compressed", n(sum(tools, "compressed_results")), "results the model received smaller"],
+      ["Tokens removed", tok(removed), "estimated, at entry"],
+      ["Fetched back", tok(fetched.tokens), n(fetched.found) + " of " + n(fetched.asks) + " asks found"],
+      ["Net removed", tok(removed - fetched.tokens), "removed less fetched back", removed < fetched.tokens ? "warn" : ""],
+      ["Shadow would remove", tok(sum(tools, "shadow_would_remove")), "measured, nothing changed"],
+      ["Kept inline", n(sum(tools, "kept_inline")), "over 40 KB, so Cursor would have written them to a file; no tokens claimed"],
+      ["Spilled MCP results", n(sum(tools, "spilled")), "Cursor wrote them to a file; front those servers", sum(tools, "spilled") ? "warn" : ""],
+    ]),
+    section("By tool", table([
+      ["Tool", r => r.tool, { text: true }],
+      ["Results", r => n(r.results)],
+      ["Compressed", r => n(r.compressed_results)],
+      ["Tokens in", r => tok(r.tokens_in)],
+      ["Removed", r => tok(r.tokens_removed)],
+      ["Shadow would remove", r => tok(r.shadow_would_remove)],
+      ["Kept inline", r => n(r.kept_inline)],
+      ["Spilled", r => n(r.spilled)],
+    ], tools, { empty: "No tool results in this window." }),
+      note("Gross removal at entry, not money: a removed token is paid for once per later turn, at a price Cursor sets and a hook cannot see. Only what would have been inline is counted: a result over 40 KB would have been written to a file, so it claims no tokens and is counted under Kept inline. Read, Grep and Fetch are sized but cannot be compressed by any hook. Fetched back counts the retrieval tool; a fetch made by running `kompressor retrieve` in a shell is not recorded.")),
+    section("Usage per conversation (desktop)", table([
+      ["Conversation", r => el("code", {}, r.conversation.slice(0, 12)), { text: true }],
+      ["Model", r => r.model || "–", { text: true }],
+      ["Turns", r => n(r.turns)],
+      ["Input", r => tok(r.input_tokens)],
+      ["Cache read", r => tok(r.cache_read_tokens)],
+      ["Cache write", r => tok(r.cache_write_tokens)],
+      ["Output", r => tok(r.output_tokens)],
+      ["Last", r => ago(r.last_ms), { text: true }],
+    ], conversations, { empty: "No stop events: the CLI does not fire them under --print." }),
+      note("As Cursor's desktop reports each turn to its stop hook. Not a bill; the honest saving is an on/off comparison of these figures, or of Cursor's own usage export.")),
+    senders,
   ];
 };
 

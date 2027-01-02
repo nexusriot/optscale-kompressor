@@ -385,6 +385,12 @@ pub fn write_archive(config: &Config, output: &Path) -> Result<Manifest, CoreErr
             name: "refs.db".to_string(),
             reason: "the ref store is in memory (refs.backend = \"memory\")".to_string(),
         })),
+        RefsBackend::Redis => record(Err(Skipped {
+            name: "refs.db".to_string(),
+            reason: "the ref store is in Redis (refs.backend = \"redis\"); back it up with \
+                     the server's own RDB/AOF"
+                .to_string(),
+        })),
     }
     if manifest.databases.is_empty() {
         let reasons: Vec<&str> = manifest

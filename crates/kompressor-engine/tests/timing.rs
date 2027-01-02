@@ -134,3 +134,68 @@ fn bench_request() {
         );
     }
 }
+
+/// A conversation's next turn, with and without the results of the turn
+/// before it: what `proxy.message_memo` is for.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture --test-threads=1"]
+fn bench_next_turn() {
+    use kompressor_engine::messages::{
+        Memo, Message, RequestOptions, compress_messages, compress_messages_from,
+    };
+    let records = corpus();
+    let all: Vec<_> = records
+        .iter()
+        .filter(|r| (1024..=32768).contains(&r.content.len()))
+        .map(|r| Message::text("tool", &r.content))
+        .collect();
+    let (opts, req) = (EngineOptions::default(), RequestOptions::default());
+    for turns in [40, 80, 160] {
+        let input = &all[..turns.min(all.len())];
+        let (before, _) = input.split_at(input.len() - 2);
+        let none = Memo {
+            scope: "bench",
+            remembered: &[],
+        };
+        let (_, remembered, _) = compress_messages_from(
+            &mut before.to_vec(),
+            &opts,
+            &req,
+            &mut opts.collector(),
+            &none,
+        );
+        let memo = Memo {
+            remembered: &remembered,
+            ..none
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        let mut summary = (0, 0);
+        for _ in 0..21 {
+            let mut full = input.to_vec();
+            let started = Instant::now();
+            let stats = compress_messages(&mut full, &opts, &req, &mut opts.collector());
+            times[0].push(started.elapsed().as_micros());
+            let mut resumed = input.to_vec();
+            let started = Instant::now();
+            let (_, _, recalled) =
+                compress_messages_from(&mut resumed, &opts, &req, &mut opts.collector(), &memo);
+            times[1].push(started.elapsed().as_micros());
+            assert_eq!((resumed, recalled), (full, before.len()));
+            summary = (stats.tokens_in, stats.tokens_out);
+        }
+        for each in &mut times {
+            each.sort_unstable();
+        }
+        println!(
+            "BENCH messages={} tokens_in_out={summary:?} full_p50_us={} resumed_p50_us={} \
+             remembered_bytes={}",
+            input.len(),
+            times[0][10],
+            times[1][10],
+            remembered
+                .iter()
+                .map(kompressor_engine::messages::Remembered::bytes)
+                .sum::<usize>(),
+        );
+    }
+}

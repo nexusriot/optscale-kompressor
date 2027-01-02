@@ -29,6 +29,7 @@
 //!
 //! - [`SqliteRefStore`] — the production default; one WAL file.
 //! - [`MemoryRefStore`] — the test default, and what `--ephemeral` runs.
+//! - [`RedisRefStore`] — shared by several proxies behind one load balancer.
 //! - [`CachedRefStore`] — a write-through cache to wrap either, covering the
 //!   retrieval that lands while a write is still in flight.
 //!
@@ -47,6 +48,7 @@ pub mod browse;
 pub mod cache;
 pub mod clock;
 pub mod memory;
+pub mod redis;
 pub mod sqlite;
 pub mod types;
 
@@ -57,6 +59,7 @@ pub use browse::{
 pub use cache::CachedRefStore;
 pub use clock::{Clock, ManualClock};
 pub use memory::MemoryRefStore;
+pub use redis::{RedisOptions, RedisRefStore};
 pub use sqlite::{SqliteOptions, SqliteRefStore};
 pub use types::{
     DEFAULT_LIFETIME_MULTIPLIER, DEFAULT_MAX_LIFETIME_SECONDS, DEFAULT_TTL_SECONDS, Lookup,

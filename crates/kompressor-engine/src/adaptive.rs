@@ -12,7 +12,7 @@
 //! any sampling win. Hence a keyed digest rather than the standard library's
 //! hasher, which is randomised per process.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use blake2::Blake2b;
 use blake2::Digest;
@@ -25,26 +25,37 @@ use std::io::Write;
 
 static WORDS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\w+").unwrap());
 
-fn tokens(text: &str) -> Vec<String> {
+/// The hash of each word of `text`, in order.
+///
+/// `known` carries the hashes already taken: the items of one payload are
+/// mostly the same words, and hashing every occurrence, three times over, was
+/// a quarter of the engine's time on logs and listings.
+fn word_hashes(text: &str, known: &mut HashMap<String, u64>) -> Vec<u64> {
     WORDS
         .find_iter(&text.to_lowercase())
-        .map(|m| m.as_str().to_string())
+        .map(|found| {
+            let word = found.as_str();
+            known.get(word).copied().unwrap_or_else(|| {
+                let hash = hash_token(word);
+                known.insert(word.to_string(), hash);
+                hash
+            })
+        })
         .collect()
 }
 
 /// A stable 64-bit SimHash. Never the process-randomised default hasher.
 pub fn simhash(text: &str) -> u64 {
+    simhash_of(&word_hashes(text, &mut HashMap::new()))
+}
+
+fn simhash_of(words: &[u64]) -> u64 {
+    if words.is_empty() {
+        // One empty word: each bit's score is then its sign.
+        return hash_token("");
+    }
     let mut bits = [0i32; 64];
-    let toks = tokens(text);
-    let iter: Vec<&str> = if toks.is_empty() {
-        vec![""]
-    } else {
-        toks.iter().map(|s| s.as_str()).collect()
-    };
-    for token in iter {
-        let mut hasher = Blake2b::<U8>::new();
-        hasher.update(token.as_bytes());
-        let value = u64::from_be_bytes(hasher.finalize().into());
+    for value in words {
         for (bit, slot) in bits.iter_mut().enumerate() {
             *slot += if value & (1u64 << bit) != 0 { 1 } else { -1 };
         }
@@ -78,9 +89,14 @@ pub fn adaptive_k(items: &[&str], minimum: usize, maximum: usize, bias: f32) -> 
     let maximum = maximum.min(n);
 
     // Tier 1 — how many genuinely distinct items are there at all?
+    let mut known = HashMap::new();
+    let words: Vec<Vec<u64>> = items
+        .iter()
+        .map(|item| word_hashes(item, &mut known))
+        .collect();
     let mut fingerprints: Vec<u64> = Vec::new();
-    for item in items {
-        let fingerprint = simhash(item);
+    for words in &words {
+        let fingerprint = simhash_of(words);
         let start = fingerprints.len().saturating_sub(FINGERPRINT_WINDOW);
         let near = fingerprints[start..]
             .iter()
@@ -97,19 +113,12 @@ pub fn adaptive_k(items: &[&str], minimum: usize, maximum: usize, bias: f32) -> 
     // which each additional item is mostly repeating what earlier ones said.
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut coverage: Vec<usize> = Vec::with_capacity(n);
-    for item in items {
-        let toks = tokens(item);
-        if toks.is_empty() {
-            coverage.push(seen.len());
-            continue;
+    let no_word = hash_token("");
+    for words in &words {
+        if let [only] = words[..] {
+            seen.insert((only, no_word));
         }
-        if toks.len() == 1 {
-            seen.insert((hash_token(&toks[0]), hash_token("")));
-        } else {
-            for pair in toks.windows(2) {
-                seen.insert((hash_token(&pair[0]), hash_token(&pair[1])));
-            }
-        }
+        seen.extend(words.windows(2).map(|pair| (pair[0], pair[1])));
         coverage.push(seen.len());
     }
     let total = (*coverage.last().unwrap_or(&0)).max(1) as f64;
@@ -208,6 +217,37 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(adaptive_k(&items, 3, 30, 1.0), first);
         }
+    }
+
+    /// The fingerprint written out the plain way, a digest per word. These
+    /// values decide what is elided, so they may not move with the code.
+    #[test]
+    fn reusing_word_hashes_gives_the_same_fingerprints() {
+        let plain = |text: &str| {
+            let lower = text.to_lowercase();
+            let mut words: Vec<&str> = WORDS.find_iter(&lower).map(|m| m.as_str()).collect();
+            if words.is_empty() {
+                words.push("");
+            }
+            (0..64).fold(0u64, |acc, bit| {
+                let set = words.iter().filter(|w| hash_token(w) >> bit & 1 == 1);
+                acc | u64::from(2 * set.count() >= words.len()) << bit
+            })
+        };
+        let mut known = HashMap::new();
+        for text in [
+            "",
+            " -- ",
+            "one",
+            "One one ONE two",
+            "2027-01-02 INFO worker-3 handled id=42 in 7ms",
+            "\u{130}stanbul caf\u{e9} \u{4f60}\u{597d} \u{3a3}\u{391}\u{3a3}",
+            "one",
+        ] {
+            assert_eq!(simhash(text), plain(text), "{text:?}");
+            assert_eq!(simhash_of(&word_hashes(text, &mut known)), plain(text));
+        }
+        assert_eq!(simhash("one"), hash_token("one"));
     }
 
     #[test]

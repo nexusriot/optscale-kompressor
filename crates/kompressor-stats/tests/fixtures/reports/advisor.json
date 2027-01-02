@@ -240,17 +240,17 @@
       ]
     },
     {
-      "setting": "tool deferral",
+      "setting": "tools_defer",
       "title": "Defer tool definitions (Anthropic)",
       "verdict": "turn_on",
       "value": null,
       "enabled": null,
-      "built": false,
+      "built": true,
       "measure": 0.5517241379310345,
       "threshold": 0.1,
       "basis": "of Anthropic requests with a long tool list and none deferred",
       "saving": null,
-      "why": "55.2% of Anthropic requests carry a long tool list whole. Deferral is not built: this is the case for building it, after a probe of the live API.",
+      "why": "55.2% of Anthropic requests carry a long tool list whole. `tools_defer = true` keeps all but the tools named in `tools_defer_keep` out of the prompt until the model searches for one (first-party Anthropic API only).",
       "facts": [
         {
           "label": "Anthropic requests observed",

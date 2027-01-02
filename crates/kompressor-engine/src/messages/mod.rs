@@ -7,6 +7,7 @@
 //! rather than each re-deriving them.
 
 mod compress;
+mod memo;
 mod outcome;
 mod pricing;
 mod read;
@@ -16,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::refs::RefId;
 use crate::text::chars_len;
 
-pub use compress::compress_messages;
+pub use compress::{compress_messages, compress_messages_from, recall_messages};
+pub use memo::{Memo, Remembered};
 pub use outcome::{CompressStats, Outcome};
 pub use pricing::CachePricing;
 pub use read::{ReadLedger, ReadOpportunity, read_key, read_opportunity};
@@ -283,7 +285,13 @@ pub struct RequestOptions<'a> {
     /// from deciding on every run to **replaying decisions**; see
     /// [`ReadLedger`]. `None` is the lifecycle as it always was.
     pub read_ledger: Option<ReadLedger<'a>>,
+    /// Messages, by [`read_key`], that went out as the client sent them
+    /// because an earlier request ran out of time. The provider holds them that
+    /// way, so they stay that way.
+    pub left_whole: &'a std::collections::BTreeSet<u64>,
 }
+
+static NONE_LEFT_WHOLE: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
 
 impl Default for RequestOptions<'_> {
     /// Hand-written for one field. `#[derive(Default)]` would make
@@ -304,6 +312,7 @@ impl Default for RequestOptions<'_> {
             outside_tokens: 0,
             cache_pricing: None,
             read_ledger: None,
+            left_whole: &NONE_LEFT_WHOLE,
         }
     }
 }
@@ -328,6 +337,11 @@ impl RequestOptions<'_> {
     }
 }
 
+/// The retrieve tool's name. An MCP client sees it prefixed with its server's
+/// name (`mcp__optscale_kompressor__optscale_kompressor_retrieve`), so a tool
+/// result is matched on the suffix.
+pub const RETRIEVE_TOOL: &str = "optscale_kompressor_retrieve";
+
 #[cfg(test)]
 mod tests;
 
@@ -337,3 +351,7 @@ mod outcome_tests;
 
 #[cfg(test)]
 mod skip_reason_tests;
+
+/// The net-cost gate's pins, and what is never compressed whatever its size.
+#[cfg(test)]
+mod gate_tests;

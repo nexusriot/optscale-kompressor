@@ -20,7 +20,7 @@
 use crate::browse::{BrowsePage, BrowseQuery, RefBrowse, RefCensus, RefDetail};
 use crate::clock::Clock;
 use crate::types::{
-    Lookup, PutMeta, RefRecord, RefStore, StoreError, StoreStats, Tenant, is_expired,
+    Group, Lookup, PutMeta, RefRecord, RefStore, StoreError, StoreStats, Tenant, is_expired,
 };
 use kompressor_engine::refs::RefId;
 use parking_lot::Mutex;
@@ -214,6 +214,23 @@ impl<S: RefStore> CachedRefStore<S> {
         let cache_deadline = entry.cached_at.saturating_add(self.cache_ttl_seconds);
         now <= cache_deadline && !is_expired(&entry.record, entry.max_lifetime_seconds, now)
     }
+
+    /// Restart the idle window of the cached copies among `ids`, returning
+    /// how many there were.
+    fn touch_cached<'a>(&self, tenant: &Tenant, ids: impl Iterator<Item = &'a RefId>) -> usize {
+        let mut state = self.state.lock();
+        let now = self.clock.now();
+        let mut hits = 0;
+        for id in ids {
+            if let Some(entry) = state.entries.get_mut(&(tenant.0.clone(), *id))
+                && self.is_servable(entry, now)
+            {
+                entry.record.last_accessed = entry.record.last_accessed.max(now);
+                hits += 1;
+            }
+        }
+        hits
+    }
 }
 
 impl<S: RefStore> RefStore for CachedRefStore<S> {
@@ -232,11 +249,24 @@ impl<S: RefStore> RefStore for CachedRefStore<S> {
         refs: &[(RefId, String)],
         meta: &PutMeta,
     ) -> Result<Option<Vec<u64>>, StoreError> {
-        let mut seqs = Vec::with_capacity(refs.len());
+        self.put_groups(tenant, &[(meta, refs.iter().collect())])
+    }
+
+    fn put_groups(
+        &self,
+        tenant: &Tenant,
+        groups: &[Group<'_>],
+    ) -> Result<Option<Vec<u64>>, StoreError> {
+        let each = || {
+            groups
+                .iter()
+                .flat_map(|(meta, refs)| refs.iter().map(move |(id, text)| (*meta, id, text)))
+        };
+        let mut seqs = Vec::new();
         {
             let mut state = self.state.lock();
             let now = self.clock.now();
-            for (id, fragment) in refs {
+            for (meta, id, fragment) in each() {
                 let key = (tenant.0.clone(), *id);
                 // `created_at` decides the absolute lifetime cap. The cached
                 // copy carries it when there is one; when there is not, this
@@ -276,11 +306,11 @@ impl<S: RefStore> RefStore for CachedRefStore<S> {
         }
         // Keep the cache ahead of a write in flight, but clear this batch if
         // the backing write fails so no temporary handles escape.
-        let result = self.inner.put_many_created(tenant, refs, meta);
+        let result = self.inner.put_groups(tenant, groups);
         match &result {
             Err(_) => {
                 let mut state = self.state.lock();
-                for (id, _) in refs {
+                for (_, id, _) in each() {
                     state.remove(&(tenant.0.clone(), *id));
                 }
             }
@@ -290,7 +320,7 @@ impl<S: RefStore> RefStore for CachedRefStore<S> {
             // there are corrected: a newer write may have replaced one since.
             Ok(Some(created)) => {
                 let mut state = self.state.lock();
-                for (((id, _), seq), created_at) in refs.iter().zip(&seqs).zip(created) {
+                for (((_, id, _), seq), created_at) in each().zip(&seqs).zip(created) {
                     if let Some(entry) = state.entries.get_mut(&(tenant.0.clone(), *id))
                         && entry.seq == *seq
                     {
@@ -342,6 +372,29 @@ impl<S: RefStore> RefStore for CachedRefStore<S> {
         self.inner.get(tenant, id, touch)
     }
 
+    fn peek_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<Vec<Option<String>>, StoreError> {
+        let mut found: Vec<Option<String>> = {
+            let state = self.state.lock();
+            let now = self.clock.now();
+            ids.iter()
+                .map(|id| {
+                    let entry = state.entries.get(&(tenant.0.clone(), *id))?;
+                    self.is_servable(entry, now)
+                        .then(|| entry.record.fragment.clone())
+                })
+                .collect()
+        };
+        let missing: Vec<usize> = (0..ids.len()).filter(|&i| found[i].is_none()).collect();
+        if !missing.is_empty() {
+            let asked: Vec<RefId> = missing.iter().map(|&i| ids[i]).collect();
+            let read = self.inner.peek_many(tenant, &asked)?;
+            for (i, fragment) in missing.into_iter().zip(read) {
+                found[i] = fragment;
+            }
+        }
+        Ok(found)
+    }
+
     fn verify(&self, tenant: &Tenant, id: &RefId) -> Result<Lookup, StoreError> {
         self.inner.verify(tenant, id)
     }
@@ -349,31 +402,27 @@ impl<S: RefStore> RefStore for CachedRefStore<S> {
     fn first_unretained(
         &self,
         tenant: &Tenant,
-        refs: &[(RefId, String)],
+        refs: &[(RefId, u64)],
     ) -> Result<Option<RefId>, StoreError> {
         self.inner.first_unretained(tenant, refs)
     }
 
     fn touch_many(&self, tenant: &Tenant, ids: &[RefId]) -> Result<usize, StoreError> {
-        let mut cached_hits = 0;
-        {
-            let mut state = self.state.lock();
-            let now = self.clock.now();
-            for id in ids {
-                let key = (tenant.0.clone(), *id);
-                if let Some(entry) = state.entries.get_mut(&key)
-                    && self.is_servable(entry, now)
-                {
-                    entry.record.last_accessed = entry.record.last_accessed.max(now);
-                    cached_hits += 1;
-                }
-            }
-        }
+        let cached_hits = self.touch_cached(tenant, ids.iter());
         let inner_hits = self.inner.touch_many(tenant, ids)?;
         // The two layers overlap and the inner store reports only a total, so
         // the size of the union is not knowable; the larger count is reported
         // because it never claims fewer live entries than there are.
         Ok(inner_hits.max(cached_hits))
+    }
+
+    fn hold_many(
+        &self,
+        tenant: &Tenant,
+        refs: &[(RefId, u64)],
+    ) -> Result<Option<RefId>, StoreError> {
+        self.touch_cached(tenant, refs.iter().map(|(id, _)| id));
+        self.inner.hold_many(tenant, refs)
     }
 
     fn purge_expired(&self, now: u64) -> Result<u64, StoreError> {

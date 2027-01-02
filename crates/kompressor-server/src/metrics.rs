@@ -63,6 +63,14 @@ fn describe() {
     use metrics::{describe_counter, describe_gauge, describe_histogram};
 
     describe_counter!(
+        "kompressor_ingest_requests_total",
+        "Posts of hook statistics from other accounts, by status"
+    );
+    describe_counter!(
+        "kompressor_ingest_rows_total",
+        "Rows in them, by what became of each"
+    );
+    describe_counter!(
         "kompressor_compress_requests_total",
         "Compression requests, by surface, mode and outcome"
     );

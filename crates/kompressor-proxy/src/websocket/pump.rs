@@ -6,6 +6,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{HeaderName, HeaderValue};
 use kompressor_core::auth::Identity;
+use kompressor_core::network::Outbound;
 use tokio_tungstenite::tungstenite::Message as Upstream;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
@@ -90,6 +91,7 @@ pub(super) async fn dial(
     url: &str,
     headers: Vec<(HeaderName, HeaderValue)>,
     within: std::time::Duration,
+    outbound: &Outbound,
 ) -> Result<UpstreamSocket, DialError> {
     use tokio_tungstenite::tungstenite::Error;
     let mut request =
@@ -98,7 +100,27 @@ pub(super) async fn dial(
     for (name, value) in headers {
         request.headers_mut().insert(name, value);
     }
-    let connecting = tokio_tungstenite::connect_async(request);
+    // Through the `[network]` SOCKS5 proxy when one is set: the TCP stream
+    // comes from it, and TLS and the upgrade run over that stream exactly as
+    // `connect_async` would run them over its own. A proxy that cannot be
+    // reached is a failed dial, never a direct one.
+    let host = request.uri().host().unwrap_or_default().to_string();
+    let port = request
+        .uri()
+        .port_u16()
+        .unwrap_or(if request.uri().scheme_str() == Some("ws") {
+            80
+        } else {
+            443
+        });
+    let connecting = async {
+        match outbound.connect(&host, port).await {
+            Some(stream) => {
+                tokio_tungstenite::client_async_tls_with_config(request, stream?, None, None).await
+            }
+            None => tokio_tungstenite::connect_async(request).await,
+        }
+    };
     let connected = if within.is_zero() {
         connecting.await
     } else {

@@ -23,11 +23,17 @@ pub(crate) fn keep_warm_for(
     client: &Bytes,
     context: PingContext<'_>,
 ) -> Option<KeepWarmPlan> {
-    if family != Some(ApiFamily::AnthropicMessages) || prepared.one_hour {
+    // The provider's own API only: a ping copies this request's headers, and
+    // on Vertex or Bedrock those carry a token or signature for another body.
+    if family != Some(ApiFamily::AnthropicMessages)
+        || context.url.parse::<http::Uri>().is_ok_and(|uri| {
+            kompressor_wire::platform(uri.path()) != kompressor_wire::Platform::Direct
+        })
+    {
         return None;
     }
     let proxy = &state.core.config_for(Some("anthropic")).proxy;
-    if !proxy.cache_keep_warm {
+    if !proxy.cache_keep_warm || (prepared.one_hour && !proxy.cache_keep_warm_one_hour) {
         return None;
     }
     let conversation = prepared.prefix?;
@@ -46,8 +52,11 @@ pub(crate) fn keep_warm_for(
         return None;
     }
     // Nor one whose markers all ask for an hour already, which is the
-    // client's doing where `prepared.one_hour` is ours.
-    if !crate::cachettl::marks_five_minutes(sent) {
+    // client's doing where `prepared.one_hour` is ours. Over one week of
+    // interactive use, 306 of 592 pings went to one-hour conversations and
+    // none bridged a gap. `proxy.cache_keep_warm_one_hour` keeps one ping for
+    // them, near the hour.
+    if !crate::cachettl::marks_five_minutes(sent) && !proxy.cache_keep_warm_one_hour {
         return None;
     }
     let mut ping = Ping::for_request(
@@ -67,6 +76,25 @@ pub(crate) fn keep_warm_for(
     if let Some(messages) = prepared.messages {
         ping.messages = messages;
     }
+    // An entry asked to last an hour gets one ping near its end, after a
+    // `tool_use` only (`proxy.cache_keep_warm_one_hour`): no background
+    // schedule, so an `end_turn` arms nothing.
+    if ping.one_hour || prepared.one_hour {
+        return Some(KeepWarmPlan {
+            state: state.clone(),
+            ping,
+            schedule: Schedule {
+                interval: proxy.cache_keep_warm_one_hour_delay,
+                max_pings: 1,
+                // Due at a known time, and on another clock than the waits
+                // the learned stop counts: it neither counts nor is stopped.
+                kind: None,
+                odds: None,
+            },
+            background: None,
+            background_prior: false,
+        });
+    }
     // Read from what the client sent, not what compression made of it: see
     // `client_background_wait`. Parsed again only when the two differ.
     let rewritten = (prepared.body != *client).then_some(client.as_ref());
@@ -83,23 +111,25 @@ pub(crate) fn keep_warm_for(
             write_ppm: prices.write_ppm,
         }
     });
-    let background = (proxy.cache_keep_warm_background_pings > 0)
+    let wait = (proxy.cache_keep_warm_background_pings > 0)
         .then(|| client_background_wait(rewritten, sent))
-        .flatten()
-        .map(|wait| Schedule {
-            // The client comes back when a wake fires, whatever other waits
-            // did, so one due at a known time is pinged to it.
-            kind: (!matches!(wait, Wait::Wake(Some(_)))).then_some(WaitKind::Background),
-            odds,
-            interval: proxy.cache_keep_warm_interval,
-            max_pings: wait.max_pings(
-                proxy.cache_keep_warm_interval,
-                wait.cap(
-                    proxy.cache_keep_warm_background_pings,
-                    proxy.cache_keep_warm_max_pings,
-                ),
+        .flatten();
+    let background_prior = proxy.cache_keep_warm_background_prior
+        && wait.as_ref().is_some_and(Wait::may_be_a_dead_end);
+    let background = wait.map(|wait| Schedule {
+        // The client comes back when a wake fires, whatever other waits
+        // did, so one due at a known time is pinged to it.
+        kind: wait.may_be_a_dead_end().then_some(WaitKind::Background),
+        odds,
+        interval: proxy.cache_keep_warm_interval,
+        max_pings: wait.max_pings(
+            proxy.cache_keep_warm_interval,
+            wait.cap(
+                proxy.cache_keep_warm_background_pings,
+                proxy.cache_keep_warm_max_pings,
             ),
-        });
+        ),
+    });
     Some(KeepWarmPlan {
         state: state.clone(),
         ping,
@@ -110,6 +140,7 @@ pub(crate) fn keep_warm_for(
             odds,
         },
         background,
+        background_prior,
     })
 }
 
@@ -121,4 +152,8 @@ pub(crate) struct KeepWarmPlan {
     /// The schedule for an `end_turn` while a background task runs, or `None`
     /// when there is no such task (or that case is turned off).
     pub(crate) background: Option<Schedule>,
+    /// The background wait may be a dead end and
+    /// `proxy.cache_keep_warm_background_prior` is on: the conversation's
+    /// earlier waits decide whether it is pinged ([`super::prior::Prior`]).
+    pub(crate) background_prior: bool,
 }

@@ -128,10 +128,12 @@ pub(super) async fn send(state: &ProxyState, ping: &mut Ping, sent: u32) -> Outc
         total_ms: None,
         error: None,
         keep_warm: true,
+        // A ping is the proxy's, in no arm of anything.
+        output_shaping: None,
     };
     let outcome = match result {
         Err(error) => {
-            event.error = Some(error.to_string());
+            event.error = Some(error.without_url().to_string());
             Outcome::Stop
         }
         Ok(response) => {

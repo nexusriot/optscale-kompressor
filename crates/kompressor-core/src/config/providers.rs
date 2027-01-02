@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use super::Config;
 use super::env::parse_bool;
 use super::policy::{
-    CacheTtl, ColdRecompact, FrozenPrefix, PromptCacheKey, PromptCacheRetention, RetrieveTool,
-    ToolsOrder,
+    CacheTtl, ColdRecompact, ElisionGate, FrozenPrefix, PromptCacheKey, PromptCacheRetention,
+    RetrieveTool, ToolsOrder,
 };
 
 /// The providers [`ProxyConfig::providers`] may name: the API family a request
@@ -15,7 +15,7 @@ use super::policy::{
 /// two still gets its provider's settings.
 ///
 /// [`ProxyConfig::providers`]: super::ProxyConfig::providers
-pub const PROVIDERS: &[&str] = &["anthropic", "openai"];
+pub const PROVIDERS: &[&str] = &["anthropic", "openai", "gemini", "bedrock"];
 
 /// What one provider's traffic does differently from the deployment default.
 ///
@@ -65,6 +65,8 @@ pub struct ProviderOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools_compact: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_defer: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cold_recompact: Option<ColdRecompact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_reads: Option<bool>,
@@ -76,6 +78,10 @@ pub struct ProviderOverrides {
     pub cache_keep_warm_zero_tokens: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_read: Option<bool>,
+    /// Prices differ by provider (OpenAI charges no cache write), so whether
+    /// the net-cost gate pays may too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elision_gate: Option<ElisionGate>,
     /// Engine options, any of `[engine]`'s that a request may override.
     #[serde(skip_serializing_if = "patch_is_empty")]
     pub engine: EngineOptionsPatch,
@@ -108,12 +114,14 @@ impl ProviderOverrides {
             sticky_beta,
             retrieve_replay,
             tools_compact,
+            tools_defer,
             cold_recompact,
             superseded_reads,
             matured_reads,
             cache_keep_warm,
             cache_keep_warm_zero_tokens,
-            stale_read
+            stale_read,
+            elision_gate
         );
         out.engine = out.engine.merged(&self.engine);
         out
